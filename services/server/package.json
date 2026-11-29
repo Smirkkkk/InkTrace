@@ -1,0 +1,23 @@
+{
+  "name": "@inktrace/server",
+  "version": "0.0.1",
+  "private": true,
+  "type": "module",
+  "license": "AGPL-3.0-only",
+  "description": "Room node, operation entry point, task API and static web hosting.",
+  "scripts": {
+    "dev": "tsx watch src/index.ts",
+    "start": "tsx src/index.ts"
+  },
+  "dependencies": {
+    "@inktrace/document-core": "0.0.1",
+    "lib0": "^0.2.98",
+    "pg": "^8.13.1",
+    "ws": "^8.18.0",
+    "y-protocols": "^1.0.6",
+    "yjs": "^13.6.20"
+  },
+  "devDependencies": {
+    "y-websocket": "^2.1.0"
+  }
+}

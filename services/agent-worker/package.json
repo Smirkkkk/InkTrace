@@ -1,0 +1,15 @@
+{
+  "name": "@inktrace/agent-worker",
+  "version": "0.0.1",
+  "private": true,
+  "type": "module",
+  "license": "AGPL-3.0-only",
+  "description": "Stateless agent worker: claims tasks and writes only through the server's operation entry point.",
+  "scripts": {
+    "dev": "tsx watch src/index.ts",
+    "start": "tsx src/index.ts"
+  },
+  "dependencies": {
+    "@inktrace/document-core": "0.0.1"
+  }
+}

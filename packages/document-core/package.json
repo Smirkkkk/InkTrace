@@ -1,0 +1,14 @@
+{
+  "name": "@inktrace/document-core",
+  "version": "0.0.1",
+  "private": true,
+  "type": "module",
+  "license": "AGPL-3.0-only",
+  "description": "Document protocol, attribution and bounded revert on top of Yjs. Shared by server, worker and web.",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "yjs": "^13.6.20"
+  }
+}

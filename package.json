@@ -1,0 +1,33 @@
+{
+  "name": "inktrace",
+  "private": true,
+  "type": "module",
+  "license": "AGPL-3.0-only",
+  "workspaces": [
+    "packages/*",
+    "services/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "db:up": "docker compose up -d db",
+    "db:down": "docker compose down",
+    "test": "vitest run",
+    "start": "scripts/run.sh up",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "build:web": "npm -w @inktrace/web run build",
+    "dev:server": "npm -w @inktrace/server run dev",
+    "dev:worker": "npm -w @inktrace/agent-worker run dev",
+    "dev:web": "npm -w @inktrace/web run dev"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "@types/pg": "^8.11.10",
+    "@types/ws": "^8.5.13",
+    "tsx": "^4.19.2",
+    "typescript": "^5.6.3",
+    "vitest": "^3.2.4"
+  },
+  "engines": {
+    "node": ">=22"
+  }
+}
