@@ -1,9 +1,16 @@
 import './styles.css'
-import { auth } from './api'
-import { closeMenusOnOutsideClick, esc } from './ui'
-import { renderLogin } from './pages/login'
-import { renderProjects } from './pages/projects'
-import { renderWorkspace } from './pages/workspace'
+import { initI18n, tr } from './i18n'
+
+// load the interface language first: page modules build translated constants when they load
+await initI18n()
+const [{ auth }, { closeMenusOnOutsideClick, esc }, { renderLogin }, { renderProjects }, { renderWorkspace }] = await Promise.all([
+  import('./api'),
+  import('./ui'),
+  import('./pages/login'),
+  import('./pages/projects'),
+  import('./pages/workspace'),
+])
+const { renderJoin } = await import('./share')
 
 const app = document.getElementById('app')!
 let cleanup: (() => void) | null = null
@@ -17,18 +24,22 @@ async function route() {
   cleanup?.()
   cleanup = null
   app.className = ''
-  if (!auth.token) return renderLogin(app, () => go(location.pathname === '/' ? '/' : location.pathname + location.search))
+  const join = /^\/join\/([\w-]+)$/.exec(location.pathname)
+  if (!auth.token) return renderLogin(app, () => go(location.pathname === '/' ? '/' : location.pathname + location.search), join ? tr('登录或注册后即可加入项目。') : '')
   const m = /^\/project\/([^/]+)$/.exec(location.pathname)
   try {
-    if (m) {
+    if (join) {
+      document.title = tr('加入项目 · InkTrace')
+      await renderJoin(app, join[1], go)
+    } else if (m) {
       document.title = 'InkTrace'
       cleanup = await renderWorkspace(app, decodeURIComponent(m[1]), new URLSearchParams(location.search).get('doc'), go)
     } else {
-      document.title = '项目 · InkTrace'
+      document.title = tr('项目 · InkTrace')
       await renderProjects(app, go)
     }
   } catch (err) {
-    app.innerHTML = `<div class="canvas-msg"><div><h3>出错了</h3><p>${esc(err instanceof Error ? err.message : err)}</p><p><a href="/">回到项目列表</a></p></div></div>`
+    app.innerHTML = `<div class="canvas-msg"><div><h3>${tr('出错了')}</h3><p>${esc(err instanceof Error ? err.message : err)}</p><p><a href="/">${tr('回到项目列表')}</a></p></div></div>`
   }
 }
 

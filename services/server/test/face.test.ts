@@ -10,6 +10,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { TexToolchain } from '../src/tex'
 import { MATCH_THRESHOLD, OpenCvFace, checkPhoto, cosine } from '../src/face'
+import { render } from '../src/i18n'
 
 const py = process.env.INKTRACE_FACE_PYTHON
 const models = process.env.INKTRACE_FACE_MODELS
@@ -28,6 +29,9 @@ describe.skipIf(!ready)('OpenCV face verification', () => {
     expect(checkPhoto(b)).toMatchObject({ ok: true })
     expect(cosine(a.embedding!, b.embedding!)).toBeGreaterThan(MATCH_THRESHOLD)
     const none = await face.analyze(readFileSync(path.join(samples!, 'noface.png')))
-    expect(checkPhoto(none)).toMatchObject({ ok: false, reason: expect.stringContaining('没有检测到人脸') })
+    const r = checkPhoto(none)
+    expect(r.ok).toBe(false)
+    expect(String(r.reason)).toContain('没有检测到人脸')
+    expect(render(r.reason!, 'en')).not.toBe('')
   }, 60_000)
 })

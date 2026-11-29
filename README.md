@@ -1,101 +1,105 @@
-# InkTrace
+<h1 align="center">InkTrace</h1>
 
-人和 agent 在同一份 LaTeX 源稿里协作：多人实时编辑、在线编译成 PDF；Word 文件可以导入成 LaTeX，也能随时导出回 Word。agent 直接修改源稿，每个字都能查到是谁、在哪个任务里写的，可以随时停止 agent，并有边界地撤回整个任务或其中一项。
+<p align="center"><strong>Write LaTeX together, with people and an agent, and always know who wrote what.</strong></p>
 
-- 产品与技术方案：[docs/spec](docs/spec/)（当前 v0.5，云端正文改为 LaTeX；`redline-v0.4-v0.5.html` 是与上一版的红线对照，`docs/tools/redline.py` 生成）
-- 功能清单（每项的用法、状态和验证方式）：[docs/features.md](docs/features.md)
-- 之前的 SuperDoc（DOCX 引擎）验证记录：[docs/notes/superdoc-m0.md](docs/notes/superdoc-m0.md)
-- 许可证：[AGPL-3.0](LICENSE)
+<p align="center">
+  <a href="#try-it">Try it</a> &nbsp;·&nbsp;
+  <a href="docs/user-guide.md">User guide</a> &nbsp;·&nbsp;
+  <a href="docs/self-hosting.md">Self-hosting</a> &nbsp;·&nbsp;
+  <a href="docs/architecture.md">How it works</a> &nbsp;·&nbsp;
+  <a href="README.zh-CN.md">中文</a>
+</p>
 
-## 现在能做什么
+<p align="center"><img src="docs/readme/workspace.png" alt="The InkTrace workspace: LaTeX source on the left, the compiled PDF on the right with each author's text marked in their color, and the agent chat under the editor" width="960"></p>
 
-| 能力 | 说明 |
-| --- | --- |
-| 项目 | 项目列表（搜索、筛选）；新建示例论文、合同、标书或空白项目；上传 Word（.docx）、LaTeX 项目（.zip）或单个 .tex |
-| Word → LaTeX | pandoc 转换，一段一行，图片放进 `figures/`，标题、摘要、表格、脚注、公式保留；手打的章节编号交给 LaTeX；原件原样保留 |
-| 编辑 | CodeMirror 源码编辑器：LaTeX 高亮与补全、多人光标、各自的撤销；文件树（新建、上传、重命名、删除、设为主文件）；大纲跨 `\input` 文件 |
-| 编译 | latexmk（XeLaTeX / pdfLaTeX / LuaLaTeX），停止输入两秒后自动编译；PDF 预览；错误和警告带文件与行号，点击跳到源码 |
-| 实时协作 | 服务端为每个会话绑定写入身份，冒用他人身份的写入会被断开 |
-| Agent | 源码编辑器下方的对话框，整个项目共用；目前能做查找替换，逐处直接修改源稿；有人正在输入的段落先跳过；命令、注释、`\label` `\cite` `\ref` `\input` 等参数不会被改 |
-| 停止 | 立即吊销任务的所有写入会话，之后的写入在服务端被拒绝 |
-| 撤回 | 撤回整个任务或单项修改；只移除 agent 写的字、恢复它删掉的原文，合作者写在中间的字保留并提示人工对照 |
-| 来源 | 源码和 PDF 上按作者着色，PDF 上悬停显示是谁、哪个任务写的，点击跳到源码；全文作者占比、按作者筛选的段落视图 |
-| 签字与盖章 | 自动找到合同、标书里“签字、盖章、Signature”等后面的空白并在 PDF 上高亮；手写、输入姓名或上传图片签名，印章盖成章；每次签字、盖章、撤销都要本人刷脸，和登记的人脸比对；签名和印章下方印着姓名与精确到秒的时间；签署证据链逐条哈希相连，改动可被发现 |
-| 账户与权限 | 注册登录（密码加盐哈希、会话可吊销、防暴力破解）；项目成员与角色（所有者、编辑、签署人、查看）；每个接口和实时连接都按角色检查 |
-| 责任落到人 | agent 的每处修改都记在指派它的人名下，处处显示“责任人”；agent 不能签字盖章 |
-| 历史 | 按会话列出创建/导入、编辑、agent 每次操作、撤回 |
-| 导出 | PDF；Word（pandoc 转换，从 Word 导入的项目沿用原件样式）；源码 ZIP；导入原件 |
+InkTrace is an online LaTeX editor for papers, contracts and bids that several people write together, sometimes with an AI agent. Everyone edits the same source in the browser and sees the PDF update. Every character is recorded with the person who wrote it. When the agent writes, the change is recorded under the person who asked it to.
 
-**还没有做：** 接入模型的 agent、要求清单、批注变任务、latexdiff 红线稿、SyncTeX 双向定位、检查点与 GitHub 发布、活体检测、具有法律效力的电子签名与签署流程、邮箱验证与找回密码、桌面端、多租户、多节点分片。
+You can stop the agent at any moment and take back one of its tasks, or a single change, without losing what your co-authors wrote in between. Contracts and bids add one more step: a signature or seal goes in only after a live face check of the signer, and every signature leaves a record that shows if anyone altered it later.
 
-## 架构
+## What you can do
 
-```text
-浏览器（CodeMirror + pdf.js）─┐
-agent worker（Yjs 客户端）   ├─ y-websocket ─▶ 房间节点（服务端）──▶ PostgreSQL：update 日志、会话、身份、任务、回执
-                             │                 │
-                             │                 ├─▶ data/blobs：图片等二进制文件（按 sha256）
-                             │                 └─▶ TeX 工具链（bubblewrap 沙箱）：latexmk 编译、pandoc 导入导出
-```
+- **Write together.** LaTeX source with live cursors, compile to PDF in the browser, upload a `.zip` or `.tex`, or import Word and export back to Word.
+- **Hand work to the agent.** Ask in the chat ("method → analytical framework"); it edits the source change by change, skips paragraphs someone is typing in, and leaves commands, labels and citations alone. Stop it, or revert a task or one change.
+- **See who wrote what.** Text is colored by author in the source and on the PDF; hover a passage in the PDF to see who wrote it and in which task.
+- **Sign contracts and bids.** Signature, seal and date blanks are found automatically. Draw, type or upload a signature. Each signature, seal or undo needs the signer's face, and the signing record is hash-chained.
+- **Share and manage projects.** Invite people with a link or by username, as owner, editor, signer or viewer. Deleted projects go to a Trash you can restore from.
+- **Use your language.** The interface comes in 17 languages, and documents can be in any script: Chinese, Japanese, Korean, Arabic and Hebrew (right to left), Hindi, Thai, Cyrillic, Greek, Latin.
 
-- **房间是唯一的正文事实来源：** `files` 里每个文件一个条目（路径 + `Y.Text`，或二进制引用），`meta` 记主文件和编译器。PDF、DOCX、大纲都是派生数据。
-- **房间节点是唯一写入协调者：** 首次写入绑定 clientID，吊销会话即断开，导入期间只放行导入会话，每条 update 记下所属会话。服务端自己的写入（导入、上传、撤回）也以会话身份落在房间里。
-- **document-core 只读：** 归属、撤回计划、变更集都直接从 Yjs item 计算。
-- **编译与转换在沙箱里跑：** 没有网络，只读挂载 TeX Live 与 pandoc，只有本次任务目录可写，并限制 CPU、内存和文件大小。
+## Try it
 
-```text
-packages/document-core   工作区房间模型、LaTeX 大纲与段落、字符级归属、身份绑定、撤回计划
-services/server          房间节点、REST API、TeX 工具链（编译、DOCX↔LaTeX）、素材存储、托管网页
-services/agent-worker    无状态 agent：领任务 → 一次性会话 → 修改源稿 → 提交回执
-apps/web                 项目列表与工作台（Vite + CodeMirror + pdf.js）
-scripts/                 dev-env.sh、run.sh、make-sample-docx.py、simulate-collaborator.ts
-```
-
-## 在 maxwell 上运行
-
-Node 22 装在 `/bigtemp/$USER/tools/node`。PostgreSQL 在 Docker 里，只绑定 `127.0.0.1:55432`。
-
-TeX Live 与 pandoc 装在 `/bigtemp`，不需要 root。TeX Live 用 `install-tl` 的自定义方案（basic、latex、latexextra、xetex、luatex、langchinese、langcjk、mathscience、bibtexextra、binextra、pictures，不装文档与源码，约 1.6 GB）。pandoc 用官方静态包。然后在 `.env` 里写：
+You need Linux or macOS with **Node 22**, **Docker** (for PostgreSQL), **TeX Live** and **pandoc**. Linux also wants **bubblewrap**, which sandboxes LaTeX.
 
 ```bash
-INKTRACE_TEXLIVE_BIN=/bigtemp/$USER/tools/texlive/bin/x86_64-linux
-INKTRACE_PANDOC=/bigtemp/$USER/tools/pandoc/bin/pandoc
-```
-
-签字盖章需要人脸核验：`scripts/setup-face.sh /bigtemp/$USER/tools/face` 会装好 OpenCV，并下载 YuNet 和 SFace 模型（校验 sha256）。然后在 `.env` 里写上 `INKTRACE_FACE_PYTHON`、`INKTRACE_FACE_MODELS`、`INKTRACE_TZ`。没有配置时，任何人都不能签字盖章。
-
-人脸照片属于敏感个人信息：登记前需要本人明确同意，照片只用于核验签署人，只有本人和项目所有者能看。正式使用要部署在独立的服务器上，并配好 HTTPS 和访问控制；不要放在多人共用的机器上。
-
-```bash
-cd /bigtemp/$USER/InkTrace
-export PATH=/bigtemp/$USER/tools/node/bin:$PATH
+git clone https://github.com/XuweiyiChen/InkTrace.git
+cd InkTrace
 npm install
-npm test                      # 单元、模拟、房间协议、端到端（含真实编译与转换）
-npm run build:web
-INKTRACE_NODE_HOME=/bigtemp/$USER/tools/node scripts/run.sh up
-scripts/run.sh status
+scripts/dev-env.sh        # writes .env with random secrets
+npm start                 # database, server and agent worker
 ```
 
-服务只监听 127.0.0.1。从自己电脑访问：
+Open <http://localhost:8787>, create an account, then **New project → Sample project**. In the chat under the editor, click **method → analytical framework** and watch the agent work; then click **Revert**.
+
+Two optional steps:
 
 ```bash
-ssh -N -L 8787:127.0.0.1:8787 maxwell
+scripts/setup-tex.sh /path/to/texlive     # language packs and fonts for every script
+scripts/setup-face.sh /path/to/face       # face check for signing (OpenCV + two small models)
 ```
 
-打开 <http://localhost:8787>，输入名字，新建示例项目，在右侧把“方法”交给 agent 替换为“分析框架”。
+[Self-hosting](docs/self-hosting.md) covers configuration, running on a server, and keeping data safe.
 
-模拟第二位作者在 agent 写的文字中间插字，然后去撤回，看合作者的文字是否保留：
+## How it works
 
-```bash
-node --import tsx scripts/simulate-collaborator.ts <docId> 作者B 分析框架 统一 2
+```text
+browser (editor + PDF) ─┐
+agent worker            ├── live sync ──▶ server ──▶ PostgreSQL: every edit, who made it, tasks, receipts
+another browser ────────┘                   │
+                                            └──▶ sandbox: LaTeX compile, Word ↔ LaTeX (no network)
 ```
 
-SuperDoc 版本（v0.4）的数据库与 LaTeX 版本不兼容：服务端检测到旧库会拒绝启动。新建一个库（例如 `inktrace_latex`）并改 `DATABASE_URL`，或重置开发库。
+- **One shared source.** A project is a set of files kept in a CRDT (Yjs) on the server. The PDF and the Word export are made from it, never written back.
+- **The server knows who is typing.** Each connection gets a write identity bound to a person or to one agent task, so authorship can't be forged.
+- **The agent is just another writer.** It gets a one-time session per task, which is how stopping and reverting can be exact.
+- **Compiles run in a sandbox,** with no network, a read-only TeX Live, and limits on time and memory.
 
-## 开发
+More in [How it works](docs/architecture.md).
+
+## Status
+
+InkTrace is in active development and runs on a test server. Not done yet:
+- an agent backed by a language model (today it does find-and-replace),
+- comments that become tasks,
+- latexdiff redlines and SyncTeX.
+
+Signing is not a certificate-based legal e-signature, and there is no liveness check yet. Don't put real contracts or real faces on a shared machine.
+
+## Documentation
+
+- [User guide](docs/user-guide.md): projects, the editor, the agent, authorship, signing, sharing, languages
+- [Self-hosting](docs/self-hosting.md): install, configuration, security and privacy
+- [How it works](docs/architecture.md): the data model, identities, revert, the sandbox
+- [Translating](docs/translating.md): how interface languages work and how to add one
+- [Feature checklist](docs/features.md) (Chinese): every feature with its status and how it was verified
+- [Design notes](docs/spec/) (Chinese): the product and technical spec, with redlines between versions
+
+## Development
 
 ```bash
+npm test               # unit, protocol and end-to-end tests (real compiles when TeX Live is set up)
 npm run typecheck
-npm run dev:web        # Vite 开发服务器，/v1 代理到 8787
-python3 scripts/make-sample-docx.py services/server/assets/sample.docx   # DOCX 导入测试用的样稿
+npm run dev:web        # Vite dev server; /v1 is proxied to :8787
+node packages/i18n/scripts/extract.mjs --check   # interface messages vs. every language
 ```
+
+```text
+apps/web                 the browser app (CodeMirror, pdf.js)
+services/server          live sync, REST API, accounts, TeX toolchain, signing
+services/agent-worker    the agent: claims a task, edits through a one-time session, commits receipts
+packages/document-core   the shared document model: files, authorship, revert, LaTeX helpers
+packages/i18n            interface languages and their message catalogs
+scripts/                 setup and run scripts
+```
+
+## License
+
+[AGPL-3.0](LICENSE). If you run a modified InkTrace as a service, you must offer its source to your users.

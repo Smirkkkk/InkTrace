@@ -16,7 +16,8 @@
     "ws": "^8.18.0",
     "y-protocols": "^1.0.6",
     "yjs": "^13.6.20",
-    "fflate": "^0.8.2"
+    "fflate": "^0.8.2",
+    "@inktrace/i18n": "0.0.1"
   },
   "devDependencies": {
     "y-websocket": "^2.1.0"

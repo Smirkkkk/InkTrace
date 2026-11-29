@@ -8,6 +8,9 @@ import { gzipSync } from 'node:zlib'
 import { strToU8, unzipSync, zipSync } from 'fflate'
 import { WebSocketServer } from 'ws'
 import {
+  docLocale,
+  engineFor,
+  pickMain,
   COMPILERS,
   SIGN_PREAMBLE,
   applyEditsToYText,
@@ -37,7 +40,9 @@ import {
 import { BlobStore, mimeOf } from './blobs'
 import { Rooms, type Room } from './room'
 import { TexToolchain, type CompileResult } from './tex'
-import { parseIntent } from './intent'
+import { texLang } from './texlang'
+import { type Intent, parseIntent } from './intent'
+import { L, LocalMsg, MsgError, render, requestLang } from './i18n'
 import { MATCH_THRESHOLD, checkPhoto, cosine, type FaceVerifier } from './face'
 import { ROLES, type SignatureRow, type DocumentRow, type ProjectRow, type Role, type SessionKind, type SessionRow, type Store, type Task, type TaskStatus } from './store/types'
 
@@ -50,6 +55,8 @@ export interface AppConfig {
   snapshotEvery?: number
   commitTimeoutMs?: number
   tex?: TexToolchain
+  /** per-compile limit; LuaLaTeX papers with PDF tagging need a few minutes */
+  compileTimeoutMs?: number
   texBin?: string | null
   pandoc?: string
   sandbox?: 'bwrap' | 'none'
@@ -72,26 +79,30 @@ const NEED: Record<Need, Role[]> = {
   edit: ['editor', 'owner'],
   own: ['owner'],
 }
-const DENY: Record<Need, string> = {
-  view: '没有权限',
-  sign: '你在这个项目里没有签署权限',
-  edit: '你在这个项目里只能查看，不能修改',
-  own: '只有项目所有者可以这样做',
+const DENY: Record<Need, LocalMsg> = {
+  view: L('没有权限'),
+  sign: L('你在这个项目里没有签署权限'),
+  edit: L('你在这个项目里只能查看，不能修改'),
+  own: L('只有项目所有者可以这样做'),
 }
 const LOGIN_RE = /^[a-z0-9][a-z0-9_.-]{2,31}$/
 const EMAIL_RE = /^[^\s@]{1,64}@[^\s@]{1,190}\.[^\s@]{2,}$/
 
 class HttpError extends Error {
+  readonly msg: LocalMsg | null
   constructor(
     readonly status: number,
-    message: string,
+    message: string | LocalMsg,
   ) {
-    super(message)
+    super(String(message))
+    this.msg = message instanceof LocalMsg ? message : null
   }
 }
 
 interface Ctx {
   req: http.IncomingMessage
+  /** the reader's interface language */
+  lang: string
   params: Record<string, string>
   query: URLSearchParams
   body: () => Promise<any>
@@ -132,11 +143,11 @@ const MIME: Record<string, string> = {
 const rid = (prefix: string) => prefix + randomBytes(9).toString('base64url').replace(/[-_]/g, 'x')
 
 type Template = 'sample' | 'blank' | 'contract' | 'bid'
-const TEMPLATES: Record<Template, { project: string; doc: string | null }> = {
-  sample: { project: '示例：协作写作中的修改追踪', doc: '协作写作中的修改追踪' },
-  blank: { project: '未命名项目', doc: null },
-  contract: { project: '示例：技术服务合同', doc: '技术服务合同' },
-  bid: { project: '示例：投标文件（投标函）', doc: '投标文件' },
+const TEMPLATES: Record<Template, { project: LocalMsg; doc: LocalMsg | null }> = {
+  sample: { project: L('示例：协作写作中的修改追踪'), doc: L('协作写作中的修改追踪') },
+  blank: { project: L('未命名项目'), doc: null },
+  contract: { project: L('示例：技术服务合同'), doc: L('技术服务合同') },
+  bid: { project: L('示例：投标文件（投标函）'), doc: L('投标文件') },
 }
 const DOC_ID = /^[A-Za-z0-9]+$/
 const MAX_UPLOAD = 100 * 1024 * 1024
@@ -147,7 +158,7 @@ interface ProjectFiles {
   blobs: Array<{ path: string; bytes: Buffer }>
   main: string | null
   compiler: Compiler
-  warnings: string[]
+  warnings: Array<string | LocalMsg>
 }
 
 /** Escape text for use inside a LaTeX argument. */
@@ -157,14 +168,7 @@ export function latexEscape(s: string): string {
 
 /** Which engine a project wants: magic comment first, then package hints. */
 export function guessCompiler(main: string): Compiler {
-  const magic = /^%\s*!\s*TEX\s+(?:TS-)?program\s*=\s*(\w+)/im.exec(main)
-  if (magic) {
-    const p = magic[1].toLowerCase()
-    if (p === 'xelatex' || p === 'lualatex' || p === 'pdflatex') return p
-  }
-  if (/\\usepackage(?:\[[^\]]*\])?\{[^}]*luatexja/.test(main)) return 'lualatex'
-  if (/\\documentclass(?:\[[^\]]*\])?\{ctex|\\usepackage(?:\[[^\]]*\])?\{[^}]*(?:ctex|xeCJK|fontspec)/.test(main)) return 'xelatex'
-  return 'pdflatex'
+  return engineFor(main, 'pdflatex').compiler
 }
 
 const utf8 = new TextDecoder('utf-8', { fatal: true })
@@ -185,8 +189,8 @@ export function filesFromZip(bytes: Buffer): ProjectFiles {
       if (f.name.endsWith('/') || /(^|\/)(__MACOSX|\.DS_Store|Thumbs\.db)(\/|$)/.test(f.name)) return false
       count++
       total += f.originalSize
-      if (count > MAX_FILES) throw new HttpError(413, `文件太多（超过 ${MAX_FILES} 个）`)
-      if (total > 300 * 1024 * 1024) throw new HttpError(413, '解压后超过 300 MB')
+      if (count > MAX_FILES) throw new HttpError(413, L('文件太多（超过 {0} 个）', MAX_FILES))
+      if (total > 300 * 1024 * 1024) throw new HttpError(413, L('解压后超过 300 MB'))
       return true
     },
   })
@@ -198,7 +202,7 @@ export function filesFromZip(bytes: Buffer): ProjectFiles {
   for (const n of names) {
     const p = normalizePath(n.slice(strip.length))
     if (!p) {
-      out.warnings.push(`跳过不安全的路径：${n}`)
+      out.warnings.push(L('跳过不安全的路径：{0}', n))
       continue
     }
     const data = parts[n]
@@ -206,11 +210,10 @@ export function filesFromZip(bytes: Buffer): ProjectFiles {
     if (text !== null) out.texts.push({ path: p, text })
     else out.blobs.push({ path: p, bytes: Buffer.from(data) })
   }
-  const tex = out.texts.filter((t) => t.path.endsWith('.tex') && /\\documentclass\b/.test(t.text))
-  const main = tex.find((t) => t.path === 'main.tex') ?? tex.sort((a, b) => a.path.split('/').length - b.path.split('/').length)[0]
+  const main = pickMain(out.texts)
   out.main = main?.path ?? null
   if (main) out.compiler = guessCompiler(main.text)
-  if (!out.texts.length) throw new HttpError(400, '压缩包里没有 LaTeX 源文件')
+  if (!out.texts.length) throw new HttpError(400, L('压缩包里没有 LaTeX 源文件'))
   return out
 }
 
@@ -229,6 +232,7 @@ export function createApp(store: Store, cfg: AppConfig) {
       sandbox: cfg.sandbox ?? (existsSync('/usr/bin/bwrap') ? 'bwrap' : 'none'),
       dataDir: cfg.dataDir,
       assetsDir: cfg.assetsDir,
+      compileTimeoutMs: cfg.compileTimeoutMs,
       log,
     })
   let server!: http.Server
@@ -305,7 +309,7 @@ export function createApp(store: Store, cfg: AppConfig) {
 
   const user = async (ctx: Ctx, allowQuery = false): Promise<UserCtx> => {
     const p = verify(bearer(ctx.req) ?? (allowQuery ? ctx.query.get('token') : null))
-    if (!p || p.typ !== 'user') throw new HttpError(401, '请先登录')
+    if (!p || p.typ !== 'user') throw new HttpError(401, L('请先登录'))
     if (p.sid) {
       const c = authCache.get(p.sid)
       let ok = c && c.until > Date.now() ? c.ok : null
@@ -314,10 +318,10 @@ export function createApp(store: Store, cfg: AppConfig) {
         ok = !!s && !s.revoked_at && Date.parse(s.expires_at) > Date.now() && s.user_id === p.uid
         authCache.set(p.sid, { ok, until: Date.now() + 30_000 })
       }
-      if (!ok) throw new HttpError(401, '登录已失效，请重新登录')
+      if (!ok) throw new HttpError(401, L('登录已失效，请重新登录'))
     } else {
       // name-only tokens exist only while dev login is enabled
-      if (!cfg.devLogin || !(await store.getUser(p.uid))) throw new HttpError(401, '登录已失效，请重新登录')
+      if (!cfg.devLogin || !(await store.getUser(p.uid))) throw new HttpError(401, L('登录已失效，请重新登录'))
     }
     return { uid: p.uid as string, name: p.name as string, sid: (p.sid as string | undefined) ?? null }
   }
@@ -327,14 +331,15 @@ export function createApp(store: Store, cfg: AppConfig) {
 
   // ---------------------------------------------------------------- helpers
   async function docOr404(id: string) {
-    if (!DOC_ID.test(id)) throw new HttpError(404, '文档不存在')
+    if (!DOC_ID.test(id)) throw new HttpError(404, L('文档不存在'))
     const d = await store.getDocument(id)
-    if (!d) throw new HttpError(404, '文档不存在')
+    if (!d) throw new HttpError(404, L('文档不存在'))
     return d
   }
   async function projectAccess(u: UserCtx, projectId: string, need: Need): Promise<Role> {
     const role = await store.getRole(projectId, u.uid)
-    if (!role) throw new HttpError(404, '项目不存在，或你不是这个项目的成员')
+    if (!role) throw new HttpError(404, L('项目不存在，或你不是这个项目的成员'))
+    if ((await store.getProject(projectId))?.deleted_at) throw new HttpError(410, role === 'owner' ? L('这个项目在回收站里，可以在项目列表的“回收站”中恢复') : L('这个项目已被所有者删除'))
     if (!NEED[need].includes(role)) throw new HttpError(403, DENY[need])
     return role
   }
@@ -347,17 +352,17 @@ export function createApp(store: Store, cfg: AppConfig) {
   }
   async function readyRoom(id: string): Promise<{ doc: DocumentRow; room: Room }> {
     const doc = await docOr404(id)
-    if (doc.state !== 'ready') throw new HttpError(409, doc.state === 'failed' ? '这个项目导入失败' : '项目正在导入')
+    if (doc.state !== 'ready') throw new HttpError(409, doc.state === 'failed' ? L('这个项目导入失败') : L('项目正在导入'))
     return { doc, room: await rooms.get(id) }
   }
   async function projectOr404(id: string) {
     const p = await store.getProject(id)
-    if (!p) throw new HttpError(404, '项目不存在')
+    if (!p) throw new HttpError(404, L('项目不存在'))
     return p
   }
   async function taskOr404(id: string) {
     const t = await store.getTask(id)
-    if (!t) throw new HttpError(404, '任务不存在')
+    if (!t) throw new HttpError(404, L('任务不存在'))
     return t
   }
   async function newSession(doc_id: string, kind: SessionKind, user_id: string | null, task_id: string | null = null, op_id: string | null = null) {
@@ -369,7 +374,7 @@ export function createApp(store: Store, cfg: AppConfig) {
     await store.revokeSessions(ids)
   }
   async function withLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
-    if (busy.has(key)) throw new HttpError(409, '正在处理，请稍候')
+    if (busy.has(key)) throw new HttpError(409, L('正在处理，请稍候'))
     busy.add(key)
     try {
       return await fn()
@@ -408,12 +413,42 @@ export function createApp(store: Store, cfg: AppConfig) {
     })
   }
   const cleanName = (s: string) => s.replace(/[\\/:*?"<>|\u0000-\u001f]/g, '').trim().slice(0, 120)
-  const titleFrom = (filename: string) => cleanName(filename.replace(/\.(docx|zip|tex)$/i, '')) || '未命名项目'
+  const titleFrom = (filename: string, lang: string) => cleanName(filename.replace(/\.(docx|zip|tex)$/i, '')) || render(L('未命名项目'), lang)
   const looksLikeZip = (b: Buffer) => b.length > 4 && b[0] === 0x50 && b[1] === 0x4b && b[2] === 0x03 && b[3] === 0x04
 
-  async function readTemplate(name: Template, title: string): Promise<ProjectFiles> {
-    const root = path.join(cfg.assetsDir, 'templates', name)
-    const out: ProjectFiles = { texts: [], blobs: [], main: 'main.tex', compiler: 'xelatex', warnings: [] }
+  /** A template in the reader's language: Chinese ones for Chinese, English ones (`<name>-en`) otherwise; a blank project in any language. */
+  async function readTemplate(name: Template, title: string, lang = 'zh-CN'): Promise<ProjectFiles> {
+    const zh = lang.startsWith('zh')
+    if (name === 'blank' && !zh) {
+      const t = texLang(lang)
+      const main = [
+        `% !TEX program = ${t.compiler}`,
+        `\\documentclass[${t.classOptions}]{${t.docclass}}`,
+        t.preamble,
+        '\\usepackage[margin=2.5cm]{geometry}',
+        '\\usepackage{amsmath,amssymb}',
+        '\\usepackage{graphicx}',
+        '\\usepackage[hidelinks]{hyperref}',
+        '',
+        `\\title{${latexEscape(title)}}`,
+        '\\author{}',
+        '\\date{\\today}',
+        '',
+        '\\begin{document}',
+        '\\maketitle',
+        '',
+        `\\section{${latexEscape(render(L('引言'), lang))}}`,
+        '',
+        latexEscape(render(L('在这里开始写作。'), lang)),
+        '',
+        '\\end{document}',
+        '',
+      ].filter((l) => l !== null).join('\n')
+      return { texts: [{ path: 'main.tex', text: main }], blobs: [], main: 'main.tex', compiler: t.compiler, warnings: [] }
+    }
+    const localized = !zh && name !== 'blank' && existsSync(path.join(cfg.assetsDir, 'templates', name + '-en'))
+    const root = path.join(cfg.assetsDir, 'templates', localized ? name + '-en' : name)
+    const out: ProjectFiles = { texts: [], blobs: [], main: 'main.tex', compiler: localized ? 'pdflatex' : 'xelatex', warnings: [] }
     const walk = async (rel: string) => {
       for (const ent of await readdir(path.join(root, rel), { withFileTypes: true })) {
         const p = rel ? rel + '/' + ent.name : ent.name
@@ -431,15 +466,15 @@ export function createApp(store: Store, cfg: AppConfig) {
     const lower = filename.toLowerCase()
     if (lower.endsWith('.tex')) {
       const text = asText(bytes)
-      if (text === null) throw new HttpError(400, '.tex 文件不是 UTF-8 编码')
+      if (text === null) throw new HttpError(400, L('.tex 文件不是 UTF-8 编码'))
       return { texts: [{ path: 'main.tex', text }], blobs: [], main: 'main.tex', compiler: guessCompiler(text), warnings: [] }
     }
-    if (!looksLikeZip(bytes)) throw new HttpError(400, '请上传 .docx、.zip（LaTeX 项目）或 .tex 文件')
+    if (!looksLikeZip(bytes)) throw new HttpError(400, L('请上传 .docx、.zip（LaTeX 项目）或 .tex 文件'))
     if (lower.endsWith('.zip')) return filesFromZip(bytes)
     try {
       return await tex.docxToLatex(bytes)
     } catch (err: any) {
-      throw new HttpError(422, String(err?.message ?? err).slice(0, 400))
+      throw new HttpError(422, err instanceof MsgError ? err.msg : String(err?.message ?? err).slice(0, 400))
     }
   }
 
@@ -474,14 +509,14 @@ export function createApp(store: Store, cfg: AppConfig) {
         if (mainId) setMain(doc, mainId)
         setCompiler(doc, files.compiler)
       })
-      if (!listFiles(room.doc).length) throw new Error('没有导入任何文件')
+      if (!listFiles(room.doc).length) throw new MsgError(L('没有导入任何文件'))
       room.state = 'ready'
       await store.setDocumentState(id, 'ready')
     } catch (err: any) {
       room.state = 'failed'
       await store.setDocumentState(id, 'failed')
       log('workspace import failed', { docId: id, err: String(err?.message ?? err) })
-      throw new HttpError(422, `导入失败：${String(err?.message ?? err).slice(0, 200)}`)
+      throw new HttpError(422, L('导入失败：{0}', err instanceof MsgError ? err.msg : String(err?.message ?? err).slice(0, 200)))
     }
     await store.touchProject(project.id)
     return (await store.getDocument(id))!
@@ -525,16 +560,17 @@ export function createApp(store: Store, cfg: AppConfig) {
     }
   }
 
-  const compileView = (docId: string, r: CompileResult | null) =>
+  const compileView = (docId: string, r: CompileResult | null, lang: string) =>
     r && {
       ok: r.ok,
       hash: r.hash,
       at: r.at,
       ms: r.ms,
+      engine: r.engine ?? null,
       cached: !!r.cached,
       pdf_url: r.pdf ? `/v1/docs/${docId}/pdf/${encodeURIComponent(r.hash)}` : null,
       pdf_bytes: r.pdfBytes,
-      issues: r.issues,
+      issues: r.issues.map((i) => (i.i18n ? { ...i, message: render(i.i18n, lang) } : i)),
       errors: r.issues.filter((i) => i.level === 'error').length,
       warnings: r.issues.filter((i) => i.level === 'warning').length,
     }
@@ -558,13 +594,13 @@ export function createApp(store: Store, cfg: AppConfig) {
     const name = String(body.name ?? '').trim()
     const email = String(body.email ?? '').trim().toLowerCase() || null
     const password = String(body.password ?? '')
-    if (!LOGIN_RE.test(login)) throw new HttpError(400, '用户名需要 3 到 32 位，以字母或数字开头，只能包含小写字母、数字和 _ . -')
-    if (!name || name.length > 40) throw new HttpError(400, '请填写真实姓名（1 到 40 个字），签字和盖章记录会用到它')
-    if (email && !EMAIL_RE.test(email)) throw new HttpError(400, '邮箱格式不对')
-    if (password.length < 8 || password.length > 200 || !/[a-zA-Z]/.test(password) || !/\d/.test(password)) throw new HttpError(400, '密码至少 8 位，需要同时包含字母和数字')
-    if (password.toLowerCase().includes(login)) throw new HttpError(400, '密码不能包含用户名')
+    if (!LOGIN_RE.test(login)) throw new HttpError(400, L('用户名需要 3 到 32 位，以字母或数字开头，只能包含小写字母、数字和 _ . -'))
+    if (!name || name.length > 40) throw new HttpError(400, L('请填写真实姓名（1 到 40 个字），签字和盖章记录会用到它'))
+    if (email && !EMAIL_RE.test(email)) throw new HttpError(400, L('邮箱格式不对'))
+    if (password.length < 8 || password.length > 200 || !/[a-zA-Z]/.test(password) || !/\d/.test(password)) throw new HttpError(400, L('密码至少 8 位，需要同时包含字母和数字'))
+    if (password.toLowerCase().includes(login)) throw new HttpError(400, L('密码不能包含用户名'))
     const acct = await store.createAccount({ id: rid('u'), login, name, email, password_hash: await hashPassword(password) })
-    if (!acct) throw new HttpError(409, '这个用户名或邮箱已经注册过了')
+    if (!acct) throw new HttpError(409, L('这个用户名或邮箱已经注册过了'))
     log('account created', { uid: acct.id })
     return { token: await startSession(acct.id, acct.name), user: { id: acct.id, name: acct.name, login } }
   })
@@ -574,11 +610,11 @@ export function createApp(store: Store, cfg: AppConfig) {
     const login = String(body.login ?? '').trim().toLowerCase()
     const password = String(body.password ?? '')
     const keys = ['l:' + login, 'ip:' + clientIp(ctx.req)]
-    if (throttled(keys)) throw new HttpError(429, '尝试次数太多，请 15 分钟后再试')
+    if (throttled(keys)) throw new HttpError(429, L('尝试次数太多，请 15 分钟后再试'))
     const acct = login ? await store.getAccountByLogin(login) : null
     if (!acct || !(await checkPassword(password, acct.password_hash))) {
       noteFailure(keys)
-      throw new HttpError(401, '用户名或密码不对')
+      throw new HttpError(401, L('用户名或密码不对'))
     }
     failures.delete('l:' + login)
     return { token: await startSession(acct.id, acct.name), user: { id: acct.id, name: acct.name, login: acct.login } }
@@ -597,9 +633,9 @@ export function createApp(store: Store, cfg: AppConfig) {
     const u = await user(ctx)
     const body = (await ctx.body()) ?? {}
     const acct = await store.getAccount(u.uid)
-    if (!acct?.password_hash || !(await checkPassword(String(body.old ?? ''), acct.password_hash))) throw new HttpError(403, '原密码不对')
+    if (!acct?.password_hash || !(await checkPassword(String(body.old ?? ''), acct.password_hash))) throw new HttpError(403, L('原密码不对'))
     const pw = String(body.password ?? '')
-    if (pw.length < 8 || !/[a-zA-Z]/.test(pw) || !/\d/.test(pw)) throw new HttpError(400, '新密码至少 8 位，需要同时包含字母和数字')
+    if (pw.length < 8 || !/[a-zA-Z]/.test(pw) || !/\d/.test(pw)) throw new HttpError(400, L('新密码至少 8 位，需要同时包含字母和数字'))
     await store.setPassword(u.uid, await hashPassword(pw))
     return { ok: true }
   })
@@ -607,7 +643,7 @@ export function createApp(store: Store, cfg: AppConfig) {
   on('POST', '/v1/dev/login', async (ctx) => {
     if (!cfg.devLogin) throw new HttpError(404, 'not found')
     const name = String((await ctx.body())?.name ?? '').trim()
-    if (!name || name.length > 40) throw new HttpError(400, '名字需要 1 到 40 个字符')
+    if (!name || name.length > 40) throw new HttpError(400, L('名字需要 1 到 40 个字符'))
     const u = await store.upsertUser(name)
     return { token: sign({ typ: 'user', uid: u.id, name: u.name, exp: Date.now() + 30 * 86400_000 }), user: u }
   })
@@ -621,7 +657,95 @@ export function createApp(store: Store, cfg: AppConfig) {
   // ---- projects
   on('GET', '/v1/projects', async (ctx) => {
     const u = await user(ctx)
+    if (ctx.query.get('deleted') === '1') return { projects: (await store.listProjects(u.uid, { deleted: true })).filter((p) => p.role === 'owner') }
     return { projects: await store.listProjects(u.uid) }
+  })
+
+  /** Close every open editing session of a project (deleted, or someone lost access). */
+  async function closeProjectSessions(projectId: string, uid?: string) {
+    for (const d of await store.listDocuments(projectId)) {
+      const ids = (await store.listSessions(d.id)).filter((x) => x.kind === 'human' && !x.revoked_at && (!uid || x.user_id === uid)).map((x) => x.id)
+      if (ids.length) await revoke(await rooms.get(d.id), ids)
+    }
+  }
+
+  // ---- trash: deleting hides the project and closes it for everyone; signatures and evidence stay
+  on('POST', '/v1/projects/:projectId/delete', async (ctx) => {
+    const u = await user(ctx)
+    await projectAccess(u, ctx.params.projectId, 'own')
+    await store.setProjectDeleted(ctx.params.projectId, u.uid)
+    await closeProjectSessions(ctx.params.projectId)
+    log('project deleted', { projectId: ctx.params.projectId, by: u.uid })
+    return { ok: true }
+  })
+  on('POST', '/v1/projects/:projectId/restore', async (ctx) => {
+    const u = await user(ctx)
+    const p = await projectOr404(ctx.params.projectId)
+    if ((await store.getRole(p.id, u.uid)) !== 'owner') throw new HttpError(403, DENY.own)
+    await store.setProjectDeleted(p.id, null)
+    log('project restored', { projectId: p.id, by: u.uid })
+    return { project: await store.getProject(p.id) }
+  })
+  on('POST', '/v1/projects/:projectId/leave', async (ctx) => {
+    const u = await user(ctx)
+    const role = await projectAccess(u, ctx.params.projectId, 'view')
+    if (role === 'owner' && !(await store.listMembers(ctx.params.projectId)).some((m) => m.role === 'owner' && m.user_id !== u.uid))
+      throw new HttpError(400, L('你是唯一的所有者，不能退出；可以删除项目，或先把另一位成员设为所有者'))
+    await store.removeMember(ctx.params.projectId, u.uid)
+    await closeProjectSessions(ctx.params.projectId, u.uid)
+    return { ok: true }
+  })
+
+  // ---- share links
+  const INVITE_ROLES: Role[] = ['editor', 'signer', 'viewer']
+  const tokenHash = (t: string) => createHash('sha256').update('invite:' + t).digest('hex')
+  on('GET', '/v1/projects/:projectId/invites', async (ctx) => {
+    const u = await user(ctx)
+    await projectAccess(u, ctx.params.projectId, 'own')
+    return { invites: await store.listInvites(ctx.params.projectId) }
+  })
+  on('POST', '/v1/projects/:projectId/invites', async (ctx) => {
+    const u = await user(ctx)
+    await projectAccess(u, ctx.params.projectId, 'own')
+    const body = (await ctx.body()) ?? {}
+    const role = String(body.role ?? 'editor') as Role
+    if (!INVITE_ROLES.includes(role)) throw new HttpError(400, L('角色不对'))
+    const days = Math.min(90, Math.max(1, Math.round(Number(body.days) || 14)))
+    const token = randomBytes(18).toString('base64url')
+    const invite = await store.createInvite({ id: rid('i'), project_id: ctx.params.projectId, token_hash: tokenHash(token), role, created_by: u.uid, expires_at: new Date(Date.now() + days * 86400_000).toISOString() })
+    return { invite, token, path: `/join/${token}` }
+  })
+  on('POST', '/v1/projects/:projectId/invites/:inviteId/revoke', async (ctx) => {
+    const u = await user(ctx)
+    await projectAccess(u, ctx.params.projectId, 'own')
+    await store.revokeInvite(ctx.params.projectId, ctx.params.inviteId)
+    return { invites: await store.listInvites(ctx.params.projectId) }
+  })
+  async function liveInvite(token: string) {
+    const inv = /^[\w-]{16,64}$/.test(token) ? await store.findInvite(tokenHash(token)) : null
+    if (!inv || inv.revoked_at) throw new HttpError(404, L('这个邀请链接无效或已被撤销'))
+    if (inv.expires_at < new Date().toISOString()) throw new HttpError(410, L('这个邀请链接已过期，请向项目所有者要一个新的'))
+    const project = await store.getProject(inv.project_id)
+    if (!project || project.deleted_at) throw new HttpError(410, L('这个项目已被所有者删除'))
+    return { inv, project }
+  }
+  // what a link leads to; readable before logging in, so the login page can say what you are joining
+  on('GET', '/v1/invites/:token', async (ctx) => {
+    const { inv, project } = await liveInvite(ctx.params.token)
+    return { project: { id: project.id, title: project.title }, role: inv.role, invited_by: inv.created_by_name ?? null, expires_at: inv.expires_at }
+  })
+  const RANK: Record<Role, number> = { viewer: 0, signer: 1, editor: 2, owner: 3 }
+  on('POST', '/v1/invites/:token/accept', async (ctx) => {
+    const u = await user(ctx)
+    const { inv, project } = await liveInvite(ctx.params.token)
+    const before = await store.getRole(project.id, u.uid)
+    // a link never lowers what you already have
+    if (!before || RANK[inv.role] > RANK[before]) {
+      await store.addMember({ project_id: project.id, user_id: u.uid, role: inv.role, added_by: inv.created_by })
+      await store.countInviteUse(inv.id)
+      if (before) await closeProjectSessions(project.id, u.uid)
+    }
+    return { project_id: project.id, role: (await store.getRole(project.id, u.uid))! }
   })
 
   on('POST', '/v1/projects', async (ctx) => {
@@ -629,10 +753,10 @@ export function createApp(store: Store, cfg: AppConfig) {
     const body = (await ctx.body()) ?? {}
     const template: Template = TEMPLATES[body.template as Template] ? (body.template as Template) : 'sample'
     const t = TEMPLATES[template]
-    const title = cleanName(String(body.title ?? '')) || t.project
+    const title = cleanName(String(body.title ?? '')) || render(t.project, ctx.lang)
     const project = await store.createProject({ id: rid('p'), title, owner_id: u.uid })
     await store.addMember({ project_id: project.id, user_id: u.uid, role: 'owner', added_by: u.uid })
-    const document = await createWorkspace(project, await readTemplate(template, t.doc ?? title), u.uid, null, title)
+    const document = await createWorkspace(project, await readTemplate(template, t.doc ? render(t.doc, ctx.lang) : title, ctx.lang), u.uid, null, title)
     return { project: await store.getProject(project.id), document }
   })
 
@@ -641,11 +765,11 @@ export function createApp(store: Store, cfg: AppConfig) {
     const filename = cleanName(ctx.query.get('filename') ?? '') || 'upload'
     const bytes = await ctx.raw(MAX_UPLOAD)
     const files = await filesFromUpload(filename, bytes)
-    const title = cleanName(ctx.query.get('title') ?? '') || titleFrom(filename)
+    const title = cleanName(ctx.query.get('title') ?? '') || titleFrom(filename, ctx.lang)
     const project = await store.createProject({ id: rid('p'), title, owner_id: u.uid })
     await store.addMember({ project_id: project.id, user_id: u.uid, role: 'owner', added_by: u.uid })
     const document = await createWorkspace(project, files, u.uid, { name: filename, bytes }, title)
-    return { project: await store.getProject(project.id), document, warnings: files.warnings }
+    return { project: await store.getProject(project.id), document, warnings: files.warnings.map((w) => render(w instanceof LocalMsg ? w : String(w), ctx.lang)) }
   })
 
   on('GET', '/v1/projects/:projectId', async (ctx) => {
@@ -666,10 +790,10 @@ export function createApp(store: Store, cfg: AppConfig) {
     await projectAccess(u, ctx.params.projectId, 'own')
     const body = (await ctx.body()) ?? {}
     const role = String(body.role ?? 'editor') as Role
-    if (!ROLES.includes(role)) throw new HttpError(400, '角色不对')
+    if (!ROLES.includes(role)) throw new HttpError(400, L('角色不对'))
     const who = await store.getAccountByLogin(String(body.login ?? '').trim().toLowerCase())
-    if (!who) throw new HttpError(404, '没有这个用户：请对方先注册，再用用户名或邮箱添加')
-    if (who.id === u.uid && role !== 'owner') throw new HttpError(400, '不能降低自己的权限')
+    if (!who) throw new HttpError(404, L('没有这个用户：请对方先注册，再用用户名或邮箱添加'))
+    if (who.id === u.uid && role !== 'owner') throw new HttpError(400, L('不能降低自己的权限'))
     const before = await store.getRole(ctx.params.projectId, who.id)
     await store.addMember({ project_id: ctx.params.projectId, user_id: who.id, role, added_by: u.uid })
     if (before && before !== role) await closeSessionsOf(ctx.params.projectId, who.id)
@@ -677,18 +801,13 @@ export function createApp(store: Store, cfg: AppConfig) {
   })
 
   /** Close a member's open editing sessions, so a removed or downgraded member reconnects with the new rights. */
-  async function closeSessionsOf(projectId: string, uid: string) {
-    for (const d of await store.listDocuments(projectId)) {
-      const ids = (await store.listSessions(d.id)).filter((x) => x.kind === 'human' && x.user_id === uid && !x.revoked_at).map((x) => x.id)
-      if (ids.length) await revoke(await rooms.get(d.id), ids)
-    }
-  }
+  const closeSessionsOf = (projectId: string, uid: string) => closeProjectSessions(projectId, uid)
 
   on('POST', '/v1/projects/:projectId/members/remove', async (ctx) => {
     const u = await user(ctx)
     await projectAccess(u, ctx.params.projectId, 'own')
     const uid = String((await ctx.body())?.user_id ?? '')
-    if (uid === u.uid) throw new HttpError(400, '不能把自己移出项目')
+    if (uid === u.uid) throw new HttpError(400, L('不能把自己移出项目'))
     await store.removeMember(ctx.params.projectId, uid)
     await closeSessionsOf(ctx.params.projectId, uid)
     return { members: await store.listMembers(ctx.params.projectId) }
@@ -733,10 +852,10 @@ export function createApp(store: Store, cfg: AppConfig) {
     await onDoc(ctx, ctx.params.docId, 'view', { query: true })
     const { room } = await readyRoom(ctx.params.docId)
     const e = fileById(room.doc, ctx.params.fileId)
-    if (!e) throw new HttpError(404, '文件不存在')
+    if (!e) throw new HttpError(404, L('文件不存在'))
     const name = e.path.split('/').pop()!
     if (e.text) return { __bytes: { data: Buffer.from(e.text.toString()), name, type: 'text/plain; charset=utf-8', inline: true } }
-    if (!e.blob || !blobs.has(e.blob.sha256)) throw new HttpError(404, '文件内容不存在')
+    if (!e.blob || !blobs.has(e.blob.sha256)) throw new HttpError(404, L('文件内容不存在'))
     return { __file: { path: blobs.file(e.blob.sha256), name, type: e.blob.mime, inline: ctx.query.get('download') !== '1' } }
   })
 
@@ -745,11 +864,11 @@ export function createApp(store: Store, cfg: AppConfig) {
     const u = (await onDoc(ctx, ctx.params.docId, 'edit')).u!
     const { room } = await readyRoom(ctx.params.docId)
     const p = normalizePath(ctx.query.get('path') ?? '')
-    if (!p) throw new HttpError(400, '文件路径不合法')
+    if (!p) throw new HttpError(400, L('文件路径不合法'))
     const bytes = await ctx.raw(MAX_UPLOAD)
     const text = isTextPath(p) ? asText(bytes) : null
     const existing = fileByPath(room.doc, p)
-    if (existing && ctx.query.get('overwrite') !== '1') throw new HttpError(409, `已经有 ${p}`)
+    if (existing && ctx.query.get('overwrite') !== '1') throw new HttpError(409, L('已经有 {0}', p))
     const blob = text === null ? await blobs.put(bytes) : null
     let id = existing?.id ?? null
     await writeOnce(room, 'human', u.uid, null, (doc) => {
@@ -772,12 +891,16 @@ export function createApp(store: Store, cfg: AppConfig) {
     const { room } = await readyRoom(ctx.params.docId)
     const body = (await ctx.body()) ?? {}
     const compiler = body.compiler as Compiler | undefined
-    if (compiler !== undefined && !COMPILERS.includes(compiler)) throw new HttpError(400, '不支持的编译器')
+    if (compiler !== undefined && !COMPILERS.includes(compiler)) throw new HttpError(400, L('不支持的编译器'))
     const main = body.main as string | undefined
-    if (main !== undefined && !fileById(room.doc, main)?.text) throw new HttpError(400, '主文件需要是文本文件')
+    if (main !== undefined && !fileById(room.doc, main)?.text) throw new HttpError(400, L('主文件需要是文本文件'))
     await writeOnce(room, 'human', u.uid, null, (doc) => {
       if (compiler) setCompiler(doc, compiler)
-      if (main) setMain(doc, main)
+      if (main) {
+        setMain(doc, main)
+        // a new root file brings its own engine needs, unless the engine was chosen in the same request
+        if (!compiler) setCompiler(doc, guessCompiler(fileById(doc, main)!.text!.toString()))
+      }
     })
     return { main: mainFile(room.doc)?.id ?? null, compiler: snapshot(room.doc).compiler }
   })
@@ -792,13 +915,24 @@ export function createApp(store: Store, cfg: AppConfig) {
     await onDoc(ctx, ctx.params.docId, 'view', { worker: true })
     const { room, doc } = await readyRoom(ctx.params.docId)
     const chars = charsByClient(room.doc)
-    const actors = (await store.listActors(doc.id)).map((a) => ({ ...a, chars: chars.get(a.client_id) ?? 0 }))
+    const title = await taskTitles(doc.id, ctx.lang)
+    const actors = (await store.listActors(doc.id)).map((a) => ({ ...a, task_title: title(a.task_id, a.task_title), chars: chars.get(a.client_id) ?? 0 }))
     return { actors }
   })
 
+  /** Task titles are stored in the source language; render them for the reader from the task's parameters. */
+  async function taskTitles(docId: string, lang: string) {
+    const tasks = new Map((await store.listTasks(docId)).map((t) => [t.id, t]))
+    return (taskId: string | null, stored: string | null) => {
+      const t = taskId ? tasks.get(taskId) : undefined
+      return t?.kind === 'replace_term' ? render(L('把“{0}”替换为“{1}”', String(t.params.find ?? ''), String(t.params.replace ?? '')), lang) : stored
+    }
+  }
+
   on('GET', '/v1/docs/:docId/history', async (ctx) => {
     const { doc } = await onDoc(ctx, ctx.params.docId, 'view')
-    return { history: await store.history(doc.id) }
+    const title = await taskTitles(doc.id, ctx.lang)
+    return { history: (await store.history(doc.id)).map((h) => ({ ...h, task_title: title(h.task_id, h.task_title) })) }
   })
 
   on('GET', '/v1/docs/:docId/activity', async (ctx) => {
@@ -812,12 +946,12 @@ export function createApp(store: Store, cfg: AppConfig) {
     await onDoc(ctx, ctx.params.docId, 'view')
     const { doc, room } = await readyRoom(ctx.params.docId)
     const res = await tex.compile(doc.id, snapshot(room.doc), blobs)
-    return { compile: compileView(doc.id, res), revision: room.seq }
+    return { compile: compileView(doc.id, res, ctx.lang), revision: room.seq }
   })
 
   on('GET', '/v1/docs/:docId/compile', async (ctx) => {
     const { doc } = await onDoc(ctx, ctx.params.docId, 'view')
-    return { compile: compileView(doc.id, tex.lastResult(doc.id)) }
+    return { compile: compileView(doc.id, tex.lastResult(doc.id), ctx.lang) }
   })
 
   on('GET', '/v1/docs/:docId/compile/log', async (ctx): Promise<BytesReply> => {
@@ -831,7 +965,7 @@ export function createApp(store: Store, cfg: AppConfig) {
     const r = tex.lastResult(doc.id)
     const want = path.join(cfg.dataDir, 'pdf', doc.id, ctx.params.hash.replace(/[^0-9a-z]/gi, '') + '.pdf')
     const file = r?.pdf === want || existsSync(want) ? want : null
-    if (!file) throw new HttpError(404, '这个版本的 PDF 已经不在了，请重新编译')
+    if (!file) throw new HttpError(404, L('这个版本的 PDF 已经不在了，请重新编译'))
     return { __file: { path: file, name: `${doc.title}.pdf`, type: 'application/pdf', inline: ctx.query.get('download') !== '1' } }
   })
 
@@ -839,7 +973,7 @@ export function createApp(store: Store, cfg: AppConfig) {
     await onDoc(ctx, ctx.params.docId, 'view', { query: true })
     const { doc, room } = await readyRoom(ctx.params.docId)
     const r = await tex.compile(doc.id, snapshot(room.doc), blobs)
-    if (!r.pdf) throw new HttpError(422, '编译没有生成 PDF：' + (r.issues.find((i) => i.level === 'error')?.message ?? ''))
+    if (!r.pdf) throw new HttpError(422, L('编译没有生成 PDF：') + (r.issues.find((i) => i.level === 'error')?.message ?? ''))
     return { __file: { path: r.pdf, name: `${doc.title}.pdf`, type: 'application/pdf' } }
   })
 
@@ -852,7 +986,7 @@ export function createApp(store: Store, cfg: AppConfig) {
         const out = await tex.latexToDocx(doc.id, snapshot(room.doc), blobs, ref && ref.endsWith('.docx') ? ref : null)
         return { __file: { path: out, name: `${doc.title}.docx`, type: DOCX, cleanup: true } }
       } catch (err: any) {
-        throw new HttpError(422, String(err?.message ?? err).slice(0, 400))
+        throw new HttpError(422, err instanceof MsgError ? err.msg : String(err?.message ?? err).slice(0, 400))
       }
     })
   })
@@ -870,9 +1004,9 @@ export function createApp(store: Store, cfg: AppConfig) {
   on('GET', '/v1/docs/:docId/source', async (ctx): Promise<FileReply> => {
     const { doc } = await onDoc(ctx, ctx.params.docId, 'view', { query: true })
     const f = await sourceFile(doc)
-    if (!f || !doc.source_name) throw new HttpError(404, '这个项目没有导入原件')
+    if (!f || !doc.source_name) throw new HttpError(404, L('这个项目没有导入原件'))
     const ext = path.extname(doc.source_name)
-    return { __file: { path: f, name: `${doc.title}（原件）${ext}`, type: mimeOf(doc.source_name) } }
+    return { __file: { path: f, name: render(L('{0}（原件）{1}', doc.title, ext), ctx.lang), type: mimeOf(doc.source_name) } }
   })
 
   // ---- tasks
@@ -882,13 +1016,13 @@ export function createApp(store: Store, cfg: AppConfig) {
   })
 
   async function createReplaceTask(docId: string, uid: string, find: string, replace: string) {
-    if (!find || find.length > 200 || replace.length > 200) throw new HttpError(400, '查找内容需要 1 到 200 个字符')
-    if (find === replace) throw new HttpError(400, '查找和替换的内容相同')
+    if (!find || find.length > 200 || replace.length > 200) throw new HttpError(400, L('查找内容需要 1 到 200 个字符'))
+    if (find === replace) throw new HttpError(400, L('查找和替换的内容相同'))
     return store.createTask({
       id: rid('t'),
       doc_id: docId,
       kind: 'replace_term',
-      title: `把“${find}”替换为“${replace}”`,
+      title: String(L('把“{0}”替换为“{1}”', find, replace)),
       params: { find, replace },
       status: 'queued',
       epoch: 1,
@@ -901,7 +1035,7 @@ export function createApp(store: Store, cfg: AppConfig) {
     const { doc } = await readyRoom(ctx.params.docId)
     const body = (await ctx.body()) ?? {}
     const kind = String(body.kind ?? 'replace_term')
-    if (kind !== 'replace_term') throw new HttpError(400, '暂不支持这种任务')
+    if (kind !== 'replace_term') throw new HttpError(400, L('暂不支持这种任务'))
     return { task: await createReplaceTask(doc.id, u.uid, String(body.find ?? ''), String(body.replace ?? '')) }
   })
 
@@ -910,24 +1044,24 @@ export function createApp(store: Store, cfg: AppConfig) {
   const sha256 = (b: Buffer | string) => createHash('sha256').update(b).digest('hex')
   function photoBytes(dataUrl: unknown): { img: Buffer; ext: string } {
     const m = /^data:image\/(jpeg|png);base64,([A-Za-z0-9+/=]+)$/.exec(String(dataUrl ?? ''))
-    if (!m) throw new HttpError(400, '需要一张摄像头拍的照片（JPEG 或 PNG）')
+    if (!m) throw new HttpError(400, L('需要一张摄像头拍的照片（JPEG 或 PNG）'))
     const img = Buffer.from(m[2], 'base64')
     const jpeg = img[0] === 0xff && img[1] === 0xd8
     const png = img.length > 8 && img.readUInt32BE(0) === 0x89504e47
-    if (img.length < 1000 || img.length > 6 * 1024 * 1024 || !(jpeg || png)) throw new HttpError(400, '照片无效或太大（最大 6 MB）')
+    if (img.length < 1000 || img.length > 6 * 1024 * 1024 || !(jpeg || png)) throw new HttpError(400, L('照片无效或太大（最大 6 MB）'))
     return { img, ext: jpeg ? '.jpg' : '.png' }
   }
   async function verifyFace(uid: string, photo: unknown) {
-    if (!cfg.face) throw new HttpError(503, '人脸核验服务没有配置，暂时不能签字盖章')
+    if (!cfg.face) throw new HttpError(503, L('人脸核验服务没有配置，暂时不能签字盖章'))
     const acct = await store.getAccount(uid)
-    if (!acct?.face_embedding?.length) throw new HttpError(412, '请先登记本人人脸（右上角头像 → 人脸登记）：签字、盖章都需要刷脸确认本人')
+    if (!acct?.face_embedding?.length) throw new HttpError(412, L('请先登记本人人脸（右上角头像 → 人脸登记）：签字、盖章都需要刷脸确认本人'))
     const { img, ext } = photoBytes(photo)
     const c = checkPhoto(await cfg.face.analyze(img))
     if (!c.ok) throw new HttpError(422, c.reason!)
     const score = Math.round(cosine(c.analysis.embedding!, acct.face_embedding) * 1000) / 1000
     if (score < MATCH_THRESHOLD) {
       log('face mismatch', { uid, score })
-      throw new HttpError(403, `人脸与登记的本人不一致（相似度 ${score.toFixed(2)}，需要 ${MATCH_THRESHOLD} 以上），不能签署`)
+      throw new HttpError(403, L('人脸与登记的本人不一致（相似度 {0}，需要 {1} 以上），不能签署', score.toFixed(2), MATCH_THRESHOLD))
     }
     return { acct, score, img, ext, sha: sha256(img) }
   }
@@ -935,8 +1069,8 @@ export function createApp(store: Store, cfg: AppConfig) {
   on('POST', '/v1/me/face', async (ctx) => {
     const u = await user(ctx)
     const body = (await ctx.body()) ?? {}
-    if (body.consent !== true) throw new HttpError(400, '登记人脸需要你明确同意')
-    if (!cfg.face) throw new HttpError(503, '人脸核验服务没有配置')
+    if (body.consent !== true) throw new HttpError(400, L('登记人脸需要你明确同意'))
+    if (!cfg.face) throw new HttpError(503, L('人脸核验服务没有配置'))
     const { img, ext } = photoBytes(body.photo)
     const c = checkPhoto(await cfg.face.analyze(img))
     if (!c.ok) throw new HttpError(422, c.reason!)
@@ -953,7 +1087,7 @@ export function createApp(store: Store, cfg: AppConfig) {
   on('GET', '/v1/me/face/photo', async (ctx): Promise<FileReply> => {
     const u = await user(ctx, true)
     const a = await store.getAccount(u.uid)
-    if (!a?.face_photo) throw new HttpError(404, '还没有登记人脸')
+    if (!a?.face_photo) throw new HttpError(404, L('还没有登记人脸'))
     return { __file: { path: a.face_photo, name: 'face' + path.extname(a.face_photo), type: a.face_photo.endsWith('.png') ? 'image/png' : 'image/jpeg', inline: true } }
   })
 
@@ -1017,14 +1151,14 @@ export function createApp(store: Store, cfg: AppConfig) {
     const { doc, room } = await readyRoom(ctx.params.docId)
     const body = (await ctx.body()) ?? {}
     const m = /^data:image\/png;base64,([A-Za-z0-9+/=]+)$/.exec(String(body.image ?? ''))
-    if (!m) throw new HttpError(400, '签名需要是 PNG 图片')
+    if (!m) throw new HttpError(400, L('签名需要是 PNG 图片'))
     const png = Buffer.from(m[1], 'base64')
-    if (png.length < 40 || png.length > 3 * 1024 * 1024 || png.readUInt32BE(0) !== 0x89504e47) throw new HttpError(400, '签名图片无效或太大（最大 3 MB）')
+    if (png.length < 40 || png.length > 3 * 1024 * 1024 || png.readUInt32BE(0) !== 0x89504e47) throw new HttpError(400, L('签名图片无效或太大（最大 3 MB）'))
     const spotId = String(body.spot_id ?? '')
     const spot = findSignSpots(room.doc).find((s) => s.id === spotId)
-    if (!spot) throw new HttpError(404, '没有找到这个签字位置，文档可能刚被修改，请刷新后再试')
-    if (spot.signed) throw new HttpError(409, '这里已经签过了')
-    if (spot.kind === 'date') throw new HttpError(400, '日期会在签字时自动填写')
+    if (!spot) throw new HttpError(404, L('没有找到这个签字位置，文档可能刚被修改，请刷新后再试'))
+    if (spot.signed) throw new HttpError(409, L('这里已经签过了'))
+    if (spot.kind === 'date') throw new HttpError(400, L('日期会在签字时自动填写'))
     // the person, not the session, signs: a fresh face match against the enrolled face
     const face = await verifyFace(u.uid, body.photo)
     const blob = await blobs.put(png)
@@ -1036,13 +1170,13 @@ export function createApp(store: Store, cfg: AppConfig) {
     await writeOnce(room, 'human', u.uid, null, (d) => {
       const spots = findSignSpots(d)
       const cur = spots.find((s) => s.id === spotId)
-      if (!cur || cur.signed) throw new HttpError(409, '这个位置刚被修改或已经签过，请刷新后再试')
+      if (!cur || cur.signed) throw new HttpError(409, L('这个位置刚被修改或已经签过，请刷新后再试'))
       const text = fileById(d, cur.fileId)!.text!
       // edits from the end of the file backwards keep earlier offsets valid
       const date = spots.find((s) => s.fileId === cur.fileId && s.kind === 'date' && s.labelStart > cur.labelStart && s.line - cur.line <= 3)
       if (date) {
         text.delete(date.blankStart, date.blankEnd - date.blankStart)
-        text.insert(date.blankStart, signDate(signedAt, hasCJK(text.toString()), TZ))
+        text.insert(date.blankStart, `\\InkDate{${signDate(signedAt, docLocale(text.toString()), TZ)}}`)
         dated = true
       }
       text.delete(cur.blankStart, cur.blankEnd - cur.blankStart)
@@ -1078,13 +1212,13 @@ export function createApp(store: Store, cfg: AppConfig) {
     const body = (await ctx.body()) ?? {}
     const spotId = String(body.spot_id ?? '')
     const spot = findSignSpots(room.doc).find((s) => s.id === spotId)
-    if (!spot?.signed) throw new HttpError(404, '这个位置没有签名')
+    if (!spot?.signed) throw new HttpError(404, L('这个位置没有签名'))
     const rec = [...(await store.listSignatures(doc.id))].reverse().find((r) => r.event === 'sign' && !r.removed_at && r.path === spot.image)
-    if (rec && rec.user_id !== u.uid && role !== 'owner') throw new HttpError(403, `只能撤销自己的签名；这是 ${rec.user_name ?? '别人'} 签的，需要本人或项目所有者撤销`)
+    if (rec && rec.user_id !== u.uid && role !== 'owner') throw new HttpError(403, L('只能撤销自己的签名；这是 {0} 签的，需要本人或项目所有者撤销', rec.user_name ?? L('别人')))
     const face = await verifyFace(u.uid, body.photo)
     await writeOnce(room, 'human', u.uid, null, (d) => {
       const cur = findSignSpots(d).find((s) => s.id === spotId)
-      if (!cur?.signed) throw new HttpError(409, '这个位置刚被修改，请刷新后再试')
+      if (!cur?.signed) throw new HttpError(409, L('这个位置刚被修改，请刷新后再试'))
       const text = fileById(d, cur.fileId)!.text!
       // the date this signature filled in goes back to a blank as well (the next date line within 3 lines)
       const src = text.toString()
@@ -1094,10 +1228,11 @@ export function createApp(store: Store, cfg: AppConfig) {
         return i < 0 ? src.length : i
       }
       const after = src.slice(cur.blankEnd, lineEnd(cur.blankEnd, 4))
-      const dm = /(?:日期|date)[^：:\n]{0,8}[：:][ \t]*(\d{4}年\d{1,2}月\d{1,2}日|\d{4}-\d{2}-\d{2})/i.exec(after)
+      // dates are written as \InkDate{…}; older documents have the bare date after a date label
+      const dm = /()(\\InkDate\{[^{}]*\})/.exec(after) ?? /(?:日期|date)[^：:\n]{0,8}[：:][ \t]*()(\d{4}年\d{1,2}月\d{1,2}日|\d{4}-\d{2}-\d{2})/i.exec(after)
       if (dm) {
-        const at = cur.blankEnd + dm.index + dm[0].length - dm[1].length
-        text.delete(at, dm[1].length)
+        const at = cur.blankEnd + dm.index + dm[0].length - dm[2].length
+        text.delete(at, dm[2].length)
         text.insert(at, '\\underline{\\hspace{4cm}}')
       }
       text.delete(cur.blankStart, cur.blankEnd - cur.blankStart)
@@ -1128,9 +1263,9 @@ export function createApp(store: Store, cfg: AppConfig) {
   on('GET', '/v1/docs/:docId/evidence/:sigId/photo', async (ctx): Promise<FileReply> => {
     const { u, role } = await onDoc(ctx, ctx.params.docId, 'view', { query: true })
     const rec = (await store.listSignatures(ctx.params.docId)).find((r) => r.id === ctx.params.sigId)
-    if (!rec?.photo_path) throw new HttpError(404, '没有这张核验照片')
+    if (!rec?.photo_path) throw new HttpError(404, L('没有这张核验照片'))
     // biometric evidence: only the person in it and the project owner
-    if (rec.user_id !== u!.uid && role !== 'owner') throw new HttpError(403, '核验照片只有本人和项目所有者可以查看')
+    if (rec.user_id !== u!.uid && role !== 'owner') throw new HttpError(403, L('核验照片只有本人和项目所有者可以查看'))
     return { __file: { path: rec.photo_path, name: rec.id + path.extname(rec.photo_path), type: rec.photo_path.endsWith('.png') ? 'image/png' : 'image/jpeg', inline: true } }
   })
 
@@ -1143,27 +1278,30 @@ export function createApp(store: Store, cfg: AppConfig) {
   on('POST', '/v1/docs/:docId/chat', async (ctx) => {
     const u = (await onDoc(ctx, ctx.params.docId, 'edit')).u!
     const { doc } = await readyRoom(ctx.params.docId)
-    const text = String((await ctx.body())?.text ?? '').trim()
-    if (!text || text.length > 2000) throw new HttpError(400, '消息需要 1 到 2000 个字符')
+    const body = (await ctx.body()) ?? {}
+    const text = String(body.text ?? '').trim()
+    if (!text || text.length > 2000) throw new HttpError(400, L('消息需要 1 到 2000 个字符'))
     const mine = await store.addChat({ id: rid('m'), doc_id: doc.id, role: 'user', user_id: u.uid, text, task_id: null })
-    const say = (reply: string, task_id: string | null = null) => store.addChat({ id: rid('m'), doc_id: doc.id, role: 'agent', user_id: null, text: reply, task_id })
-    const intent = parseIntent(text)
+    const say = (reply: LocalMsg, task_id: string | null = null) => store.addChat({ id: rid('m'), doc_id: doc.id, role: 'agent', user_id: null, text: String(reply), i18n: reply.toJSON(), task_id })
+    const titleOf = (t: { params: Record<string, unknown> }) => L('把“{0}”替换为“{1}”', String(t.params.find ?? ''), String(t.params.replace ?? ''))
+    // the chat buttons say what they mean; typed text is read in any interface language
+    const intent: Intent = body.command === 'stop' || body.command === 'revert' ? { kind: body.command } : parseIntent(text)
     let reply
     try {
       if (intent.kind === 'replace_term') {
         const t = await createReplaceTask(doc.id, u.uid, intent.find, intent.replace)
-        reply = await say(`好的，我把源稿里的“${intent.find}”逐处改成“${intent.replace}”。命令、注释和 \\label、\\cite 这类参数不动；有人正在输入的段落先跳过，等他们停下再改。`, t.id)
+        reply = await say(L('好的，我把源稿里的“{0}”逐处改成“{1}”。命令、注释和 \\label、\\cite 这类参数不动；有人正在输入的段落先跳过，等他们停下再改。', intent.find, intent.replace), t.id)
       } else if (intent.kind === 'stop') {
         const running = (await store.listTasks(doc.id)).find((t) => t.status === 'running' || t.status === 'queued')
-        if (!running) reply = await say('现在没有正在进行的任务。')
+        if (!running) reply = await say(L('现在没有正在进行的任务。'))
         else {
           const t = await stopTask(running)
           const n = Number((t.progress as any)?.applied ?? 0)
-          reply = await say(`已停止这个任务（${t.title}）。停止前完成的 ${n} 处保留在源稿里，之后的写入都会被服务端拒绝。要连这些也撤掉，跟我说“撤回”。`, t.id)
+          reply = await say(L('已停止这个任务（{0}）。停止前完成的 {1} 处保留在源稿里，之后的写入都会被服务端拒绝。要连这些也撤掉，跟我说“撤回”。', titleOf(t), n), t.id)
         }
       } else if (intent.kind === 'revert') {
         const t = (await store.listTasks(doc.id)).find((x) => !x.reverted_at && (Number((x.report as any)?.applied ?? (x.progress as any)?.applied ?? 0) > 0 || x.status === 'running'))
-        if (!t) reply = await say('没有可以撤回的任务。')
+        if (!t) reply = await say(L('没有可以撤回的任务。'))
         else {
           const r = await withLock('task:' + t.id, async () => {
             const stopped = await stopTask(t)
@@ -1172,21 +1310,18 @@ export function createApp(store: Store, cfg: AppConfig) {
             await store.updateTask(stopped.id, { reverted_at: new Date().toISOString(), revert_report: report })
             return report
           })
-          reply = await say(
-            `已撤回这个任务（${t.title}）：移除我写的 ${r.removedChars} 个字，恢复原文 ${r.restoredChars} 个字。` +
-              (r.interleaved.length ? `${r.interleaved.join('、')} 里有人在我写的文字中间补充了内容，已原样保留，请对照一下。` : ''),
-            t.id,
-          )
+          const done = L('已撤回这个任务（{0}）：移除我写的 {1} 个字，恢复原文 {2} 个字。', titleOf(t), r.removedChars, r.restoredChars)
+          reply = await say(r.interleaved.length ? L('{0}{1}', done, L('{0} 里有人在我写的文字中间补充了内容，已原样保留，请对照一下。', r.interleaved.join(', '))) : done, t.id)
         }
       } else if (intent.kind === 'sign') {
-        reply = await say('签字和盖章不能由 agent 代办：必须由本人在“签署”里刷脸确认后亲自签。我做的每一处修改也都记在指派我的人名下。')
+        reply = await say(L('签字和盖章不能由 agent 代办：必须由本人在“签署”里刷脸确认后亲自签。我做的每一处修改也都记在指派我的人名下。'))
       } else {
         reply = await say(
-          '我现在还没有接入语言模型，能做的是：在整个项目里查找替换（逐处修改，可以随时停止或撤回）。可以这样说：\n· 把“方法”替换为“分析框架”\n· agent → 智能体\n· 停止\n· 撤回',
+          L('我现在还没有接入语言模型，能做的是：在整个项目里查找替换（逐处修改，可以随时停止或撤回）。可以这样说：\n· 把“方法”替换为“分析框架”\n· agent → 智能体\n· 停止\n· 撤回'),
         )
       }
     } catch (err) {
-      reply = await say(`没有执行：${err instanceof HttpError ? err.message : String((err as Error)?.message ?? err)}`)
+      reply = await say(L('没有执行：{0}', err instanceof HttpError && err.msg ? err.msg : String((err as Error)?.message ?? err)))
     }
     return { messages: [mine, reply] }
   })
@@ -1219,14 +1354,14 @@ export function createApp(store: Store, cfg: AppConfig) {
   on('POST', '/v1/ops/:opId/revert', async (ctx) => {
     const opId = decodeURIComponent(ctx.params.opId)
     const rc = await store.getReceipt(opId)
-    if (!rc) throw new HttpError(404, '没有找到这项已应用的修改')
+    if (!rc) throw new HttpError(404, L('没有找到这项已应用的修改'))
     const u = (await onDoc(ctx, rc.doc_id, 'edit')).u!
     return withLock('op:' + opId, async () => {
       const r = await store.getReceipt(opId)
-      if (!r || r.status !== 'applied' || !r.session_id) throw new HttpError(404, '没有找到这项已应用的修改')
-      if (r.reverted_at) throw new HttpError(409, '这一项已经撤回')
+      if (!r || r.status !== 'applied' || !r.session_id) throw new HttpError(404, L('没有找到这项已应用的修改'))
+      if (r.reverted_at) throw new HttpError(409, L('这一项已经撤回'))
       const t = await taskOr404(r.task_id)
-      if (t.reverted_at) throw new HttpError(409, '整个任务已经撤回')
+      if (t.reverted_at) throw new HttpError(409, L('整个任务已经撤回'))
       const report = await revertSessions(r.doc_id, [r.session_id], u.uid, r.task_id)
       await store.markReceiptReverted(opId)
       return { report }
@@ -1312,7 +1447,7 @@ export function createApp(store: Store, cfg: AppConfig) {
     let size = 0
     for await (const c of req) {
       size += (c as Buffer).length
-      if (size > limit) throw new HttpError(413, '文件太大')
+      if (size > limit) throw new HttpError(413, L('文件太大'))
       chunks.push(c as Buffer)
     }
     return Buffer.concat(chunks)
@@ -1328,7 +1463,7 @@ export function createApp(store: Store, cfg: AppConfig) {
     try {
       size = (await stat(f.path)).size
     } catch {
-      res.writeHead(404, { 'content-type': 'application/json' }).end(JSON.stringify({ error: '文件不存在' }))
+      res.writeHead(404, { 'content-type': 'application/json' }).end(JSON.stringify({ error: L('文件不存在') }))
       return
     }
     res.writeHead(200, {
@@ -1394,6 +1529,7 @@ export function createApp(store: Store, cfg: AppConfig) {
       res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
       res.end(JSON.stringify(body))
     }
+    const lang = requestLang(req, url.searchParams)
     for (const [m, re, keys, h] of routes) {
       if (m !== method) continue
       const match = re.exec(url.pathname)
@@ -1404,6 +1540,7 @@ export function createApp(store: Store, cfg: AppConfig) {
         let bodyP: Promise<any> | null = null
         const ctx: Ctx = {
           req,
+          lang,
           params,
           query: url.searchParams,
           raw: (limit) => readRaw(req, limit),
@@ -1426,10 +1563,10 @@ export function createApp(store: Store, cfg: AppConfig) {
         }
         sendJson(200, out)
       } catch (err) {
-        if (err instanceof HttpError) sendJson(err.status, { error: err.message })
+        if (err instanceof HttpError) sendJson(err.status, { error: err.msg ? render(err.msg, lang) : err.message, code: err.msg?.key ?? null })
         else {
           log('request failed', { method, path: url.pathname, err: String((err as Error)?.stack ?? err) })
-          sendJson(500, { error: '服务器内部错误' })
+          sendJson(500, { error: L('服务器内部错误') })
         }
       }
       return

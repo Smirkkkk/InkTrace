@@ -31,6 +31,7 @@ const app = createApp(store, {
   pandoc: process.env.INKTRACE_PANDOC || 'pandoc',
   sandbox: process.env.INKTRACE_SANDBOX === 'none' ? 'none' : process.env.INKTRACE_SANDBOX === 'bwrap' ? 'bwrap' : undefined,
   devLogin: process.env.INKTRACE_DEV_LOGIN === '1',
+  compileTimeoutMs: Number(process.env.INKTRACE_COMPILE_TIMEOUT || 0) * 1000 || undefined,
 })
 // face verification for signing: needs scripts/setup-face.sh, then INKTRACE_FACE_PYTHON and INKTRACE_FACE_MODELS
 if (process.env.INKTRACE_FACE_PYTHON && process.env.INKTRACE_FACE_MODELS) {

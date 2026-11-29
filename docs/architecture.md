@@ -1,0 +1,88 @@
+# How it works
+
+Three promises shape InkTrace. This page explains how each one is kept.
+
+1. Every character has an author you can trust.
+2. You can stop the agent, and take back exactly what it did, without hurting anyone else's work.
+3. A signature can be traced to a person, a moment and a version of the document.
+
+## The pieces
+
+```text
+browser (CodeMirror + pdf.js) ─┐
+agent worker (a Yjs client)    ├── y-websocket ──▶ room server ──▶ PostgreSQL: update log, sessions, identities, tasks, receipts, signatures
+another browser ───────────────┘                     │
+                                                     ├──▶ blob store: images and other binary files, by sha256
+                                                     └──▶ TeX toolchain in bubblewrap: latexmk, pandoc
+```
+
+| Folder | Role |
+| --- | --- |
+| `packages/document-core` | the document model, shared by everyone: files, authorship, revert plans, LaTeX helpers, signature spots, engine detection |
+| `services/server` | the room server, REST API, accounts and roles, TeX toolchain, signing and evidence |
+| `services/agent-worker` | the agent: claims a task, opens a one-time session, edits, commits receipts |
+| `apps/web` | the browser app |
+| `packages/i18n` | interface languages |
+
+## One shared source
+
+A project is one **room**: a Yjs document with
+
+- `files`: a map from a stable file id to `{ path, text }` for text files, or `{ path, blob: { sha256, bytes, mime } }` for binary ones;
+- `meta`: the main file and the preferred engine.
+
+The room is the only place text lives. The PDF, the Word export, the outline and the search index are all derived from it and never written back. File ids are stable, so renaming a file keeps its history and authorship.
+
+## Authorship you can trust
+
+Yjs gives every inserted character an item id `(client, clock)`. InkTrace makes the **client** part mean something:
+
+- Each connection belongs to a **session**: a person, or one agent task. The server hands out sessions after checking the person's role.
+- The first write from a session binds its Yjs client id to that session. A write that uses someone else's client id closes the connection.
+- Read-only sessions (signers and viewers) are closed if they try to write at all.
+- The server's own writes, such as imports, uploads, reverts and signatures, go through a session too, so they are attributed like everything else.
+
+Authorship of any character is then a lookup: item id → client → session → person (or task → the person who assigned it). That is what colors the source, what the PDF hover shows, and what the history lists.
+
+To place source text on the PDF, InkTrace projects the source to the text a reader would see. It then finds that text in the PDF's text layer, using a little context on each side to pick the right occurrence.
+
+## Stop and revert
+
+An agent task gets a fresh session. Every operation it performs is checked against a **precondition**, namely the text it expects to find, and leaves a **receipt** recording the items it inserted and deleted.
+
+- **Stop** revokes the task's sessions. The server refuses anything they send afterwards; nothing depends on the agent cooperating.
+- **Revert** works on item ids, not on a text diff. It deletes the task's characters that are still visible, and puts back the characters the task deleted, in the same place. Characters written by other people are never touched, even if they sit inside the agent's text; those spots are flagged for review.
+
+The tests replay hundreds of random interleavings of agent and human edits and check that a revert never removes a human's character.
+
+## Compiling
+
+The server writes the project to a build folder and runs `latexmk` inside **bubblewrap**:
+
+- **No network.** TeX Live and pandoc are mounted read-only, and only the job folder is writable. Time, memory and file size are limited, and shell escape is off.
+- **The engine:**
+  - a `% !TeX program = …` line wins, including the `-dev` formats;
+  - otherwise a package that needs a particular engine (`\RequireLuaTeX`, `luatexja`, `fontspec` on pdfLaTeX …) decides;
+  - otherwise the project setting.
+- **The folder:** InkTrace counts which folder the main file's `\input`, `\documentclass`, `\bibliography` and graphics paths resolve from (the project root, or the main file's own folder), runs there, and searches the other one too.
+- **Fonts and caches.** LuaTeX reads a shared font index from the TeX tree, built by `scripts/setup-tex.sh`, and writes its per-run cache into the job folder.
+
+Results are cached by the content of the project, and one document compiles at a time.
+
+Word import runs pandoc with a custom template and a Lua filter. The document's language is read from its script and from Word's `w:lang` tags, and the LaTeX setup matches it (see [Languages](user-guide.md#languages)). Word export uses the original `.docx` as the style reference when there is one.
+
+## Signing
+
+`findSignSpots` scans the source for labels like "Signature:", "Seal:" or "Date:", in all the interface languages, followed by a blank (underscores, `\underline{\hspace{…}}`, a rule, or the end of a line). It uses the same rules on the server, in tests and in the browser.
+
+Signing a spot is one server-side write, made as the signer:
+
+1. The fresh photo is checked for quality: exactly one face, large enough, sharp, well lit. It is then compared with the enrolled face using OpenCV YuNet and SFace, and a cosine similarity of 0.42 or more is a match.
+2. The image is stored, and `\InkSign{image}{name · time · record}` (or `\InkStamp` for a seal) replaces the blank. A following date blank gets `\InkDate{…}`, written the way the document's language writes dates.
+3. A record goes into the evidence table: who, when (in UTC and local time), the face score, the photo's hash, the document's hash, the spot, the client address, and the hash of the previous record. Its own hash covers all of these.
+
+Undoing a signature is a new record, not a deletion. Verifying the chain recomputes every hash from the first record on.
+
+## Languages
+
+Interface text is written in Chinese in the code, as `tr('…')` in the browser and `L('…')` on the server. The Chinese text is the key into one JSON catalog per language. The server keeps messages as keys with parameters until it knows who is reading: an error, an agent reply or a compile message is rendered in each reader's language, and the key also serves as a stable `code` for programs. See [Translating](translating.md).

@@ -2,6 +2,7 @@
 import { randomUUID } from 'node:crypto'
 import type { Receipt } from '@inktrace/document-core'
 import type {
+  Invite,
   ActorRow,
   ActorView,
   DocumentRow,
@@ -116,8 +117,9 @@ export class MemoryStore implements Store {
     const p = this.projects.get(id)
     return p ? { ...p } : null
   }
-  async listProjects(userId?: string): Promise<ProjectListItem[]> {
+  async listProjects(userId?: string, opts: { deleted?: boolean } = {}): Promise<ProjectListItem[]> {
     return [...this.projects.values()]
+      .filter((p) => !!p.deleted_at === !!opts.deleted)
       .filter((p) => !userId || this.members.some((m) => m.project_id === p.id && m.user_id === userId))
       .map((p) => {
         const docs = [...this.documents.values()].filter((d) => d.project_id === p.id).sort((a, b) => a.created_at.localeCompare(b.created_at))
@@ -129,6 +131,37 @@ export class MemoryStore implements Store {
   async touchProject(id: string) {
     const p = this.projects.get(id)
     if (p) p.updated_at = now()
+  }
+  async setProjectDeleted(id: string, by: string | null) {
+    const p = this.projects.get(id)
+    if (p) Object.assign(p, { deleted_at: by ? now() : null, deleted_by: by })
+  }
+  invites: Array<Invite & { token_hash: string }> = []
+  async createInvite(i: { id: string; project_id: string; token_hash: string; role: Role; created_by: string; expires_at: string }) {
+    const row = { ...i, created_at: now(), revoked_at: null, uses: 0 }
+    this.invites.push(row)
+    const { token_hash: _, ...out } = row
+    return { ...out, created_by_name: this.users.get(i.created_by)?.name ?? null }
+  }
+  async findInvite(tokenHash: string) {
+    const r = this.invites.find((x) => x.token_hash === tokenHash)
+    if (!r) return null
+    const { token_hash: _, ...out } = r
+    return { ...out, created_by_name: r.created_by ? this.users.get(r.created_by)?.name ?? null : null }
+  }
+  async listInvites(projectId: string) {
+    const t = now()
+    return this.invites
+      .filter((x) => x.project_id === projectId && !x.revoked_at && x.expires_at > t)
+      .map(({ token_hash: _, ...x }) => ({ ...x, created_by_name: x.created_by ? this.users.get(x.created_by)?.name ?? null : null }))
+  }
+  async revokeInvite(projectId: string, id: string) {
+    const r = this.invites.find((x) => x.id === id && x.project_id === projectId)
+    if (r && !r.revoked_at) r.revoked_at = now()
+  }
+  async countInviteUse(id: string) {
+    const r = this.invites.find((x) => x.id === id)
+    if (r) r.uses++
   }
 
   async createDocument(d: Omit<DocumentRow, 'created_at' | 'updated_at'>) {
@@ -281,8 +314,8 @@ export class MemoryStore implements Store {
     if (r) r.reverted_at = now()
   }
 
-  async addChat(m: Pick<ChatMessage, 'id' | 'doc_id' | 'role' | 'user_id' | 'text' | 'task_id'>) {
-    const row: ChatMessage = { ...m, user_name: m.user_id ? (this.users.get(m.user_id)?.name ?? null) : null, created_at: now() }
+  async addChat(m: Pick<ChatMessage, 'id' | 'doc_id' | 'role' | 'user_id' | 'text' | 'task_id'> & { i18n?: ChatMessage['i18n'] }) {
+    const row: ChatMessage = { ...m, i18n: m.i18n ?? null, user_name: m.user_id ? (this.users.get(m.user_id)?.name ?? null) : null, created_at: now() }
     this.chat.push(row)
     return { ...row }
   }

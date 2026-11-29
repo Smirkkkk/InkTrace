@@ -54,7 +54,7 @@ async function api(p: string, body?: unknown, auth = token) {
   const raw = body instanceof Uint8Array
   const r = await fetch(base + p, {
     method: body === undefined ? 'GET' : 'POST',
-    headers: { ...(raw ? {} : { 'content-type': 'application/json' }), ...(auth ? { authorization: 'Bearer ' + auth } : {}) },
+    headers: { 'accept-language': 'zh-CN', ...(raw ? {} : { 'content-type': 'application/json' }), ...(auth ? { authorization: 'Bearer ' + auth } : {}) },
     body: body === undefined ? undefined : raw ? (body as any) : JSON.stringify(body),
   })
   const j = await r.json()
@@ -281,7 +281,7 @@ describe('TeX toolchain (compile, DOCX import and export)', () => {
     expect(r.spots.filter((s: any) => s.kind === 'date')).toHaveLength(1) // the first block's date is filled now
     const main = (await files(docId)).find((f) => f.path === 'main.tex')!.text!
     expect(main).toContain(`\\InkSign{${signed.image}}{作者A `)
-    expect(main).toMatch(/日期：\d{4}年\d{1,2}月\d{1,2}日/)
+    expect(main).toMatch(/日期：\\InkDate\{\d{4}年\d{1,2}月\d{1,2}日\}/)
     expect(main).toContain('\\providecommand{\\InkSign}')
     expect(main).toContain('\\providecommand{\\InkStamp}')
     // a seal goes in as a stamp

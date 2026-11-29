@@ -1,4 +1,5 @@
 /** Small DOM helpers, icons, toasts and modals (no framework). */
+import { lang, tr } from './i18n'
 
 export const esc = (s: unknown) =>
   String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]!)
@@ -41,6 +42,7 @@ const ICONS: Record<string, string> = {
   camera: '<path d="M4 8h3l2-3h6l2 3h3v11H4z"/><circle cx="12" cy="13" r="3.5"/>',
   lock: '<rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/>',
   shield: '<path d="M12 3l8 3v6c0 5-3.5 8-8 9-4.5-1-8-4-8-9V6z"/><path d="M9 12l2 2 4-4"/>',
+  globe: '<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/>',
   send: '<path d="M4 12l16-8-6 16-3-7z"/><path d="M11 13l9-9"/>',
   trash: '<path d="M4 7h16M10 11v6M14 11v6"/><path d="M6 7l1 13h10l1-13M9 7V4h6v3"/>',
 }
@@ -65,15 +67,14 @@ export function initials(name: string) {
 
 export function ago(iso: string | number) {
   const t = typeof iso === 'number' ? iso : Date.parse(iso)
-  const s = Math.max(0, Math.round((Date.now() - t) / 1000))
-  if (s < 45) return '刚刚'
-  const m = Math.round(s / 60)
-  if (m < 60) return `${m} 分钟前`
-  const h = Math.round(m / 60)
-  if (h < 24) return `${h} 小时前`
-  const d = Math.round(h / 24)
-  if (d < 30) return `${d} 天前`
-  return new Date(t).toLocaleDateString()
+  const s = Math.round((t - Date.now()) / 1000)
+  const rtf = new Intl.RelativeTimeFormat(lang, { numeric: 'auto' })
+  const a = Math.abs(s)
+  if (a < 45) return rtf.format(0, 'second')
+  if (a < 3600) return rtf.format(Math.round(s / 60), 'minute')
+  if (a < 86400) return rtf.format(Math.round(s / 3600), 'hour')
+  if (a < 30 * 86400) return rtf.format(Math.round(s / 86400), 'day')
+  return new Date(t).toLocaleDateString(lang)
 }
 
 let toastRoot: HTMLElement | null = null
@@ -95,7 +96,7 @@ export function modal(title: string, bodyHtml: string, footerHtml = ''): { root:
   const scrim = document.createElement('div')
   scrim.className = 'scrim'
   scrim.innerHTML = `<div class="modal" role="dialog" aria-modal="true" aria-label="${esc(title)}">
-    <header><h3>${esc(title)}</h3><button class="btn ghost sm" data-close aria-label="关闭">${icon('x')}</button></header>
+    <header><h3>${esc(title)}</h3><button class="btn ghost sm" data-close aria-label="${tr('关闭')}">${icon('x')}</button></header>
     <div class="body">${bodyHtml}</div>${footerHtml ? `<footer>${footerHtml}</footer>` : ''}</div>`
   const close = () => {
     scrim.remove()

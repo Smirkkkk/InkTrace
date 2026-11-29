@@ -67,10 +67,10 @@ afterAll(async () => {
   await app.close()
 })
 
-async function call(p: string, body?: unknown, token?: string) {
+async function call(p: string, body?: unknown, token?: string, lang = 'zh-CN') {
   const r = await fetch(base + p, {
     method: body === undefined ? 'GET' : 'POST',
-    headers: { 'content-type': 'application/json', ...(token ? { authorization: 'Bearer ' + token } : {}) },
+    headers: { 'content-type': 'application/json', 'accept-language': lang, ...(token ? { authorization: 'Bearer ' + token } : {}) },
     body: body === undefined ? undefined : JSON.stringify(body),
   })
   return { status: r.status, json: await r.json() }
@@ -88,6 +88,13 @@ describe('accounts', () => {
     expect((await ok('/v1/me', undefined, t)).name).toBe('李安')
     expect((await call('/v1/auth/register', { login: 'linan', name: 'x', password: 'secret123' })).status).toBe(409)
     expect((await call('/v1/auth/register', { login: 'weak', name: 'x', password: 'short' })).json.error).toMatch(/至少 8 位/)
+    // the same refusal in the reader's language, with a stable code
+    const en = await call('/v1/auth/register', { login: 'weak', name: 'x', password: 'short' }, undefined, 'en-US,en;q=0.9')
+    expect(en.json.error).toMatch(/8 characters/)
+    const ja = await call('/v1/auth/register', { login: 'weak', name: 'x', password: 'short' }, undefined, 'ja')
+    expect(ja.json.code).toBe(en.json.code)
+    expect(ja.json.error).not.toBe(en.json.error)
+    expect((await call('/v1/auth/register?lang=ar', { login: 'weak', name: 'x', password: 'short' })).json.error).toMatch(/[\u0600-\u06ff]/)
     expect((await call('/v1/auth/login', { login: 'linan', password: 'wrong-pass1' })).status).toBe(401)
     const t2 = (await ok('/v1/auth/login', { login: 'linan', password: 'secret123' })).token
     await ok('/v1/auth/logout', {}, t2)
@@ -148,6 +155,61 @@ describe('project permissions', () => {
   })
 })
 
+describe('deleting and sharing projects', () => {
+  it('moves a project to the trash, closes it for everyone, and lets the owner restore it', async () => {
+    const owner = await register('del-owner', '所有者甲')
+    const editor = await register('del-editor', '编辑乙')
+    const { project, document } = await ok('/v1/projects', { template: 'blank' }, owner)
+    await ok(`/v1/projects/${project.id}/members`, { login: 'del-editor', role: 'editor' }, owner)
+    expect((await call(`/v1/projects/${project.id}/delete`, {}, editor)).status).toBe(403)
+    await ok(`/v1/projects/${project.id}/delete`, {}, owner)
+    expect((await ok('/v1/projects', undefined, owner)).projects.map((p: any) => p.id)).not.toContain(project.id)
+    expect((await ok('/v1/projects?deleted=1', undefined, owner)).projects.map((p: any) => p.id)).toContain(project.id)
+    expect((await ok('/v1/projects?deleted=1', undefined, editor)).projects).toHaveLength(0)
+    expect((await call(`/v1/docs/${document.id}`, undefined, editor)).status).toBe(410)
+    expect((await call(`/v1/docs/${document.id}/sessions`, {}, owner)).status).toBe(410)
+    expect((await call(`/v1/projects/${project.id}/restore`, {}, editor)).status).toBe(403)
+    await ok(`/v1/projects/${project.id}/restore`, {}, owner)
+    expect((await call(`/v1/docs/${document.id}`, undefined, editor)).status).toBe(200)
+  })
+
+  it('shares with a link that joins with its role, never lowers a role, and can be revoked', async () => {
+    const owner = await register('inv-owner', '所有者丙')
+    const guest = await register('inv-guest', '访客丁')
+    const { project, document } = await ok('/v1/projects', { template: 'blank' }, owner)
+    expect((await call(`/v1/projects/${project.id}/invites`, { role: 'owner' }, owner)).status).toBe(400)
+    const link = await ok(`/v1/projects/${project.id}/invites`, { role: 'signer' }, owner)
+    expect(link.path).toBe('/join/' + link.token)
+    // readable before logging in, so the login page can say what it is for
+    const info = await ok(`/v1/invites/${link.token}`)
+    expect(info).toMatchObject({ project: { id: project.id }, role: 'signer', invited_by: '所有者丙' })
+    expect((await call(`/v1/invites/${link.token}/accept`, {})).status).toBe(401)
+    expect(await ok(`/v1/invites/${link.token}/accept`, {}, guest)).toEqual({ project_id: project.id, role: 'signer' })
+    expect((await ok(`/v1/docs/${document.id}/sessions`, {}, guest)).readonly).toBe(true)
+    // a viewer link does not downgrade the signer, and the owner stays owner
+    const viewerLink = await ok(`/v1/projects/${project.id}/invites`, { role: 'viewer' }, owner)
+    expect((await ok(`/v1/invites/${viewerLink.token}/accept`, {}, guest)).role).toBe('signer')
+    expect((await ok(`/v1/invites/${viewerLink.token}/accept`, {}, owner)).role).toBe('owner')
+    const listed = (await ok(`/v1/projects/${project.id}/invites`, undefined, owner)).invites
+    expect(listed.find((i: any) => i.id === link.invite.id).uses).toBe(1)
+    expect(JSON.stringify(listed)).not.toContain(link.token)
+    expect((await call(`/v1/projects/${project.id}/invites`, undefined, guest)).status).toBe(403)
+    await ok(`/v1/projects/${project.id}/invites/${link.invite.id}/revoke`, {}, owner)
+    expect((await call(`/v1/invites/${link.token}`)).status).toBe(404)
+    expect((await call('/v1/invites/not-a-real-token-at-all')).status).toBe(404)
+  })
+
+  it('lets members leave, but not the only owner', async () => {
+    const owner = await register('leave-owner', '所有者戊')
+    const ed = await register('leave-ed', '编辑己')
+    const { project } = await ok('/v1/projects', { template: 'blank' }, owner)
+    await ok(`/v1/projects/${project.id}/members`, { login: 'leave-ed', role: 'editor' }, owner)
+    expect((await call(`/v1/projects/${project.id}/leave`, {}, owner)).status).toBe(400)
+    await ok(`/v1/projects/${project.id}/leave`, {}, ed)
+    expect((await ok('/v1/projects', undefined, ed)).projects).toHaveLength(0)
+  })
+})
+
 describe('face-checked signing and the evidence chain', () => {
   it('needs an enrolled face and a matching fresh photo, and records a verifiable chain', async () => {
     const owner = await register('jiafang', '张明')
@@ -182,7 +244,7 @@ describe('face-checked signing and the evidence chain', () => {
     const main = (await ok(`/v1/docs/${docId}/files?content=1`, undefined, owner)).files.find((f: any) => f.path === 'main.tex').text
     expect(main).toContain(`\\InkSign{${rec.path}}{李四 `)
     expect(main).toContain(`#${rec.id.slice(1, 9)}}`)
-    expect(main).toMatch(/日期：\d{4}年\d{1,2}月\d{1,2}日/)
+    expect(main).toMatch(/日期：\\InkDate\{\d{4}年\d{1,2}月\d{1,2}日\}/)
 
     // the evidence photo is visible to the signer and the owner only
     const viewer = await register('viewer2', '旁观')
@@ -200,7 +262,7 @@ describe('face-checked signing and the evidence chain', () => {
     expect(u.records[1].ref_id).toBe(rec.id)
     expect(u.chain).toMatchObject({ ok: true, length: 2 })
     const after = (await ok(`/v1/docs/${docId}/files?content=1`, undefined, owner)).files.find((f: any) => f.path === 'main.tex').text
-    expect(after).not.toMatch(/日期：\d{4}年/) // the date the signature filled in is a blank again
+    expect(after).not.toMatch(/日期：(?:\\InkDate\{)?\d{4}年/) // the date the signature filled in is a blank again
 
     // tampering with any stored record breaks the chain
     store.signatures.find((x) => x.id === rec.id)!.user_name = '别人'

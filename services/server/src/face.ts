@@ -13,6 +13,7 @@ import { mkdir, rm, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { randomBytes } from 'node:crypto'
 import type { TexToolchain } from './tex'
+import { L, type LocalMsg } from './i18n'
 
 export interface FaceAnalysis {
   width: number
@@ -26,7 +27,7 @@ export interface FaceAnalysis {
 
 export interface FaceCheck {
   ok: boolean
-  reason?: string
+  reason?: LocalMsg
   analysis: FaceAnalysis
 }
 
@@ -51,16 +52,16 @@ export function cosine(a: number[], b: number[]): number {
 
 /** Is this a usable photo of one person? */
 export function checkPhoto(a: FaceAnalysis): FaceCheck {
-  if (a.error) return { ok: false, reason: '照片读不出来，请重新拍', analysis: a }
+  if (a.error) return { ok: false, reason: L('照片读不出来，请重新拍'), analysis: a }
   const clear = a.faces.filter((f) => f.score >= 0.8)
-  if (!clear.length) return { ok: false, reason: '没有检测到人脸：请正对摄像头，光线充足', analysis: a }
-  if (clear.length > 1) return { ok: false, reason: '画面里有不止一张脸：签署时只能有本人', analysis: a }
+  if (!clear.length) return { ok: false, reason: L('没有检测到人脸：请正对摄像头，光线充足'), analysis: a }
+  if (clear.length > 1) return { ok: false, reason: L('画面里有不止一张脸：签署时只能有本人'), analysis: a }
   const [, , w, h] = clear[0].box
-  if (Math.min(w, h) < Math.min(a.width, a.height) * 0.18 || Math.min(w, h) < 72) return { ok: false, reason: '脸太小：请靠近摄像头', analysis: a }
-  if ((a.sharpness ?? 0) < 12) return { ok: false, reason: '照片太模糊：请保持不动再拍', analysis: a }
-  if ((a.brightness ?? 128) < 35) return { ok: false, reason: '太暗了：请到光线好一点的地方', analysis: a }
-  if ((a.brightness ?? 128) > 235) return { ok: false, reason: '太亮了：请避开强光', analysis: a }
-  if (!a.embedding?.length) return { ok: false, reason: '没能提取人脸特征，请重新拍', analysis: a }
+  if (Math.min(w, h) < Math.min(a.width, a.height) * 0.18 || Math.min(w, h) < 72) return { ok: false, reason: L('脸太小：请靠近摄像头'), analysis: a }
+  if ((a.sharpness ?? 0) < 12) return { ok: false, reason: L('照片太模糊：请保持不动再拍'), analysis: a }
+  if ((a.brightness ?? 128) < 35) return { ok: false, reason: L('太暗了：请到光线好一点的地方'), analysis: a }
+  if ((a.brightness ?? 128) > 235) return { ok: false, reason: L('太亮了：请避开强光'), analysis: a }
+  if (!a.embedding?.length) return { ok: false, reason: L('没能提取人脸特征，请重新拍'), analysis: a }
   return { ok: true, analysis: a }
 }
 

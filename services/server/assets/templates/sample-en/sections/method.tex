@@ -1,0 +1,40 @@
+\section{Method}\label{sec:method}
+
+Our method has three parts: \textbf{write identities assigned by the server}, an operation gateway with content preconditions, and revert by item identity. When the agent changes a sentence, the system first checks the target paragraph; if an author is typing there, the agent handles other paragraphs first. Collaboration state is built on CRDTs~\cite{shapiro2011crdt,nicolaescu2016yjs}.
+
+Let $A$ be the characters a task wrote, $D$ the original text it deleted, and $H$ the characters collaborators wrote afterwards. Revert removes only the characters of $A$ that are still visible and restores $D$ in place:
+\begin{equation}
+  \operatorname{revert}(S) = (S \setminus A) \cup D, \qquad H \subseteq \operatorname{revert}(S).
+\end{equation}
+
+Table~\ref{tab:revert} compares three revert methods on our test set.
+
+\begin{table}[htbp]
+  \centering
+  \caption{Three ways to revert}\label{tab:revert}
+  \begin{tabular}{lccc}
+    \toprule
+    Method & Keeps later edits & Deletes others' text & Needs manual review \\
+    \midrule
+    Restore whole file & no & often & --- \\
+    Text diff & partly & sometimes & often \\
+    Item identity (ours) & yes & never observed & rarely \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+Figure~\ref{fig:flow} shows one agent operation.
+
+\begin{figure}[htbp]
+  \centering
+  \begin{tikzpicture}[box/.style={draw, rounded corners, minimum height=8mm, inner xsep=3mm}, node distance=8mm, >={Stealth}]
+    \node[box] (a) {Claim task};
+    \node[box, right=of a] (b) {One-time session};
+    \node[box, right=of b] (c) {Edit source};
+    \node[box, right=of c] (d) {Commit receipt};
+    \draw[->] (a) -- (b);
+    \draw[->] (b) -- (c);
+    \draw[->] (c) -- (d);
+  \end{tikzpicture}
+  \caption{Every agent operation uses a new write session}\label{fig:flow}
+\end{figure}

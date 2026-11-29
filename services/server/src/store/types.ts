@@ -1,4 +1,5 @@
 import type { Receipt } from '@inktrace/document-core'
+import type { Msg } from '@inktrace/i18n'
 
 export type SessionKind = 'human' | 'agent' | 'system' | 'revert'
 export type DocState = 'initializing' | 'ready' | 'failed'
@@ -46,6 +47,22 @@ export interface ProjectRow {
   owner_id: string | null
   created_at: string
   updated_at: string
+  /** in the trash: hidden and closed to everyone; the owner can restore it */
+  deleted_at?: string | null
+  deleted_by?: string | null
+}
+
+/** A share link: whoever opens it while logged in joins the project with `role`. Only a hash of the token is stored. */
+export interface Invite {
+  id: string
+  project_id: string
+  role: Role
+  created_by: string | null
+  created_by_name?: string | null
+  created_at: string
+  expires_at: string
+  revoked_at: string | null
+  uses: number
 }
 
 export interface ProjectListItem extends ProjectRow {
@@ -149,6 +166,8 @@ export interface ChatMessage {
   user_id: string | null
   user_name: string | null
   text: string
+  /** agent replies: the message, so each reader sees it in their language */
+  i18n?: Msg | null
   task_id: string | null
   created_at: string
 }
@@ -214,9 +233,18 @@ export interface Store {
 
   createProject(p: { id: string; title: string; owner_id: string | null }): Promise<ProjectRow>
   getProject(id: string): Promise<ProjectRow | null>
-  /** projects the user is a member of (all projects when userId is omitted) */
-  listProjects(userId?: string): Promise<ProjectListItem[]>
+  /** projects the user is a member of (all projects when userId is omitted); `deleted`: only those in the trash */
+  listProjects(userId?: string, opts?: { deleted?: boolean }): Promise<ProjectListItem[]>
   touchProject(id: string): Promise<void>
+  /** move to the trash (`by` set) or restore (`by` null) */
+  setProjectDeleted(id: string, by: string | null): Promise<void>
+
+  createInvite(i: { id: string; project_id: string; token_hash: string; role: Role; created_by: string; expires_at: string }): Promise<Invite>
+  findInvite(tokenHash: string): Promise<Invite | null>
+  /** links that are not revoked or expired */
+  listInvites(projectId: string): Promise<Invite[]>
+  revokeInvite(projectId: string, id: string): Promise<void>
+  countInviteUse(id: string): Promise<void>
 
   createDocument(d: Omit<DocumentRow, 'created_at' | 'updated_at'>): Promise<DocumentRow>
   getDocument(id: string): Promise<DocumentRow | null>
@@ -251,7 +279,7 @@ export interface Store {
   markReceiptReverted(opId: string): Promise<void>
 
   /** Project conversation with the agent, oldest first (the last `limit`). */
-  addChat(m: Pick<ChatMessage, 'id' | 'doc_id' | 'role' | 'user_id' | 'text' | 'task_id'>): Promise<ChatMessage>
+  addChat(m: Pick<ChatMessage, 'id' | 'doc_id' | 'role' | 'user_id' | 'text' | 'task_id'> & { i18n?: Msg | null }): Promise<ChatMessage>
   listChat(docId: string, limit?: number): Promise<ChatMessage[]>
 
   /** append to the document's evidence chain; prev_hash/record_hash are computed by the caller */

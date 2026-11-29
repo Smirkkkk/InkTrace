@@ -1,5 +1,6 @@
 /** Take one photo with the front camera: preview, capture, retake, confirm. Returns a JPEG data URL. */
 import { esc, icon, modal } from './ui'
+import { tr } from './i18n'
 
 export interface CaptureOptions {
   title: string
@@ -10,11 +11,11 @@ export interface CaptureOptions {
 
 function cameraError(err: unknown): string {
   const name = (err as { name?: string })?.name
-  if (!window.isSecureContext) return '摄像头只能在 https 或 localhost 下使用'
-  if (name === 'NotAllowedError' || name === 'SecurityError') return '没有摄像头权限：请在浏览器地址栏旁允许使用摄像头，然后重试'
-  if (name === 'NotFoundError' || name === 'OverconstrainedError') return '没有找到摄像头'
-  if (name === 'NotReadableError') return '摄像头被别的程序占用了'
-  return '打不开摄像头：' + String((err as Error)?.message ?? err)
+  if (!window.isSecureContext) return tr('摄像头只能在 https 或 localhost 下使用')
+  if (name === 'NotAllowedError' || name === 'SecurityError') return tr('没有摄像头权限：请在浏览器地址栏旁允许使用摄像头，然后重试')
+  if (name === 'NotFoundError' || name === 'OverconstrainedError') return tr('没有找到摄像头')
+  if (name === 'NotReadableError') return tr('摄像头被别的程序占用了')
+  return tr('打不开摄像头：') + String((err as Error)?.message ?? err)
 }
 
 export function captureFace(o: CaptureOptions): Promise<string | null> {
@@ -22,10 +23,10 @@ export function captureFace(o: CaptureOptions): Promise<string | null> {
     const m = modal(
       o.title,
       `<div class="cam">
-        <div class="cam-view"><video playsinline muted autoplay></video><img alt="" hidden><span class="cam-oval"></span><span class="cam-msg">正在打开摄像头…</span></div>
+        <div class="cam-view"><video playsinline muted autoplay></video><img alt="" hidden><span class="cam-oval"></span><span class="cam-msg">${tr('正在打开摄像头…')}</span></div>
         <p class="muted small" style="margin:0">${esc(o.note)}</p>
       </div>`,
-      `<button class="btn" data-close>取消</button><button class="btn" data-retake hidden>${icon('undo')}重拍</button><button class="btn primary" data-shot disabled>${icon('camera')}拍照</button><button class="btn primary" data-ok hidden>${icon('check')}${esc(o.confirm)}</button>`,
+      `<button class="btn" data-close>${tr('取消')}</button><button class="btn" data-retake hidden>${icon('undo')}${tr('重拍')}</button><button class="btn primary" data-shot disabled>${icon('camera')}${tr('拍照')}</button><button class="btn primary" data-ok hidden>${icon('check')}${esc(o.confirm)}</button>`,
     )
     const root = m.root
     const video = root.querySelector('video')!
@@ -59,7 +60,7 @@ export function captureFace(o: CaptureOptions): Promise<string | null> {
         if (done) return stop()
         video.srcObject = stream
         await video.play().catch(() => {})
-        msg.textContent = '正对摄像头，脸放在框里，光线充足'
+        msg.textContent = tr('正对摄像头，脸放在框里，光线充足')
         shot.disabled = false
       } catch (err) {
         msg.textContent = cameraError(err)
@@ -77,7 +78,7 @@ export function captureFace(o: CaptureOptions): Promise<string | null> {
       still.src = photo
       still.hidden = false
       video.hidden = true
-      msg.textContent = '看一下照片是否清楚'
+      msg.textContent = tr('看一下照片是否清楚')
       shot.hidden = true
       retake.hidden = false
       okBtn.hidden = false
@@ -86,7 +87,7 @@ export function captureFace(o: CaptureOptions): Promise<string | null> {
       photo = null
       still.hidden = true
       video.hidden = false
-      msg.textContent = '正对摄像头，脸放在框里，光线充足'
+      msg.textContent = tr('正对摄像头，脸放在框里，光线充足')
       shot.hidden = false
       retake.hidden = true
       okBtn.hidden = true

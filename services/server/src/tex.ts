@@ -13,8 +13,11 @@ import { existsSync, lstatSync, readlinkSync } from 'node:fs'
 import { copyFile, mkdir, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { unzipSync } from 'fflate'
-import { hasCJK, isTextPath, normalizePath, snapshotHash, type Compiler, type Snapshot } from '@inktrace/document-core'
+import { texLang, docxLanguage, strikePackages } from './texlang'
+import { compileDir, engineFor, isTextPath, normalizePath, snapshotHash, type Compiler, type Snapshot } from '@inktrace/document-core'
 import type { BlobStore } from './blobs'
+import { L, LocalMsg, MsgError } from './i18n'
+import type { Msg } from '@inktrace/i18n'
 
 export interface TexConfig {
   /** TeX Live bin dir (contains latexmk, xelatex ...); null = use PATH */
@@ -42,6 +45,8 @@ export interface TexIssue {
   file: string | null
   line: number | null
   message: string
+  /** our own messages (not TeX's), translatable */
+  i18n?: Msg
 }
 
 export interface CompileResult {
@@ -53,6 +58,8 @@ export interface CompileResult {
   issues: TexIssue[]
   ms: number
   at: string
+  /** the program that ran, e.g. "lualatex-dev" */
+  engine?: string
   cached?: boolean
   timedOut?: boolean
 }
@@ -116,6 +123,10 @@ export class TexToolchain {
     const env: Record<string, string> = {
       PATH: [this.cfg.texBin, '/usr/bin', '/bin'].filter(Boolean).join(':'),
       HOME: opts.jobDir,
+      // LuaTeX's font loader needs a writable cache; the TeX tree is read-only in the sandbox.
+      // Read the shared font index from the tree (built by scripts/setup-tex.sh), write per-job caches here.
+      TEXMFVAR: path.join(opts.jobDir, '.texmf-var'),
+      ...(this.texRoot ? { TEXMFCACHE: [path.join(this.texRoot, 'texmf-var'), path.join(opts.jobDir, '.texmf-var')].join(':') } : {}),
       LANG: 'C.UTF-8',
       LC_ALL: 'C.UTF-8',
       TMPDIR: '/tmp',
@@ -255,20 +266,30 @@ export class TexToolchain {
 
   private async doCompile(docId: string, snap: Snapshot, blobs: BlobStore, hash: string): Promise<CompileResult> {
     const at = new Date().toISOString()
-    const fail = (message: string): CompileResult => ({ ok: false, hash, pdf: null, pdfBytes: 0, log: message, issues: [{ level: 'error', file: null, line: null, message }], ms: 0, at })
-    if (!snap.main) return fail('没有找到主文件（需要一个含 \\documentclass 的 .tex 文件）')
+    const fail = (m: LocalMsg): CompileResult => ({ ok: false, hash, pdf: null, pdfBytes: 0, log: String(m), issues: [{ level: 'error', file: null, line: null, message: String(m), i18n: m.toJSON() }], ms: 0, at })
+    if (!snap.main) return fail(L('没有找到主文件（需要一个含 \\documentclass 的 .tex 文件）'))
     const jobDir = path.join(this.cfg.dataDir, 'build', docId)
     await this.materialize(jobDir, snap, blobs)
-    const mainFull = path.join(jobDir, snap.main)
-    const base = snap.main.replace(/\.tex$/i, '')
-    const pdfFile = path.join(jobDir, base + '.pdf')
-    const logFile = path.join(jobDir, base + '.log')
+    const mainText = snap.texts.find((t) => t.path === snap.main)?.text ?? ''
+    // run where the main file's paths resolve (project root or its own folder); the other one is searched too
+    const cwdRel = compileDir(snap.main, mainText, [...snap.texts.map((t) => t.path), ...snap.blobs.map((b) => b.path)])
+    const cwd = path.join(jobDir, cwdRel)
+    const mainDirRel = path.posix.dirname(snap.main) === '.' ? '' : path.posix.dirname(snap.main)
+    const also = path.join(jobDir, cwdRel === mainDirRel ? '' : mainDirRel)
+    const search = `.:${also}/:`
+    const base = path.posix.basename(snap.main).replace(/\.tex$/i, '')
+    const pdfFile = path.join(cwd, base + '.pdf')
+    const logFile = path.join(cwd, base + '.log')
     await rm(pdfFile, { force: true })
     const latexmk = this.cfg.texBin ? path.join(this.cfg.texBin, 'latexmk') : 'latexmk'
+    // the main file may ask for its engine (% !TeX program = lualatex-dev) or need one (\RequireLuaTeX)
+    const eng = engineFor(mainText, snap.compiler)
+    const dev = eng.dev && (!this.cfg.texBin || existsSync(path.join(this.cfg.texBin, eng.compiler + '-dev')))
+    const program = eng.compiler + (dev ? '-dev' : '')
     const r = await this.run(
       latexmk,
-      [ENGINE_FLAG[snap.compiler], '-cd', '-f', '-g', '-interaction=nonstopmode', '-file-line-error', '-synctex=1', '-no-shell-escape', path.basename(mainFull)],
-      { jobDir, cwd: path.dirname(mainFull), timeoutMs: this.cfg.compileTimeoutMs ?? 90_000 },
+      [ENGINE_FLAG[eng.compiler], ...(dev ? [`-${eng.compiler}=${program} %O %S`] : []), '-norc', '-f', '-g', '-interaction=nonstopmode', '-file-line-error', '-synctex=1', '-no-shell-escape', path.posix.relative(cwdRel || '.', snap.main)],
+      { jobDir, cwd, env: { TEXINPUTS: search, BIBINPUTS: search, BSTINPUTS: search }, timeoutMs: this.cfg.compileTimeoutMs ?? 240_000 },
     )
     let log = ''
     try {
@@ -276,8 +297,11 @@ export class TexToolchain {
     } catch {
       log = (r.stdout + '\n' + r.stderr).slice(-20000)
     }
-    const issues = parseLog(log, snap.main)
-    if (r.timedOut) issues.unshift({ level: 'error', file: null, line: null, message: `编译超时（${Math.round((this.cfg.compileTimeoutMs ?? 90_000) / 1000)} 秒）` })
+    const issues = parseLog(log, snap.main, cwdRel)
+    if (r.timedOut) {
+      const m = L('编译超时（{0} 秒）', Math.round((this.cfg.compileTimeoutMs ?? 240_000) / 1000))
+      issues.unshift({ level: 'error', file: null, line: null, message: String(m), i18n: m.toJSON() })
+    }
     let pdf: string | null = null
     let pdfBytes = 0
     try {
@@ -293,9 +317,13 @@ export class TexToolchain {
     } catch {
       /* no pdf */
     }
-    if (!pdf && !issues.some((i) => i.level === 'error')) issues.unshift({ level: 'error', file: null, line: null, message: (r.stderr || r.stdout).trim().split('\n').slice(-3).join(' ') || '编译没有生成 PDF' })
-    const res: CompileResult = { ok: !!pdf && !issues.some((i) => i.level === 'error'), hash, pdf, pdfBytes, log: log.slice(-200_000), issues, ms: r.ms, at, ...(r.timedOut ? { timedOut: true } : {}) }
-    this.cfg.log('compile', { docId, ok: res.ok, ms: r.ms, issues: issues.length, pdfBytes, code: r.code })
+    if (!pdf && !issues.some((i) => i.level === 'error')) {
+      const tail = (r.stderr || r.stdout).trim().split('\n').slice(-3).join(' ')
+      const m = L('编译没有生成 PDF')
+      issues.unshift(tail ? { level: 'error', file: null, line: null, message: tail } : { level: 'error', file: null, line: null, message: String(m), i18n: m.toJSON() })
+    }
+    const res: CompileResult = { ok: !!pdf && !issues.some((i) => i.level === 'error'), hash, pdf, pdfBytes, log: log.slice(-200_000), issues, ms: r.ms, at, engine: program, ...(r.timedOut ? { timedOut: true } : {}) }
+    this.cfg.log('compile', { docId, engine: program, ok: res.ok, ms: r.ms, issues: issues.length, pdfBytes, code: r.code })
     return res
   }
 
@@ -305,14 +333,23 @@ export class TexToolchain {
     await mkdir(jobDir, { recursive: true })
     try {
       let xml = ''
+      let styles = ''
       try {
-        const parts = unzipSync(new Uint8Array(docx), { filter: (f) => f.name === 'word/document.xml' })
+        const parts = unzipSync(new Uint8Array(docx), { filter: (f) => f.name === 'word/document.xml' || f.name === 'word/styles.xml' })
         xml = Buffer.from(parts['word/document.xml'] ?? new Uint8Array()).toString('utf8')
+        styles = Buffer.from(parts['word/styles.xml'] ?? new Uint8Array()).toString('utf8')
       } catch {
-        throw new Error('这不是有效的 DOCX 文件')
+        throw new MsgError(L('这不是有效的 DOCX 文件'))
       }
-      if (!xml) throw new Error('DOCX 里没有正文（word/document.xml）')
-      const cjk = hasCJK(xml.replace(/<[^>]+>/g, ''))
+      if (!xml) throw new MsgError(L('DOCX 里没有正文（word/document.xml）'))
+      // the document's language: by script, and for Latin script by what Word recorded (w:lang)
+      const words = xml.replace(/<w:instrText[^>]*>[\s\S]*?<\/w:instrText>/g, '').replace(/<[^>]+>/g, ' ')
+      const wordLangs = [...(styles + xml).matchAll(/<w:lang\b[^>]*\bw:val="([^"]+)"/g)].map((m) => m[1])
+      const lang = texLang(docxLanguage(words, wordLangs))
+      const cjk = lang.docclass === 'ctexart'
+      const langVars = cjk || lang.code === 'en'
+        ? []
+        : ['-V', `langclass=${lang.docclass}`, '-V', `langoptions=${lang.classOptions}`, '-V', `langpreamble=${lang.preamble}`, '-V', `langstrike=${strikePackages(lang)}`]
       await writeFile(path.join(jobDir, 'source.docx'), docx)
       await copyFile(path.join(this.cfg.assetsDir, 'pandoc', 'inktrace.latex'), path.join(jobDir, 'inktrace.latex'))
       await copyFile(path.join(this.cfg.assetsDir, 'pandoc', 'import.lua'), path.join(jobDir, 'import.lua'))
@@ -323,12 +360,12 @@ export class TexToolchain {
         [
           '../source.docx', '-f', 'docx', '-t', 'latex-smart', '-s', '--wrap=none',
           '--template=../inktrace.latex', '--lua-filter=../import.lua', '--track-changes=accept',
-          '--extract-media=figures', ...(cjk ? ['-V', 'cjk=1'] : []), '-o', 'main.tex',
+          '--extract-media=figures', ...(cjk ? ['-V', 'cjk=1'] : langVars), '-o', 'main.tex',
         ],
         { jobDir, cwd: out, timeoutMs: this.cfg.convertTimeoutMs ?? 60_000 },
       )
-      if (r.code !== 0) throw new Error(`pandoc 转换失败：${(r.stderr || r.stdout).trim().slice(0, 300)}`)
-      const res: ImportedProject = { texts: [], blobs: [], main: 'main.tex', compiler: cjk ? 'xelatex' : 'pdflatex', warnings: r.stderr.split('\n').map((s) => s.trim()).filter(Boolean).slice(0, 50) }
+      if (r.code !== 0) throw new MsgError(L('pandoc 转换失败：{0}', (r.stderr || r.stdout).trim().slice(0, 300)))
+      const res: ImportedProject = { texts: [], blobs: [], main: 'main.tex', compiler: cjk ? 'xelatex' : langVars.length ? lang.compiler : 'pdflatex', warnings: r.stderr.split('\n').map((s) => s.trim()).filter(Boolean).slice(0, 50) }
       await collect(out, '', res)
       return res
     } finally {
@@ -338,7 +375,7 @@ export class TexToolchain {
 
   // ---------------------------------------------------------------- export
   async latexToDocx(docId: string, snap: Snapshot, blobs: BlobStore, referenceDoc: string | null): Promise<string> {
-    if (!snap.main) throw new Error('没有找到主文件')
+    if (!snap.main) throw new MsgError(L('没有找到主文件'))
     const jobDir = path.join(this.cfg.dataDir, 'jobs', `docx-${docId}-${randomBytes(4).toString('hex')}`)
     try {
       await this.materialize(jobDir, snap, blobs)
@@ -351,7 +388,7 @@ export class TexToolchain {
       const bibs = snap.texts.filter((t) => t.path.endsWith('.bib')).map((t) => path.join(jobDir, t.path))
       if (bibs.length) args.push('--citeproc', ...bibs.map((b) => '--bibliography=' + b))
       const r = await this.run(this.cfg.pandoc, args, { jobDir, cwd: mainDir, timeoutMs: this.cfg.convertTimeoutMs ?? 60_000 })
-      if (r.code !== 0) throw new Error(`pandoc 导出失败：${(r.stderr || r.stdout).trim().slice(0, 300)}`)
+      if (r.code !== 0) throw new MsgError(L('pandoc 导出失败：{0}', (r.stderr || r.stdout).trim().slice(0, 300)))
       const out = path.join(this.cfg.dataDir, 'exports', `${docId}-${randomBytes(4).toString('hex')}.docx`)
       await mkdir(path.dirname(out), { recursive: true })
       await copyFile(path.join(jobDir, '.inktrace-out.docx'), out)
@@ -402,9 +439,10 @@ async function pruneDir(dir: string, keep: number) {
  * Errors and warnings from a TeX log written with -file-line-error.
  * Paths are made relative to the project root.
  */
-export function parseLog(log: string, main: string): TexIssue[] {
+/** `cwd`: the folder TeX ran in, relative to the project root (default: the main file's folder). */
+export function parseLog(log: string, main: string, cwd?: string): TexIssue[] {
   const issues: TexIssue[] = []
-  const mainDir = path.posix.dirname(main)
+  const mainDir = cwd === undefined ? path.posix.dirname(main) : cwd || '.'
   const rel = (f: string) => {
     let p = f.replace(/^\.\//, '')
     if (mainDir !== '.') p = path.posix.normalize(mainDir + '/' + p)

@@ -3,16 +3,17 @@
  * get back a trimmed PNG with a transparent background.
  */
 import { esc, icon, modal } from './ui'
+import { tr } from './i18n'
 
 const KEY = 'inktrace.signature'
 const INKS: Array<[string, string]> = [
-  ['#111111', '黑'],
-  ['#1739c9', '蓝'],
-  ['#c4161c', '红'],
+  ['#111111', tr('黑')],
+  ['#1739c9', tr('蓝')],
+  ['#c4161c', tr('红')],
 ]
 const FONTS: Array<[string, string]> = [
-  ['"STXingkai", "Xingkai SC", "KaiTi", "Kaiti SC", "STKaiti", cursive', '行楷'],
-  ['"Kaiti SC", "KaiTi", "STKaiti", serif', '楷体'],
+  ['"STXingkai", "Xingkai SC", "KaiTi", "Kaiti SC", "STKaiti", cursive', tr('行楷')],
+  ['"Kaiti SC", "KaiTi", "STKaiti", serif', tr('楷体')],
   ['"Snell Roundhand", "Zapfino", "Brush Script MT", "Segoe Script", cursive', 'Script'],
 ]
 
@@ -35,31 +36,31 @@ export function signatureDialog(opts: SignOptions): Promise<string | null> {
       opts.title,
       `<div class="sig">
         <div class="seg sig-tabs" role="group">
-          <button type="button" data-mode="draw" aria-pressed="${opts.kind !== 'seal'}">${icon('edit')}手写</button>
-          <button type="button" data-mode="type" aria-pressed="false">${icon('tex')}输入姓名</button>
-          <button type="button" data-mode="upload" aria-pressed="${opts.kind === 'seal'}">${icon('upload')}上传图片</button>
+          <button type="button" data-mode="draw" aria-pressed="${opts.kind !== 'seal'}">${icon('edit')}${tr('手写')}</button>
+          <button type="button" data-mode="type" aria-pressed="false">${icon('tex')}${tr('输入姓名')}</button>
+          <button type="button" data-mode="upload" aria-pressed="${opts.kind === 'seal'}">${icon('upload')}${tr('上传图片')}</button>
         </div>
-        <div class="sig-pad"><canvas width="560" height="200"></canvas><span class="sig-line"></span><span class="sig-hint">在这里手写签名</span></div>
+        <div class="sig-pad"><canvas width="560" height="200"></canvas><span class="sig-line"></span><span class="sig-hint">${tr('在这里手写签名')}</span></div>
         <div class="sig-row" data-for="draw">
-          <span class="muted small">墨水</span>${INKS.map(([c, n], i) => `<button type="button" class="ink${i === 0 ? ' on' : ''}" data-ink="${c}" style="--c:${c}" title="${n}"></button>`).join('')}
-          <span class="grow"></span><button type="button" class="btn ghost sm" data-clear>${icon('undo')}清除</button>
+          <span class="muted small">${tr('墨水')}</span>${INKS.map(([c, n], i) => `<button type="button" class="ink${i === 0 ? ' on' : ''}" data-ink="${c}" style="--c:${c}" title="${n}"></button>`).join('')}
+          <span class="grow"></span><button type="button" class="btn ghost sm" data-clear>${icon('undo')}${tr('清除')}</button>
         </div>
         <div class="sig-row" data-for="type" hidden>
-          <input class="field" data-name value="${esc(opts.name)}" maxlength="20" placeholder="你的姓名">
+          <input class="field" data-name value="${esc(opts.name)}" maxlength="20" placeholder="${tr('你的姓名')}">
           <select class="field" data-font>${FONTS.map(([f, n]) => `<option value='${esc(f)}'>${n}</option>`).join('')}</select>
         </div>
         <div class="sig-row" data-for="upload" hidden>
-          <label class="btn sm">${icon('upload')}选择图片<input type="file" accept="image/png,image/jpeg,image/webp" data-file hidden></label>
-          <label class="muted small sig-check"><input type="checkbox" data-white checked>去掉白色背景</label>
-          <span class="muted small">${opts.kind === 'seal' ? '上传印章扫描件或电子印章图片' : '上传签名照片或扫描件'}</span>
+          <label class="btn sm">${icon('upload')}${tr('选择图片')}<input type="file" accept="image/png,image/jpeg,image/webp" data-file hidden></label>
+          <label class="muted small sig-check"><input type="checkbox" data-white checked>${tr('去掉白色背景')}</label>
+          <span class="muted small">${opts.kind === 'seal' ? tr('上传印章扫描件或电子印章图片') : tr('上传签名照片或扫描件')}</span>
         </div>
         <div class="sig-row">
-          ${saved ? `<button type="button" class="btn ghost sm" data-saved>${icon('history')}使用上次的签名</button>` : ''}
-          <label class="muted small sig-check"><input type="checkbox" data-remember ${saved ? 'checked' : ''}>记住这个签名（只保存在本机浏览器）</label>
+          ${saved ? `<button type="button" class="btn ghost sm" data-saved>${icon('history')}${tr('使用上次的签名')}</button>` : ''}
+          <label class="muted small sig-check"><input type="checkbox" data-remember ${saved ? 'checked' : ''}>${tr('记住这个签名（只保存在本机浏览器）')}</label>
         </div>
-        <p class="muted small" style="margin:0">签字后，签名图片写入源稿并记在你的名下；系统同时记录签署人、时间和当时的文档版本。这不等于带数字证书的电子签名。</p>
+        <p class="muted small" style="margin:0">${tr('签字后，签名图片写入源稿并记在你的名下；系统同时记录签署人、时间和当时的文档版本。这不等于带数字证书的电子签名。')}</p>
       </div>`,
-      `<button class="btn" data-close>取消</button><button class="btn primary" data-ok>${icon('check')}${opts.kind === 'seal' ? '盖章' : '确认签字'}</button>`,
+      `<button class="btn" data-close>${tr('取消')}</button><button class="btn primary" data-ok>${icon('check')}${opts.kind === 'seal' ? tr('盖章') : tr('确认签字')}</button>`,
     )
     const root = m.root
     const canvas = root.querySelector('canvas')!
@@ -96,7 +97,7 @@ export function signatureDialog(opts: SignOptions): Promise<string | null> {
       mode = md
       root.querySelectorAll<HTMLButtonElement>('[data-mode]').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.mode === md)))
       root.querySelectorAll<HTMLElement>('[data-for]').forEach((r) => (r.hidden = r.dataset.for !== md))
-      hint.textContent = md === 'draw' ? '在这里手写签名' : md === 'type' ? '' : '选择一张图片'
+      hint.textContent = md === 'draw' ? tr('在这里手写签名') : md === 'type' ? '' : tr('选择一张图片')
       clear()
       if (md === 'type') drawTyped()
     }
@@ -203,7 +204,7 @@ export function signatureDialog(opts: SignOptions): Promise<string | null> {
       const r = new FileReader()
       r.onload = () => {
         uploaded = String(r.result)
-        drawImage(uploaded, white.checked).catch(() => (hint.textContent = '这张图片读不出来'))
+        drawImage(uploaded, white.checked).catch(() => (hint.textContent = tr('这张图片读不出来')))
       }
       r.readAsDataURL(f)
     }
@@ -246,7 +247,7 @@ export function signatureDialog(opts: SignOptions): Promise<string | null> {
       const png = exportPng()
       if (!png) {
         hint.hidden = false
-        hint.textContent = mode === 'draw' ? '还没有签名' : mode === 'type' ? '请输入姓名' : '请先选择图片'
+        hint.textContent = mode === 'draw' ? tr('还没有签名') : mode === 'type' ? tr('请输入姓名') : tr('请先选择图片')
         return
       }
       try {

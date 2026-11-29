@@ -2,7 +2,7 @@
 import { randomUUID } from 'node:crypto'
 import pg from 'pg'
 import type { Receipt } from '@inktrace/document-core'
-import type {
+import type { Invite, 
   ActorRow,
   ActorView,
   DocumentRow,
@@ -186,13 +186,32 @@ alter table signatures add column if not exists ip text;
 alter table signatures add column if not exists user_agent text;
 alter table signatures add column if not exists prev_hash text not null default '';
 alter table signatures add column if not exists record_hash text not null default '';
+alter table chat_messages add column if not exists i18n jsonb;
+alter table projects add column if not exists deleted_at timestamptz;
+alter table projects add column if not exists deleted_by text;
+create table if not exists project_invites (
+  id text primary key,
+  project_id text not null references projects(id),
+  token_hash text not null unique,
+  role text not null check (role in ('editor','signer','viewer')),
+  created_by text references users(id),
+  created_at timestamptz not null default now(),
+  expires_at timestamptz not null,
+  revoked_at timestamptz,
+  uses integer not null default 0
+);
+create index if not exists project_invites_project_idx on project_invites(project_id);
 `
 
 const iso = (v: unknown) => (v instanceof Date ? v.toISOString() : (v as string | null))
 const toTask = (r: any): Task => ({ ...r, epoch: Number(r.epoch), reverted_at: iso(r.reverted_at), created_at: iso(r.created_at)!, updated_at: iso(r.updated_at)! })
 const toDoc = (r: any): DocumentRow => ({ ...r, source_bytes: r.source_bytes === null ? null : Number(r.source_bytes), created_at: iso(r.created_at)!, updated_at: iso(r.updated_at)! })
 const toSession = (r: any): SessionRow => ({ ...r, revoked_at: iso(r.revoked_at), created_at: iso(r.created_at)! })
-const toProject = (r: any): ProjectRow => ({ ...r, created_at: iso(r.created_at)!, updated_at: iso(r.updated_at)! })
+const toProject = (r: any): ProjectRow => ({ ...r, created_at: iso(r.created_at)!, updated_at: iso(r.updated_at)!, deleted_at: iso(r.deleted_at ?? null) })
+const toInvite = (r: any): Invite => ({
+  id: r.id, project_id: r.project_id, role: r.role, created_by: r.created_by, created_by_name: r.created_by_name ?? null,
+  created_at: iso(r.created_at)!, expires_at: iso(r.expires_at)!, revoked_at: iso(r.revoked_at), uses: Number(r.uses),
+})
 
 export class PgStore implements Store {
   pool: pg.Pool
@@ -294,7 +313,7 @@ export class PgStore implements Store {
     const r = await this.pool.query(`select * from projects where id = $1`, [id])
     return r.rows[0] ? toProject(r.rows[0]) : null
   }
-  async listProjects(userId?: string): Promise<ProjectListItem[]> {
+  async listProjects(userId?: string, opts: { deleted?: boolean } = {}): Promise<ProjectListItem[]> {
     const r = await this.pool.query(
       `
       select p.*, u.name as owner_name, m.role,
@@ -302,14 +321,43 @@ export class PgStore implements Store {
              (select d.id from documents d where d.project_id = p.id order by d.created_at limit 1) as main_doc_id
         from projects p left join users u on u.id = p.owner_id
         left join project_members m on m.project_id = p.id and m.user_id = $1
-       where $1::text is null or m.user_id is not null
+       where ($1::text is null or m.user_id is not null) and (p.deleted_at is not null) = $2
        order by p.updated_at desc limit 500`,
-      [userId ?? null],
+      [userId ?? null, !!opts.deleted],
     )
     return r.rows.map((x) => ({ ...toProject(x), role: x.role ?? null, owner_name: x.owner_name, documents: Number(x.documents), main_doc_id: x.main_doc_id }))
   }
   async touchProject(id: string) {
     await this.pool.query(`update projects set updated_at = now() where id = $1`, [id])
+  }
+  async setProjectDeleted(id: string, by: string | null) {
+    await this.pool.query(`update projects set deleted_at = case when $2::text is null then null else now() end, deleted_by = $2 where id = $1`, [id, by])
+  }
+  async createInvite(i: { id: string; project_id: string; token_hash: string; role: Role; created_by: string; expires_at: string }) {
+    const r = await this.pool.query(
+      `insert into project_invites(id, project_id, token_hash, role, created_by, expires_at) values ($1,$2,$3,$4,$5,$6)
+       returning *, (select name from users where id = $5) as created_by_name`,
+      [i.id, i.project_id, i.token_hash, i.role, i.created_by, i.expires_at],
+    )
+    return toInvite(r.rows[0])
+  }
+  async findInvite(tokenHash: string) {
+    const r = await this.pool.query(`select i.*, u.name as created_by_name from project_invites i left join users u on u.id = i.created_by where i.token_hash = $1`, [tokenHash])
+    return r.rows[0] ? toInvite(r.rows[0]) : null
+  }
+  async listInvites(projectId: string) {
+    const r = await this.pool.query(
+      `select i.*, u.name as created_by_name from project_invites i left join users u on u.id = i.created_by
+        where i.project_id = $1 and i.revoked_at is null and i.expires_at > now() order by i.created_at desc`,
+      [projectId],
+    )
+    return r.rows.map(toInvite)
+  }
+  async revokeInvite(projectId: string, id: string) {
+    await this.pool.query(`update project_invites set revoked_at = now() where id = $1 and project_id = $2 and revoked_at is null`, [id, projectId])
+  }
+  async countInviteUse(id: string) {
+    await this.pool.query(`update project_invites set uses = uses + 1 where id = $1`, [id])
   }
 
   async createDocument(d: Omit<DocumentRow, 'created_at' | 'updated_at'>) {
@@ -494,8 +542,8 @@ export class PgStore implements Store {
     await this.pool.query(`update receipts set reverted_at = now() where op_id = $1`, [opId])
   }
 
-  async addChat(m: Pick<ChatMessage, 'id' | 'doc_id' | 'role' | 'user_id' | 'text' | 'task_id'>) {
-    await this.pool.query(`insert into chat_messages(id, doc_id, role, user_id, text, task_id) values ($1,$2,$3,$4,$5,$6)`, [m.id, m.doc_id, m.role, m.user_id, m.text, m.task_id])
+  async addChat(m: Pick<ChatMessage, 'id' | 'doc_id' | 'role' | 'user_id' | 'text' | 'task_id'> & { i18n?: ChatMessage['i18n'] }) {
+    await this.pool.query(`insert into chat_messages(id, doc_id, role, user_id, text, i18n, task_id) values ($1,$2,$3,$4,$5,$6,$7)`, [m.id, m.doc_id, m.role, m.user_id, m.text, m.i18n ? JSON.stringify(m.i18n) : null, m.task_id])
     return (await this.listChat(m.doc_id, 1))[0]
   }
   async addSignature(s: Omit<SignatureRow, 'created_at' | 'removed_at'>) {
@@ -517,7 +565,7 @@ export class PgStore implements Store {
   }
   async listChat(docId: string, limit = 200) {
     const r = await this.pool.query(
-      `select * from (select c.seq, c.id, c.doc_id, c.role, c.user_id, u.name as user_name, c.text, c.task_id, c.created_at
+      `select * from (select c.seq, c.id, c.doc_id, c.role, c.user_id, u.name as user_name, c.text, c.i18n, c.task_id, c.created_at
          from chat_messages c left join users u on u.id = c.user_id where c.doc_id = $1 order by c.seq desc limit $2) x order by seq`,
       [docId, limit],
     )

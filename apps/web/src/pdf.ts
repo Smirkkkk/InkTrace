@@ -7,6 +7,7 @@
  */
 import * as pdfjs from 'pdfjs-dist'
 import workerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url'
+import { tr } from './i18n'
 
 pdfjs.GlobalWorkerOptions.workerSrc = workerUrl
 
@@ -202,7 +203,7 @@ export class PdfViewer {
   }
 
   zoomLabel() {
-    return this.zoom === 'fit' ? '适应宽度' : Math.round(this.scale * 100) + '%'
+    return this.zoom === 'fit' ? tr('适应宽度') : Math.round(this.scale * 100) + '%'
   }
 
   private computeScale(pageW: number) {

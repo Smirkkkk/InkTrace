@@ -1,6 +1,10 @@
 % Converted from Word by InkTrace (pandoc). This LaTeX is now the source: edit it freely.
 $if(cjk)$
 \documentclass[UTF8,a4paper,zihao=-4]{ctexart}
+$elseif(langclass)$
+% !TEX program = lualatex
+\documentclass[$langoptions$]{$langclass$}
+$langpreamble$
 $else$
 \documentclass[11pt,a4paper]{article}
 \usepackage[T1]{fontenc}
@@ -31,7 +35,9 @@ $if(graphics)$
 \makeatother
 $endif$
 $if(strikeout)$
-$if(cjk)$
+$if(langstrike)$
+$langstrike$
+$elseif(cjk)$
 \usepackage{xeCJKfntef}
 \newcommand{\ul}[1]{\CJKunderline{#1}}
 \newcommand{\st}[1]{\CJKsout{#1}}

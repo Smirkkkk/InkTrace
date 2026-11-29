@@ -4,7 +4,7 @@
  * structure commands, which is what navigation and agents need.
  */
 import type * as Y from 'yjs'
-import { entries, fileByPath, mainFile, type FileEntry } from './model'
+import { entries, fileByPath, mainFile, type Compiler, type FileEntry } from './model'
 
 /** Same length as `text`, with comments (unescaped % to end of line) blanked. */
 export function maskComments(text: string): string {
@@ -174,4 +174,88 @@ export function protectedMask(text: string): Uint8Array {
   const verb = /\\begin\{(verbatim\*?|lstlisting|minted|comment)\}[\s\S]*?\\end\{\1\}|\\verb\*?(.)[^\n]*?\2/g
   for (let m = verb.exec(masked); m; m = verb.exec(masked)) mask.fill(1, m.index, m.index + m[0].length)
   return mask
+}
+
+// ------------------------------------------------------------------ engine
+
+export interface Engine {
+  compiler: Compiler
+  /** the LaTeX pre-release format (`lualatex-dev`, `pdflatex-dev`, …) */
+  dev: boolean
+  /** why: the file's `% !TeX program` line, a package that needs this engine, or the project setting */
+  source: 'magic' | 'required' | 'setting'
+}
+
+const MAGIC_PROGRAM = /^[ \t]*%[ \t]*!\s*TEX\s+(?:TS-)?program\s*=\s*([A-Za-z-]+)/im
+const PROGRAMS: Record<string, Compiler> = { lualatex: 'lualatex', luatex: 'lualatex', xelatex: 'xelatex', xetex: 'xelatex', pdflatex: 'pdflatex', pdftex: 'pdflatex', latex: 'pdflatex' }
+const LUA_ONLY = new Set(['luatexja', 'luatexja-preset', 'luatexja-fontspec', 'luacode', 'lua-ul', 'luamml', 'luatexko', 'luaotfload', 'lua-visual-debug', 'selnolig', 'luacolor', 'lualatex-math', 'ltjsarticle', 'ltjarticle', 'ltjsbook', 'ltjsreport'])
+const XE_ONLY = new Set(['xecjk', 'xetexko', 'xeCJK', 'xunicode', 'xltxtra', 'bidi'])
+const NOT_PDFTEX = new Set(['fontspec', 'unicode-math', 'ctex', 'ctexart', 'ctexrep', 'ctexbook', 'ctexbeamer', 'polyglossia', 'babel-fontspec'])
+
+/** Packages and classes a preamble loads. */
+function loaded(preamble: string): Set<string> {
+  const out = new Set<string>()
+  for (const m of preamble.matchAll(/\\(?:usepackage|RequirePackage|documentclass|LoadClass)\s*(?:\[[^\]]*\])?\s*\{([^}]*)\}/g))
+    for (const p of m[1].split(',')) if (p.trim()) out.add(p.trim())
+  return out
+}
+
+/**
+ * Which engine compiles this main file. An explicit `% !TeX program = …` line wins
+ * (it is what the author tested with); otherwise a package that only works on one
+ * engine decides; otherwise the project setting.
+ */
+export function engineFor(main: string, setting: Compiler): Engine {
+  const end = main.search(/\\begin\s*\{document\}/)
+  const head = end >= 0 ? main.slice(0, end) : main.slice(0, 20000)
+  const magic = MAGIC_PROGRAM.exec(head)
+  if (magic) {
+    const p = magic[1].toLowerCase()
+    const base = p.replace(/-dev$/, '')
+    if (PROGRAMS[base]) return { compiler: PROGRAMS[base], dev: p !== base, source: 'magic' }
+  }
+  const pre = maskComments(head)
+  const pkgs = loaded(pre)
+  const any = (set: Set<string>) => [...pkgs].some((p) => set.has(p))
+  if (/\\RequireLuaTeX\b|\\directlua\b/.test(pre) || any(LUA_ONLY)) return { compiler: 'lualatex', dev: false, source: setting === 'lualatex' ? 'setting' : 'required' }
+  if (/\\RequireXeTeX\b/.test(pre) || any(XE_ONLY)) return { compiler: 'xelatex', dev: false, source: setting === 'xelatex' ? 'setting' : 'required' }
+  if (setting === 'pdflatex' && any(NOT_PDFTEX)) return { compiler: 'xelatex', dev: false, source: 'required' }
+  return { compiler: setting, dev: false, source: 'setting' }
+}
+
+/** Pick the root file of an uploaded project: main.tex-like names first, samples and templates last. */
+export function pickMain<T extends { path: string; text: string }>(files: T[]): T | null {
+  const roots = files.filter((t) => /\.tex$/i.test(t.path) && /\\documentclass\b/.test(maskComments(t.text)))
+  const rank = (t: T) => {
+    const name = t.path.split('/').pop()!.toLowerCase()
+    const depth = t.path.split('/').length
+    const named = name === 'main.tex' ? 0 : /^(paper|thesis|manuscript|ms|article|report|root|document)\.tex$/.test(name) ? 1 : /^(sample|example|template|demo|test|acmguide|guide)/.test(name) ? 4 : 2
+    return named * 1000 + (/\\begin\s*\{document\}/.test(t.text) ? 0 : 500) + depth * 10
+  }
+  return roots.sort((a, b) => rank(a) - rank(b) || a.path.localeCompare(b.path))[0] ?? null
+}
+
+/**
+ * The folder to compile in, relative to the project root: '' (the root) or the main file's folder.
+ * Overleaf-style projects write paths from the root (\input{src/intro}, a Makefile running
+ * `latexmk src/main.tex`); others write them from the main file's folder. Count which one the
+ * main file's references actually resolve against.
+ */
+export function compileDir(main: string, mainText: string, paths: Iterable<string>): string {
+  const dir = main.includes('/') ? main.slice(0, main.lastIndexOf('/')) : ''
+  if (!dir) return ''
+  const have = new Set(paths)
+  const refs: Array<[string, string[]]> = []
+  const text = maskComments(mainText)
+  for (const m of text.matchAll(/\\(input|include|subfile|includegraphics|bibliography|addbibresource|documentclass|usepackage|bibliographystyle)\s*(?:\[[^\]]*\])?\s*\{([^}]*)\}/g)) {
+    const ext = { input: ['', '.tex'], include: ['.tex'], subfile: ['', '.tex'], includegraphics: ['', '.pdf', '.png', '.jpg', '.jpeg', '.eps'], bibliography: ['.bib'], addbibresource: [''], documentclass: ['.cls'], usepackage: ['.sty'], bibliographystyle: ['.bst'] }[m[1]]!
+    for (const name of m[2].split(',')) if (name.trim()) refs.push([name.trim().replace(/^\.\//, ''), ext])
+  }
+  let fromRoot = 0
+  let fromDir = 0
+  for (const [name, ext] of refs) {
+    if (ext.some((e) => have.has(name + e))) fromRoot++
+    if (ext.some((e) => have.has(dir + '/' + name + e))) fromDir++
+  }
+  return fromRoot > fromDir ? '' : dir
 }

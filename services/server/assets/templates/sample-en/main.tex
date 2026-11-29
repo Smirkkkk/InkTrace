@@ -1,0 +1,29 @@
+% !TEX program = pdflatex
+\documentclass[11pt,a4paper]{article}
+\usepackage[T1]{fontenc}
+\usepackage[margin=2.5cm]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning}
+\usepackage[hidelinks]{hyperref}
+
+\title{{{title}}}
+\author{Sample Author}
+\date{\today}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+We study change tracking when several people and an agent edit one formal document together. We propose a \textbf{receipt-based} method, so that every change can be traced to its author and task. The method does not compare whole files after saving; it records every operation inside the shared source.
+\end{abstract}
+
+\input{sections/intro}
+\input{sections/method}
+\input{sections/conclusion}
+
+\bibliographystyle{plain}
+\bibliography{refs}
+
+\end{document}

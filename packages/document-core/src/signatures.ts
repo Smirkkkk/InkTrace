@@ -34,16 +34,29 @@ export interface SignSpot {
   below: boolean
 }
 
-const SIGN = '签字|签名|签署|亲笔签名|签章|signature|signed\\s+by|signed|sign\\s+here'
-const SEAL = '盖章|公章|印章|单位章|seal'
-const DATE = '签署日期|签字日期|签订日期|日期|date'
+// labels in the interface languages (and their usual contract wording)
+const SIGN = [
+  '签字|签名|签署|亲笔签名|签章|簽字|簽名|簽署|簽章|親筆簽名', // zh
+  '署名|記名|サイン|서명', // ja, ko
+  'signature|signed\\s+by|signed|sign\\s+here', // en, fr "signature"
+  'firma|firmado\\s+por|signé\\s+par|unterschrift|unterzeichnet|assinatura|assinado\\s+por|imza', // es it, fr, de, pt, tr
+  'подпись|подписал|توقيع|हस्ताक्षर|tanda\\s+tangan|ditandatangani|chữ\\s+ký|ký\\s+tên|người\\s+ký|ลงนาม|ลายมือชื่อ|ลายเซ็น',
+].join('|')
+const SEAL = [
+  '盖章|公章|印章|单位章|蓋章|單位章|押印|捺印|社印|印鑑|날인|직인|도장',
+  'seal|stamp|sello|cachet|sceau|stempel|siegel|timbro|carimbo|печать|ختم|मुहर|đóng\\s+dấu|con\\s+dấu|ตราประทับ|ประทับตรา|mühür|kaşe',
+].join('|')
+const DATE = [
+  '签署日期|签字日期|签订日期|簽署日期|簽字日期|日期|日付|年月日|날짜|일자',
+  'date|fecha|datum|data|дата|التاريخ|تاريخ|दिनांक|तारीख|tanggal|ngày|วันที่|tarih',
+].join('|')
 const LABEL = new RegExp(
   `([^\\n：:&{}\\\\]{0,28}?(?:(${DATE})|(${SIGN})|(${SEAL}))[^\\n：:&{}\\\\]{0,14}?)\\s*[：:]`,
   'giu',
 )
 // one blank piece; a blank is one or more pieces
 const PIECE =
-  /^(?:[ \t~]+|\\quad|\\qquad|\\hfill|\\hrulefill|\\dotfill|\\hspace\*?\{[^{}]*\}|\\(?:underline|uline|ul)\{(?:[^{}]|\{[^{}]*\})*\}|\\rule(?:\[[^\]]*\])?\{[^{}]*\}\{[^{}]*\}|\\makebox(?:\[[^\]]*\]){0,2}\{[^{}]*\}|\\_|_+|＿+|\\Ink(?:Signed|Seal|Sign|Stamp)\{[^{}]*\}(?:\{[^{}]*\})?)/
+  /^(?:[ \t~]+|\\quad|\\qquad|\\hfill|\\hrulefill|\\dotfill|\\hspace\*?\{[^{}]*\}|\\(?:underline|uline|ul)\{(?:[^{}]|\{[^{}]*\})*\}|\\rule(?:\[[^\]]*\])?\{[^{}]*\}\{[^{}]*\}|\\makebox(?:\[[^\]]*\]){0,2}\{[^{}]*\}|\\_|_+|＿+|\\Ink(?:Signed|Seal|Sign|Stamp|Date)\{[^{}]*\}(?:\{[^{}]*\})?)/
 
 export const SIGNED_MACRO = '\\InkSigned'
 
@@ -143,6 +156,8 @@ export const SIGN_PREAMBLE: Array<{ test: RegExp; line: string }> = [
     test: /\\(?:provide|new|renew)command\{?\\InkStamp\b/,
     line: '\\providecommand{\\InkStamp}[2]{\\makebox[3.4cm][l]{\\smash{\\raisebox{-0.5\\height}{\\begin{tabular}{@{}c@{}}\\includegraphics[height=3cm]{#1}\\\\[-0.5em]{\\fontsize{5.5pt}{6pt}\\selectfont\\color{gray}#2}\\end{tabular}}}}}',
   },
+  // a date filled in at signing; marked so that undoing the signature can put the blank back
+  { test: /\\(?:provide|new|renew)command\{?\\InkDate\b/, line: '\\providecommand{\\InkDate}[1]{#1}' },
   { test: /\\(?:provide|new|renew)command\{?\\InkSigned\b/, line: '\\providecommand{\\InkSigned}[1]{\\raisebox{-0.3\\height}{\\includegraphics[height=2.4em]{#1}}}' },
   {
     test: /\\(?:provide|new|renew)command\{?\\InkSeal\b/,
@@ -151,8 +166,45 @@ export const SIGN_PREAMBLE: Array<{ test: RegExp; line: string }> = [
   },
 ]
 
-/** Date text for a signing date, in the document's language and the signing time zone. */
-export function signDate(d: Date, cjk: boolean, timeZone = 'UTC'): string {
+const BABEL: Record<string, string> = {
+  english: 'en', american: 'en-US', british: 'en-GB', USenglish: 'en-US', UKenglish: 'en-GB', french: 'fr', francais: 'fr', german: 'de', ngerman: 'de',
+  spanish: 'es', italian: 'it', portuguese: 'pt', brazilian: 'pt-BR', brazil: 'pt-BR', russian: 'ru', arabic: 'ar', hindi: 'hi', indonesian: 'id',
+  bahasai: 'id', vietnamese: 'vi', thai: 'th', turkish: 'tr', japanese: 'ja', korean: 'ko', chinese: 'zh',
+}
+
+/** The document's language as a BCP 47 tag: its babel/polyglossia setting, else its script. */
+export function docLocale(text: string): string {
+  const head = text.slice(0, Math.max(0, text.search(/\\begin\s*\{document\}/)) || 20000)
+  const poly = /\\setmain(?:language|lang)\s*(?:\[([^\]]*)\])?\s*\{(\w+)\}/.exec(head)
+  if (poly) return poly[2] === 'portuguese' && /brazil/.test(poly[1] ?? '') ? 'pt-BR' : BABEL[poly[2]] ?? 'en'
+  const babel = /\\usepackage\s*\[([^\]]*)\]\s*\{babel\}/.exec(head)
+  if (babel) {
+    const main = /main\s*=\s*(\w+)/.exec(babel[1])?.[1] ?? babel[1].split(',').map((s) => s.trim()).filter((s) => BABEL[s]).pop()
+    if (main && BABEL[main]) return BABEL[main]
+  }
+  const body = text.replace(/\\[a-zA-Z@]+/g, ' ')
+  if (/[\u3040-\u30ff]/.test(body)) return 'ja'
+  if (/[\uac00-\ud7af]/.test(body)) return 'ko'
+  if (/[\u4e00-\u9fff]/.test(body)) return /[們這個說為關於與從]/.test(body) ? 'zh-TW' : 'zh-CN'
+  if (/[\u0600-\u06ff]/.test(body)) return 'ar'
+  if (/[\u0900-\u097f]/.test(body)) return 'hi'
+  if (/[\u0e00-\u0e7f]/.test(body)) return 'th'
+  if (/[\u0400-\u04ff]/.test(body)) return 'ru'
+  return 'en'
+}
+
+/**
+ * Date text for a signing date, in the document's language and the signing time zone.
+ * `locale`: a BCP 47 tag (see docLocale); `true`/`false` mean Chinese/ISO, for older callers.
+ */
+export function signDate(d: Date, locale: string | boolean, timeZone = 'UTC'): string {
   const p = Object.fromEntries(new Intl.DateTimeFormat('en-CA', { timeZone, year: 'numeric', month: 'numeric', day: 'numeric' }).formatToParts(d).map((x) => [x.type, x.value]))
-  return cjk ? `${p.year}年${p.month}月${p.day}日` : `${p.year}-${String(p.month).padStart(2, '0')}-${String(p.day).padStart(2, '0')}`
+  if (locale === false) return `${p.year}-${String(p.month).padStart(2, '0')}-${String(p.day).padStart(2, '0')}`
+  if (locale === true || /^(zh|ja)/.test(locale)) return `${p.year}年${p.month}月${p.day}日`
+  if (/^ko/.test(locale)) return `${p.year}년 ${p.month}월 ${p.day}일`
+  try {
+    return new Intl.DateTimeFormat(locale, { timeZone, year: 'numeric', month: 'long', day: 'numeric' }).format(d)
+  } catch {
+    return `${p.year}-${String(p.month).padStart(2, '0')}-${String(p.day).padStart(2, '0')}`
+  }
 }

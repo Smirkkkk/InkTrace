@@ -7,12 +7,16 @@ import {
   checkUpdateBinding,
   contributors,
   createTextFile,
+  compileDir,
+  engineFor,
+  pickMain,
   entries,
   fileById,
   fileByPath,
   fileIdOfText,
   findSignSpots,
   signDate,
+  docLocale,
   listFiles,
   locate,
   mainFile,
@@ -487,5 +491,77 @@ describe('signature spots in contracts and bids', () => {
     const doc = workspace([{ id: 'c', path: 'main.tex', text: '法定代表人（签字）：\\InkSigned{signatures/a.png}\\\\\n' }])
     const [s] = findSignSpots(doc)
     expect(s).toMatchObject({ kind: 'sign', signed: true, image: 'signatures/a.png' })
+  })
+})
+
+describe('engine', () => {
+  const chi = '% !TeX program = lualatex-dev\n\\DocumentMetadata{lang=en-US, tagging=on}\n\\RequirePackage{iftex}\n\\RequireLuaTeX\n\\documentclass[manuscript]{acmart}\n\\begin{document}x\\end{document}\n'
+  it('follows the % !TeX program line, including -dev formats', () => {
+    expect(engineFor(chi, 'pdflatex')).toEqual({ compiler: 'lualatex', dev: true, source: 'magic' })
+    expect(engineFor('%!TEX TS-program = xelatex\n\\documentclass{article}', 'pdflatex').compiler).toBe('xelatex')
+  })
+  it('switches engine when a package needs one', () => {
+    expect(engineFor('\\documentclass{article}\\RequireLuaTeX', 'pdflatex')).toMatchObject({ compiler: 'lualatex', source: 'required' })
+    expect(engineFor('\\documentclass{ltjsarticle}', 'xelatex').compiler).toBe('lualatex')
+    expect(engineFor('\\documentclass{article}\\usepackage{fontspec}', 'pdflatex').compiler).toBe('xelatex')
+    expect(engineFor('\\documentclass{article}\\usepackage{fontspec}', 'lualatex').compiler).toBe('lualatex')
+    expect(engineFor('\\documentclass{article}\n% \\usepackage{luacode}\n', 'pdflatex')).toMatchObject({ compiler: 'pdflatex', source: 'setting' })
+  })
+  it('picks the real root file of an upload', () => {
+    const files = [
+      { path: 'sample-sigconf.tex', text: '\\documentclass{acmart}\\begin{document}\\end{document}' },
+      { path: 'acmguide.tex', text: '\\documentclass{ltxdoc}\\begin{document}\\end{document}' },
+      { path: 'src/main.tex', text: '\\documentclass{acmart}\\begin{document}\\end{document}' },
+      { path: 'src/intro.tex', text: '\\section{Intro}' },
+    ]
+    expect(pickMain(files)?.path).toBe('src/main.tex')
+    expect(pickMain([files[0], files[3]])?.path).toBe('sample-sigconf.tex')
+  })
+})
+
+describe('compile folder', () => {
+  it('compiles from the root when the main file uses root-relative paths', () => {
+    const main = '\\documentclass{acmart}\n\\begin{document}\\input{src/0_abs}\\input{src/1_intro}\\bibliography{src/reference}\\end{document}'
+    expect(compileDir('src/main.tex', main, ['acmart.cls', 'src/main.tex', 'src/0_abs.tex', 'src/1_intro.tex', 'src/reference.bib'])).toBe('')
+  })
+  it('compiles in the main folder when paths are relative to it', () => {
+    const main = '\\documentclass{article}\n\\begin{document}\\input{intro}\\includegraphics{fig/a}\\end{document}'
+    expect(compileDir('paper/main.tex', main, ['paper/main.tex', 'paper/intro.tex', 'paper/fig/a.png'])).toBe('paper')
+    expect(compileDir('main.tex', main, ['main.tex'])).toBe('')
+  })
+})
+
+describe('signing in other languages', () => {
+  const spots = (text: string) => findSignSpots(workspace([{ id: 'c', path: 'main.tex', text }]))
+  it('finds signature, seal and date labels in many languages', () => {
+    const t = [
+      '甲方（蓋章）：\\underline{\\hspace{4cm}}\\\\',
+      '署名：\\underline{\\hspace{4cm}}\\\\',
+      '서명: \\underline{\\hspace{4cm}}\\\\',
+      'Firma: \\underline{\\hspace{4cm}}\\\\',
+      'Unterschrift: \\underline{\\hspace{4cm}}\\\\',
+      'Подпись: \\underline{\\hspace{4cm}}\\\\',
+      'التوقيع: \\underline{\\hspace{4cm}}\\\\',
+      'Cachet : \\underline{\\hspace{4cm}}\\\\',
+      'Datum: \\underline{\\hspace{3cm}}\\\\',
+      'Tanda tangan: \\underline{\\hspace{4cm}}\\\\',
+      'ลงนาม: \\underline{\\hspace{4cm}}\\\\',
+    ].join('\n')
+    expect(spots(t).map((s) => s.kind)).toEqual(['seal', 'sign', 'sign', 'sign', 'sign', 'sign', 'sign', 'seal', 'date', 'sign', 'sign'])
+  })
+  it('reads the document language and writes the date the way it is written there', () => {
+    expect(docLocale('\\documentclass{article}\\usepackage[ngerman]{babel}\\begin{document}x')).toBe('de')
+    expect(docLocale('\\documentclass{article}\\usepackage{polyglossia}\\setmainlanguage{french}\\begin{document}x')).toBe('fr')
+    expect(docLocale('\\documentclass{ltjsarticle}\\begin{document}契約書です')).toBe('ja')
+    expect(docLocale('\\documentclass{article}\\begin{document}계약서')).toBe('ko')
+    expect(docLocale('\\documentclass{article}\\begin{document}Agreement')).toBe('en')
+    const d = new Date('2026-11-29T20:00:00Z')
+    expect(signDate(d, 'ko', 'Asia/Seoul')).toBe('2026년 11월 30일')
+    expect(signDate(d, 'en', 'America/New_York')).toBe('November 29, 2026')
+    expect(signDate(d, 'de', 'Europe/Berlin')).toBe('29. November 2026')
+  })
+  it('does not ask for a date that signing already filled in', () => {
+    expect(spots('Date: \\InkDate{November 29, 2026}\\\\')).toEqual([])
+    expect(spots('Date: \\underline{\\hspace{3cm}}\\\\').map((s) => s.kind)).toEqual(['date'])
   })
 })

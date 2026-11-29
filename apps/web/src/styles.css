@@ -272,6 +272,8 @@ details.receipts summary { cursor: pointer; color: var(--mute); font-size: 12.5p
 .para { border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; cursor: pointer; background: var(--paper); text-align: left; width: 100%; color: var(--ink); }
 .para:hover { border-color: var(--cyan); box-shadow: var(--glow-cyan); }
 .para .p-h { display: flex; justify-content: space-between; gap: 8px; font-size: 12px; color: var(--mute); margin-bottom: 4px; }
+.para .p-h > span:first-child { flex: none; }
+.para .p-h > span:last-child { flex: 1 1 0; min-width: 0; text-align: end; overflow-wrap: anywhere; }
 .para .p-t { font: 14.5px/1.85 var(--serif); color: var(--ink); }
 .para .p-t.src { font: 13px/1.7 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; max-height: 9.5em; overflow: hidden; color: var(--ink-2); }
 .run { text-decoration: underline; text-decoration-color: var(--c); text-decoration-thickness: 2px; text-underline-offset: 4px; }
@@ -566,3 +568,30 @@ html:has(.ws), html:has(.ws) body { overflow: clip; height: 100%; }
 .ev-table td { padding: 8px; border-top: 1px solid var(--line); vertical-align: top; }
 .ev-table tr.bad td { background: rgba(255, 42, 109, .12); }
 .ev-table .hash { font-family: var(--mono); font-size: 11.5px; }
+
+/* languages */
+.login-form { position: relative; }
+.login-lang { position: absolute; top: 18px; right: 18px; display: flex; align-items: center; gap: 6px; color: var(--mute); }
+.login-lang select.field { width: auto; height: 32px; font-size: 13px; }
+.acct-lang { display: flex; align-items: center; gap: 8px; padding: 4px 10px 8px; color: var(--mute); }
+.acct-lang select.field { height: 30px; font-size: 13px; }
+[dir="rtl"] .login-lang { right: auto; left: 18px; }
+[dir="rtl"] .ed .cm-editor, [dir="rtl"] .pdf { direction: ltr; }
+[dir="rtl"] .tree .row { padding: 5px calc(8px + var(--d, 0) * 14px) 5px 8px; }
+
+/* sharing */
+.share { display: grid; gap: 18px; }
+.share section { display: grid; gap: 8px; }
+.share h4 { margin: 0; display: flex; align-items: center; gap: 8px; font-size: 14px; }
+.share h4 svg { width: 16px; height: 16px; }
+.share-row { display: flex; gap: 8px; align-items: center; }
+.share-row .field { flex: 1; min-width: 0; }
+.share-row select.field { flex: 0 0 auto; width: auto; }
+.invite-list, .share .member-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
+.invite-list li { display: flex; align-items: center; gap: 8px; }
+.invite-list li .muted { flex: 1; }
+.roles-help { line-height: 1.7; margin: 4px 0 0; }
+.row-actions .dd { position: relative; }
+.row-menu { right: 0; left: auto; top: 34px; min-width: 200px; }
+.join-card { max-width: 480px; display: grid; gap: 10px; text-align: start; padding: 28px; border-radius: 16px; background: var(--paper); border: 1px solid var(--line-2); }
+.join-card h3 { margin: 0; }

@@ -1,3 +1,4 @@
+import { lang, tr } from './i18n'
 const KEY = 'inktrace.auth'
 
 export interface AuthUser {
@@ -46,6 +47,8 @@ export class ApiError extends Error {
   constructor(
     readonly status: number,
     message: string,
+    /** the server's message key (its Chinese source text), stable across languages */
+    readonly code: string | null = null,
   ) {
     super(message)
   }
@@ -61,7 +64,7 @@ function onUnauthorized(status: number) {
 export async function api<T = any>(path: string, body?: unknown): Promise<T> {
   const r = await fetch(path, {
     method: body === undefined ? 'GET' : 'POST',
-    headers: { 'content-type': 'application/json', ...(auth.token ? { authorization: 'Bearer ' + auth.token } : {}) },
+    headers: { 'content-type': 'application/json', 'x-inktrace-lang': lang, ...(auth.token ? { authorization: 'Bearer ' + auth.token } : {}) },
     body: body === undefined ? undefined : JSON.stringify(body),
   })
   let j: any = null
@@ -71,7 +74,7 @@ export async function api<T = any>(path: string, body?: unknown): Promise<T> {
     /* non-JSON error page */
   }
   onUnauthorized(r.status)
-  if (!r.ok) throw new ApiError(r.status, j?.error ?? r.statusText)
+  if (!r.ok) throw new ApiError(r.status, j?.error ?? r.statusText, j?.code ?? null)
   return j as T
 }
 
@@ -82,6 +85,7 @@ export function uploadFile<T = any>(path: string, file: File, onProgress?: (frac
     xhr.open('POST', path)
     if (auth.token) xhr.setRequestHeader('authorization', 'Bearer ' + auth.token)
     xhr.setRequestHeader('content-type', 'application/octet-stream')
+    xhr.setRequestHeader('x-inktrace-lang', lang)
     xhr.upload.onprogress = (e) => e.lengthComputable && onProgress?.(e.loaded / e.total)
     xhr.onload = () => {
       let j: any = null
@@ -92,14 +96,14 @@ export function uploadFile<T = any>(path: string, file: File, onProgress?: (frac
       }
       onUnauthorized(xhr.status)
       if (xhr.status >= 200 && xhr.status < 300) resolve(j)
-      else reject(new ApiError(xhr.status, j?.error ?? xhr.statusText))
+      else reject(new ApiError(xhr.status, j?.error ?? xhr.statusText, j?.code ?? null))
     }
-    xhr.onerror = () => reject(new ApiError(0, '网络错误'))
+    xhr.onerror = () => reject(new ApiError(0, tr('网络错误')))
     xhr.send(file)
   })
 }
 
-export const withToken = (path: string) => `${path}${path.includes('?') ? '&' : '?'}token=${encodeURIComponent(auth.token ?? '')}`
+export const withToken = (path: string) => `${path}${path.includes('?') ? '&' : '?'}token=${encodeURIComponent(auth.token ?? '')}&lang=${encodeURIComponent(lang)}`
 
 export function wsBase(): string {
   return `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/v1/rooms`
