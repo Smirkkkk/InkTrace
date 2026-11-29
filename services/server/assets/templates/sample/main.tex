@@ -1,0 +1,28 @@
+% !TEX program = xelatex
+\documentclass[UTF8,a4paper,zihao=-4]{ctexart}
+\usepackage[margin=2.5cm]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning}
+\usepackage[hidelinks]{hyperref}
+
+\title{{{title}}}
+\author{示例作者}
+\date{\today}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+本文研究多人与 agent 共同编辑正式文档时的修改追踪问题。我们提出一种\textbf{基于操作回执}的方法，使每一处修改都能定位到作者与任务。该方法不依赖保存后的全文比较，而是在共享源稿内部记录每一个操作。
+\end{abstract}
+
+\input{sections/intro}
+\input{sections/method}
+\input{sections/conclusion}
+
+\bibliographystyle{plain}
+\bibliography{refs}
+
+\end{document}

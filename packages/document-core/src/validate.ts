@@ -1,20 +1,9 @@
 /**
  * Update authorship. The room binds every clientID to the authenticated
  * session that first writes with it; afterwards nobody else may write
- * structs under that id.
- *
- * SuperDoc writes some upkeep structs (lazily created shards, shared seeds)
- * under deterministic client ids at or above 2^32 so that concurrent creators
- * converge. Those are shared by design and attributed to "SuperDoc upkeep",
- * never to a person.
+ * structs under that id, and a revoked session's ids are dead.
  */
 import * as Y from 'yjs'
-
-export const MAINTENANCE_CLIENT_MIN = 2 ** 32
-
-export function isMaintenanceClient(client: number): boolean {
-  return client >= MAINTENANCE_CLIENT_MIN
-}
 
 export function updateClients(update: Uint8Array): number[] {
   const { structs } = Y.decodeUpdate(update)
@@ -45,7 +34,6 @@ export function checkUpdateBinding(
   const foreign: number[] = []
   const dead: number[] = []
   for (const c of clients) {
-    if (isMaintenanceClient(c)) continue
     if (revoked(c)) dead.push(c)
     const o = owner(c)
     if (o === null) bind.push(c)

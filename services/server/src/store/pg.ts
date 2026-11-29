@@ -13,6 +13,8 @@ import type {
   SessionRow,
   Store,
   StoredReceipt,
+  ChatMessage,
+  SignatureRow,
   Task,
   UpdateRow,
   User,
@@ -112,6 +114,31 @@ create table if not exists receipts (
   created_at timestamptz not null default now()
 );
 create index if not exists receipts_doc_task_idx on receipts(doc_id, task_id);
+create table if not exists chat_messages (
+  seq bigserial primary key,
+  id text not null unique,
+  doc_id text not null references documents(id),
+  role text not null check (role in ('user','agent')),
+  user_id text references users(id),
+  text text not null,
+  task_id text,
+  created_at timestamptz not null default now()
+);
+create index if not exists chat_messages_doc_idx on chat_messages(doc_id, seq);
+create table if not exists signatures (
+  id text primary key,
+  doc_id text not null references documents(id),
+  user_id text not null references users(id),
+  spot_id text not null,
+  label text not null,
+  kind text not null,
+  path text not null,
+  sha256 text not null,
+  revision bigint not null,
+  created_at timestamptz not null default now(),
+  removed_at timestamptz
+);
+create index if not exists signatures_doc_idx on signatures(doc_id, created_at);
 `
 
 const iso = (v: unknown) => (v instanceof Date ? v.toISOString() : (v as string | null))
@@ -130,6 +157,14 @@ export class PgStore implements Store {
     const old = await this.pool.query(`select 1 from information_schema.columns where table_name = 'tasks' and column_name = 'actor_client'`)
     if (old.rowCount) throw new Error('database has the M0 schema; reset it (scripts/run.sh down --db && docker volume rm inktrace_inktrace-pg)')
     await this.pool.query(SCHEMA)
+    // Schema v3 (LaTeX workspaces): rooms written by v2 hold SuperDoc content instead.
+    const v = await this.pool.query(`select max(version) as v from schema_info`)
+    const version = v.rows[0]?.v === null || v.rows[0]?.v === undefined ? null : Number(v.rows[0].v)
+    if (version === null) {
+      const docs = await this.pool.query(`select 1 from documents limit 1`)
+      if (docs.rowCount) throw new Error('database holds SuperDoc (v2) rooms; reset it (scripts/run.sh down --db && docker volume rm inktrace_inktrace-pg)')
+      await this.pool.query(`insert into schema_info(version) values (3)`)
+    } else if (version < 3) throw new Error(`database schema v${version} is older than v3; reset the dev database`)
   }
   async close() {
     await this.pool.end()
@@ -348,5 +383,32 @@ export class PgStore implements Store {
   }
   async markReceiptReverted(opId: string) {
     await this.pool.query(`update receipts set reverted_at = now() where op_id = $1`, [opId])
+  }
+
+  async addChat(m: Pick<ChatMessage, 'id' | 'doc_id' | 'role' | 'user_id' | 'text' | 'task_id'>) {
+    await this.pool.query(`insert into chat_messages(id, doc_id, role, user_id, text, task_id) values ($1,$2,$3,$4,$5,$6)`, [m.id, m.doc_id, m.role, m.user_id, m.text, m.task_id])
+    return (await this.listChat(m.doc_id, 1))[0]
+  }
+  async addSignature(s: Omit<SignatureRow, 'user_name' | 'created_at' | 'removed_at'>) {
+    await this.pool.query(
+      `insert into signatures(id, doc_id, user_id, spot_id, label, kind, path, sha256, revision) values ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
+      [s.id, s.doc_id, s.user_id, s.spot_id, s.label, s.kind, s.path, s.sha256, s.revision],
+    )
+    return (await this.listSignatures(s.doc_id)).find((x) => x.id === s.id)!
+  }
+  async listSignatures(docId: string) {
+    const r = await this.pool.query(`select s.*, u.name as user_name from signatures s join users u on u.id = s.user_id where s.doc_id = $1 order by s.created_at`, [docId])
+    return r.rows.map((x) => ({ ...x, revision: Number(x.revision), created_at: iso(x.created_at)!, removed_at: iso(x.removed_at) }) as SignatureRow)
+  }
+  async markSignatureRemoved(id: string) {
+    await this.pool.query(`update signatures set removed_at = now() where id = $1`, [id])
+  }
+  async listChat(docId: string, limit = 200) {
+    const r = await this.pool.query(
+      `select * from (select c.seq, c.id, c.doc_id, c.role, c.user_id, u.name as user_name, c.text, c.task_id, c.created_at
+         from chat_messages c left join users u on u.id = c.user_id where c.doc_id = $1 order by c.seq desc limit $2) x order by seq`,
+      [docId, limit],
+    )
+    return r.rows.map(({ seq: _seq, ...x }) => ({ ...x, created_at: iso(x.created_at)! }) as ChatMessage)
   }
 }

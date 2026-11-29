@@ -7,3 +7,4 @@ logs/
 .npm-cache/
 .DS_Store
 data/
+apps/web/public/pdfjs/

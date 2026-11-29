@@ -23,11 +23,23 @@ const ICONS: Record<string, string> = {
   logout: '<path d="M15 4h4v16h-4"/><path d="M10 8l-4 4 4 4M6 12h10"/>',
   x: '<path d="M6 6l12 12M18 6L6 18"/>',
   chevron: '<path d="M6 9l6 6 6-6"/>',
+  chevronLeft: '<path d="M15 6l-6 6 6 6"/>',
+  chevronRight: '<path d="M9 6l6 6-6 6"/>',
   sidebar: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/>',
   panel: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M15 4v16"/>',
   check: '<path d="M5 12l5 5L20 7"/>',
   alert: '<path d="M12 9v4M12 17h.01"/><path d="M10.3 3.9L2.4 18a2 2 0 0 0 1.7 3h15.8a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/>',
   sample: '<path d="M4 5h16v14H4z"/><path d="M8 9h8M8 13h8M8 17h5"/>',
+  tex: '<path d="M14 3H6a1 1 0 0 0-1 1v16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V8z"/><path d="M14 3v5h5"/><path d="M9 13l-2 2 2 2M15 13l2 2-2 2"/>',
+  book: '<path d="M5 4h10a3 3 0 0 1 3 3v13H8a3 3 0 0 1-3-3z"/><path d="M5 17a3 3 0 0 1 3-3h10"/>',
+  image: '<rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="9" cy="10" r="2"/><path d="M21 17l-5-5-8 8"/>',
+  folderOpen: '<path d="M3 7a1 1 0 0 1 1-1h5l2 2h8a1 1 0 0 1 1 1v2"/><path d="M3 7v11a1 1 0 0 0 1 1h14l3-8H7l-3 7"/>',
+  play: '<path d="M7 5l12 7-12 7z"/>',
+  star: '<path d="M12 4l2.4 5 5.6.8-4 3.9.9 5.5L12 16.6 7.1 19.2l.9-5.5-4-3.9 5.6-.8z"/>',
+  edit: '<path d="M4 20h4L19 9l-4-4L4 16z"/><path d="M13 7l4 4"/>',
+  pen: '<path d="M3 21c3-1 5-3 6-5"/><path d="M14.5 4.5l5 5L10 19l-6 1 1-6z"/>',
+  send: '<path d="M4 12l16-8-6 16-3-7z"/><path d="M11 13l9-9"/>',
+  trash: '<path d="M4 7h16M10 11v6M14 11v6"/><path d="M6 7l1 13h10l1-13M9 7V4h6v3"/>',
 }
 
 export const icon = (name: string) => `<svg class="i" viewBox="0 0 24 24" aria-hidden="true">${ICONS[name] ?? ''}</svg>`
@@ -37,9 +49,11 @@ export function hueOf(s: string) {
   for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) >>> 0
   return h % 360
 }
-export const userColor = (id: string) => `hsl(${(hueOf(id) + 200) % 360} 58% 42%)`
-export const AGENT_COLOR = '#c8102e'
-export const REVERT_COLOR = '#4f6b5d'
+// neon palette for people; hot pink is reserved for the agent
+const PEOPLE = ['#05d9e8', '#b967ff', '#ff9a3c', '#fee440', '#3bffb0', '#4d9fff', '#ff7edb', '#7df9ff', '#c3ff4d']
+export const userColor = (id: string) => PEOPLE[hueOf(id) % PEOPLE.length]
+export const AGENT_COLOR = '#ff2a6d'
+export const REVERT_COLOR = '#3bffb0'
 
 export function initials(name: string) {
   const s = String(name || '?').trim()

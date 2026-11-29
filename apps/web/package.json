@@ -10,8 +10,20 @@
   },
   "dependencies": {
     "@inktrace/document-core": "0.0.1",
-    "superdoc": "2.36.0",
-    "yjs": "^13.6.20"
+    "yjs": "^13.6.20",
+    "y-websocket": "^2.1.0",
+    "y-protocols": "^1.0.6",
+    "y-codemirror.next": "^0.3.5",
+    "@codemirror/state": "^6.5.0",
+    "@codemirror/view": "^6.36.0",
+    "@codemirror/commands": "^6.8.0",
+    "@codemirror/language": "^6.11.0",
+    "@codemirror/legacy-modes": "^6.5.0",
+    "@codemirror/search": "^6.5.0",
+    "@codemirror/autocomplete": "^6.18.0",
+    "@codemirror/lint": "^6.8.0",
+    "pdfjs-dist": "^5.4.0",
+    "@lezer/highlight": "^1.2.1"
   },
   "devDependencies": {
     "vite": "^6.0.7"

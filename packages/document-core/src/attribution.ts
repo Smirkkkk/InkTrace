@@ -3,10 +3,12 @@
  *
  * Every inserted character carries (clientID, clock). The room binds each
  * clientID to the authenticated session that first wrote with it, so "who
- * wrote this" is a walk over the visible items of a block's Y.Text.
+ * wrote this" is a walk over the visible items of a file's Y.Text.
  */
 import * as Y from 'yjs'
-import { OBJECT_CHAR, blockIdOf, blockTextType, storyBlocks } from './model'
+import { entries } from './model'
+
+const OBJECT_CHAR = '\ufffc'
 
 export interface Run {
   text: string
@@ -48,10 +50,6 @@ export function textRuns(t: Y.Text | null, base = 0): Run[] {
   return runs
 }
 
-export function blockRuns(block: Y.Map<any>): Run[] {
-  return textRuns(blockTextType(block))
-}
-
 export interface Contribution {
   client: number
   chars: number
@@ -68,11 +66,12 @@ export function contributors(runs: Run[], start: number, end: number): Contribut
   return [...by.entries()].map(([client, chars]) => ({ client, chars })).sort((x, y) => y.chars - x.chars)
 }
 
-/** Every visible character id in the main story, as "client:clock". */
+/** Every visible character id across text files, as "client:clock". */
 export function visibleCharIds(doc: Y.Doc): Set<string> {
   const ids = new Set<string>()
-  for (const b of storyBlocks(doc)) {
-    for (let it = firstItem(blockTextType(b) as any); it; it = it.right) {
+  for (const e of entries(doc)) {
+    if (!e.text) continue
+    for (let it = firstItem(e.text); it; it = it.right) {
       if (it.deleted || !it.countable || typeof it.content.str !== 'string') continue
       for (let k = 0; k < it.length; k++) ids.add(it.id.client + ':' + (it.id.clock + k))
     }
@@ -80,18 +79,24 @@ export function visibleCharIds(doc: Y.Doc): Set<string> {
   return ids
 }
 
-/** Visible characters per client across the main story. */
+/** Visible characters per client across all text files. */
 export function charsByClient(doc: Y.Doc): Map<number, number> {
   const out = new Map<number, number>()
-  for (const b of storyBlocks(doc)) for (const r of blockRuns(b)) out.set(r.client, (out.get(r.client) ?? 0) + (r.end - r.start))
+  for (const e of entries(doc)) {
+    if (!e.text) continue
+    for (const r of textRuns(e.text)) out.set(r.client, (out.get(r.client) ?? 0) + (r.end - r.start))
+  }
   return out
 }
 
-export interface BlockAttribution {
+export interface FileAttribution {
   id: string
+  path: string
   runs: Run[]
 }
 
-export function attributeBlocks(doc: Y.Doc): BlockAttribution[] {
-  return storyBlocks(doc).map((b) => ({ id: blockIdOf(b), runs: blockRuns(b) }))
+export function attributeFiles(doc: Y.Doc): FileAttribution[] {
+  return entries(doc)
+    .filter((e) => e.text)
+    .map((e) => ({ id: e.id, path: e.path, runs: textRuns(e.text) }))
 }

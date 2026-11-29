@@ -1,0 +1,40 @@
+\section{方法}\label{sec:method}
+
+我们的方法包含三个部分：\textbf{服务端分配的写入身份}、带内容前置条件的操作入口，以及基于条目标识的撤回。当 agent 修改一句话时，系统先检查目标段落；如果作者正在输入，agent 会先处理其他段落。协作状态建立在 CRDT 之上\cite{shapiro2011crdt,nicolaescu2016yjs}。
+
+设一次任务写入的字符集合为 $A$，任务删除的原文为 $D$，合作者随后写入的字符集合为 $H$。撤回只删除仍然可见的 $A$ 中字符，并在原位置恢复 $D$：
+\begin{equation}
+  \operatorname{revert}(S) = (S \setminus A) \cup D, \qquad H \subseteq \operatorname{revert}(S).
+\end{equation}
+
+表~\ref{tab:revert} 比较了三种撤回方法在测试集上的表现。
+
+\begin{table}[htbp]
+  \centering
+  \caption{三种撤回方法的比较}\label{tab:revert}
+  \begin{tabular}{lccc}
+    \toprule
+    撤回方法 & 保留后续编辑 & 误删他人文字 & 需人工对照 \\
+    \midrule
+    整篇恢复 & 否 & 常见 & --- \\
+    按文本差异 & 部分 & 偶发 & 较多 \\
+    按条目标识（本文） & 是 & 未观察到 & 少量 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+图~\ref{fig:flow} 是 agent 一次操作的流程。
+
+\begin{figure}[htbp]
+  \centering
+  \begin{tikzpicture}[box/.style={draw, rounded corners, minimum height=8mm, inner xsep=3mm}, node distance=8mm, >={Stealth}]
+    \node[box] (a) {领取任务};
+    \node[box, right=of a] (b) {一次性会话};
+    \node[box, right=of b] (c) {修改源稿};
+    \node[box, right=of c] (d) {提交回执};
+    \draw[->] (a) -- (b);
+    \draw[->] (b) -- (c);
+    \draw[->] (c) -- (d);
+  \end{tikzpicture}
+  \caption{agent 每次操作都使用一个新的写入会话}\label{fig:flow}
+\end{figure}

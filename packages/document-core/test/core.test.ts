@@ -1,21 +1,37 @@
 import { describe, expect, it } from 'vitest'
 import * as Y from 'yjs'
 import {
-  MAINTENANCE_CLIENT_MIN,
   applyEditsToString,
   applyEditsToYText,
-  blockRuns,
-  blockTextType,
   changeSetFromUpdates,
   checkUpdateBinding,
   contributors,
-  enclosingBlock,
-  findBlock,
-  listBlocks,
+  createTextFile,
+  entries,
+  fileById,
+  fileByPath,
+  fileIdOfText,
+  findSignSpots,
+  listFiles,
+  locate,
+  mainFile,
+  maskComments,
+  normalizePath,
   outline,
+  paragraphRange,
+  pdfText,
   planRevert,
+  plainTitle,
+  projectDocument,
+  projectRange,
+  renameFile,
+  segments,
   sentenceAt,
+  setMain,
+  snapshot,
+  snapshotHash,
   textHash,
+  textRuns,
   visibleCharIds,
 } from '../src'
 
@@ -24,37 +40,12 @@ const HUMAN = 22
 const AGENT = 33
 const REVERT = 44
 
-/** A room with the same shape SuperDoc v2 writes (see model.ts). */
-function sdRoom(blocks: Array<{ id: string; text: string; style?: string }>, client = SYSTEM, docId = 'd1') {
+/** A LaTeX workspace room (see model.ts): one Y.Text per file, ids = paths here for readability. */
+function workspace(files: Array<{ id: string; text: string; path?: string }>, client = SYSTEM) {
   const doc = new Y.Doc({ gc: false })
   doc.clientID = client
   doc.transact(() => {
-    const content = doc.getMap('content')
-    const story = new Y.Map()
-    content.set(`${docId}::story::main:word_document.xml`, story)
-    const arr = new Y.Array()
-    story.set('blocks', arr)
-    arr.push(
-      blocks.map((b) => {
-        const m = new Y.Map()
-        m.set('blockId', b.id)
-        m.set('blockKind', 'paragraph')
-        if (b.style) m.set('styleRef', b.style)
-        const t = new Y.Text()
-        t.insert(0, b.text)
-        m.set('text', t)
-        return m
-      }),
-    )
-    const styles = new Y.Map()
-    const records = new Y.Map()
-    const byId = new Y.Map()
-    const h1 = new Y.Map()
-    h1.set('name', 'heading 1')
-    byId.set('1', h1)
-    records.set('styles', byId)
-    styles.set('records', records)
-    content.set(`${docId}::styles::word_styles.xml`, styles)
+    for (const f of files) createTextFile(doc, f.path ?? f.id + '.tex', f.text, f.id)
   })
   return doc
 }
@@ -71,10 +62,10 @@ function replica(of: Y.Doc, client: number) {
   return d
 }
 
-const yt = (doc: Y.Doc, id: string) => blockTextType(findBlock(doc, id)!.block)!
+const yt = (doc: Y.Doc, id: string) => fileById(doc, id)!.text!
 const text = (doc: Y.Doc, id: string) => yt(doc, id).toString()
 
-/** What the agent's SDK session does to the room: one replace, under its own client id. */
+/** What one agent operation does to the room: one replace, under its own client id. */
 function agentReplace(doc: Y.Doc, id: string, find: string, replace: string, client = AGENT): Uint8Array {
   const t = yt(doc, id)
   const at = t.toString().indexOf(find)
@@ -98,39 +89,92 @@ function revert(doc: Y.Doc, updates: Uint8Array[]) {
   const prev = doc.clientID
   doc.clientID = REVERT
   doc.transact(() => {
-    for (const b of plan.blocks) {
-      expect(text(doc, b.blockId)).toBe(b.expectedText)
-      applyEditsToYText(yt(doc, b.blockId), b.edits)
+    for (const f of plan.files) {
+      expect(text(doc, f.fileId)).toBe(f.expectedText)
+      applyEditsToYText(yt(doc, f.fileId), f.edits)
     }
   })
   doc.clientID = prev
   return plan
 }
 
-describe('SuperDoc room model', () => {
-  it('lists blocks with ids, styles and hashes, and builds an outline from style names', () => {
-    const doc = sdRoom([
-      { id: '00000001', text: '摘要', style: '1' },
-      { id: '00000002', text: '正文第一段。' },
+describe('LaTeX workspace model', () => {
+  it('lists files with paths, kinds and hashes; picks the main file', () => {
+    const doc = workspace([
+      { id: 'f1', path: 'sections/intro.tex', text: '\\section{引言}\n正文。' },
+      { id: 'f2', path: 'main.tex', text: '\\documentclass{ctexart}\n\\begin{document}\n\\input{sections/intro}\n\\end{document}\n' },
     ])
-    const blocks = listBlocks(doc)
-    expect(blocks.map((b) => [b.id, b.style, b.text])).toEqual([
-      ['00000001', '1', '摘要'],
-      ['00000002', null, '正文第一段。'],
+    expect(listFiles(doc).map((f) => [f.path, f.kind])).toEqual([
+      ['main.tex', 'text'],
+      ['sections/intro.tex', 'text'],
     ])
-    expect(blocks[1].hash).toBe(textHash('正文第一段。'))
-    expect(outline(doc)).toEqual([{ id: '00000001', level: 1, text: '摘要' }])
+    expect(listFiles(doc)[1].hash).toBe(textHash('\\section{引言}\n正文。'))
+    expect(mainFile(doc)?.id).toBe('f2')
+    doc.transact(() => setMain(doc, 'f1'))
+    expect(mainFile(doc)?.id).toBe('f1')
   })
 
-  it('finds the block that contains a nested type', () => {
-    const doc = sdRoom([{ id: 'b1', text: 'x' }])
-    expect(enclosingBlock(yt(doc, 'b1'))?.get('blockId')).toBe('b1')
+  it('builds the outline in reading order through \\input, ignoring comments', () => {
+    const doc = workspace([
+      { id: 'm', path: 'main.tex', text: '\\documentclass{article}\n\\begin{document}\n\\section{Intro}\n% \\section{Hidden}\n\\input{b}\n\\section*{Conclusion \\label{c}}\n\\end{document}' },
+      { id: 'b', path: 'b.tex', text: '\\subsection[short]{Method \\textbf{core}}\nText' },
+    ])
+    expect(outline(doc).map((o) => [o.path, o.level, o.title, o.line])).toEqual([
+      ['main.tex', 1, 'Intro', 3],
+      ['b.tex', 2, 'Method core', 1],
+      ['main.tex', 1, 'Conclusion', 6],
+    ])
+  })
+
+  it('normalizes paths and refuses unsafe ones', () => {
+    expect(normalizePath('./figs//a.png')).toBe('figs/a.png')
+    for (const bad of ['../x.tex', '/etc/passwd', 'a\\b.tex', 'a/../b', '', 'x\u0000']) expect(normalizePath(bad)).toBeNull()
+  })
+
+  it('masks comments but keeps escaped percent signs and offsets', () => {
+    const src = '50\\% done % note\nnext'
+    const m = maskComments(src)
+    expect(m.length).toBe(src.length)
+    expect(m).toBe('50\\% done       \nnext')
+  })
+
+  it('finds paragraph ranges separated by blank lines', () => {
+    const t = 'one\ntwo\n\nthree\n  \nfour'
+    expect(paragraphRange(t, 1)).toEqual([0, 7])
+    expect(t.slice(...paragraphRange(t, 10))).toBe('three')
+    expect(t.slice(...paragraphRange(t, t.length))).toBe('four')
+  })
+
+  it('cleans section titles', () => {
+    expect(plainTitle('A \\emph{new} way~to \\LaTeX{}')).toBe('A new way to')
+  })
+
+  it('keeps history and attribution when a file is renamed', () => {
+    const doc = workspace([{ id: 'f', path: 'old.tex', text: 'abc' }])
+    agentReplace(doc, 'f', 'b', 'B')
+    doc.transact(() => renameFile(doc, 'f', 'new.tex'))
+    expect(fileByPath(doc, 'new.tex')?.id).toBe('f')
+    expect(textRuns(yt(doc, 'f')).map((r) => r.client)).toEqual([SYSTEM, AGENT, SYSTEM])
+    expect(fileIdOfText(yt(doc, 'f'))).toBe('f')
+  })
+
+  it('resolves two files claiming one path to the smaller id', () => {
+    const doc = workspace([{ id: 'fb', path: 'x.tex', text: '1' }, { id: 'fa', path: 'x.tex', text: '2' }])
+    expect(entries(doc).map((e) => e.id)).toEqual(['fa'])
+  })
+
+  it('hashes a snapshot so identical sources compile once', () => {
+    const a = workspace([{ id: 'm', path: 'main.tex', text: 'x' }])
+    const b = workspace([{ id: 'n', path: 'main.tex', text: 'x' }])
+    expect(snapshotHash(snapshot(a))).toBe(snapshotHash(snapshot(b)))
+    agentReplace(b, 'n', 'x', 'y')
+    expect(snapshotHash(snapshot(a))).not.toBe(snapshotHash(snapshot(b)))
   })
 
   it('attributes characters to the client id that inserted them', () => {
-    const doc = sdRoom([{ id: 'p', text: '原文ABC' }])
+    const doc = workspace([{ id: 'p', text: '原文ABC' }])
     agentReplace(doc, 'p', 'ABC', '新词')
-    const runs = blockRuns(findBlock(doc, 'p')!.block)
+    const runs = textRuns(yt(doc, 'p'))
     expect(runs.map((r) => [r.text, r.client])).toEqual([
       ['原文', SYSTEM],
       ['新词', AGENT],
@@ -165,25 +209,25 @@ describe('client id binding', () => {
     expect(checkUpdateBinding(editFrom(HUMAN), 's_bob', owner, () => false)).toMatchObject({ ok: false, reason: 'foreign_client' })
     expect(checkUpdateBinding(editFrom(HUMAN), 's_alice', owner, () => false)).toEqual({ ok: true, bind: [] })
   })
-  it('lets anyone write SuperDoc upkeep structs, and refuses revoked ids', () => {
-    expect(checkUpdateBinding(editFrom(MAINTENANCE_CLIENT_MIN + 5), 's_bob', owner, () => false)).toEqual({ ok: true, bind: [] })
+  it('treats large client ids like any other, and refuses revoked ids', () => {
+    expect(checkUpdateBinding(editFrom(2 ** 32 + 5), 's_bob', owner, () => false)).toEqual({ ok: true, bind: [2 ** 32 + 5] })
     expect(checkUpdateBinding(editFrom(HUMAN), 's_alice', owner, (c) => c === HUMAN)).toMatchObject({ ok: false, reason: 'revoked_client' })
   })
 })
 
 describe('bounded revert plan', () => {
   it('restores the original text and removes the agent text', () => {
-    const doc = sdRoom([{ id: 'p', text: '我们提出一种新的方法，用于文档协作。' }, { id: 'q', text: '第二段保持不变。' }])
+    const doc = workspace([{ id: 'p', text: '我们提出一种新的方法，用于文档协作。' }, { id: 'q', text: '第二段保持不变。' }])
     const u = agentReplace(doc, 'p', '新的方法', '全新框架')
     const plan = revert(doc, [u])
     expect(text(doc, 'p')).toBe('我们提出一种新的方法，用于文档协作。')
     expect(text(doc, 'q')).toBe('第二段保持不变。')
     expect(plan).toMatchObject({ removedChars: 4, restoredChars: 4, interleaved: [] })
-    expect(plan.blocks).toHaveLength(1)
+    expect(plan.files).toHaveLength(1)
   })
 
   it('keeps a collaborator edit typed inside the agent text (A -> B, then C inside B)', () => {
-    const server = sdRoom([{ id: 'p', text: '结论：方法有效。' }])
+    const server = workspace([{ id: 'p', text: '结论：方法有效。' }])
     const u = agentReplace(server, 'p', '方法有效', '该方法显著有效')
     const human = replica(server, HUMAN)
     yt(human, 'p').insert(text(human, 'p').indexOf('显著'), '在小样本上')
@@ -193,11 +237,11 @@ describe('bounded revert plan', () => {
     sync(server, human)
     expect(text(server, 'p')).toBe('结论：方法有效在小样本上。')
     expect(text(human, 'p')).toBe(text(server, 'p'))
-    expect(plan.interleaved).toEqual(['p'])
+    expect(plan.interleaved).toEqual(['p.tex'])
   })
 
   it('does not flag two separate replacements in one block as interleaved', () => {
-    const doc = sdRoom([{ id: 'p', text: '甲方法与乙方法' }])
+    const doc = workspace([{ id: 'p', text: '甲方法与乙方法' }])
     const u1 = agentReplace(doc, 'p', '甲方法', '甲框架')
     const u2 = agentReplace(doc, 'p', '乙方法', '乙框架')
     const plan = revert(doc, [u1, u2])
@@ -206,7 +250,7 @@ describe('bounded revert plan', () => {
   })
 
   it('reverts one operation (one session) and leaves the rest of the task', () => {
-    const doc = sdRoom([{ id: 'p', text: '甲方法与乙方法' }])
+    const doc = workspace([{ id: 'p', text: '甲方法与乙方法' }])
     agentReplace(doc, 'p', '甲方法', '甲框架', AGENT)
     const u2 = agentReplace(doc, 'p', '乙方法', '乙框架', AGENT + 1)
     revert(doc, [u2])
@@ -214,7 +258,7 @@ describe('bounded revert plan', () => {
   })
 
   it('does not resurrect agent text a person already deleted', () => {
-    const server = sdRoom([{ id: 'p', text: '旧词在这里' }])
+    const server = workspace([{ id: 'p', text: '旧词在这里' }])
     const u = agentReplace(server, 'p', '旧词', '新词汇')
     const human = replica(server, HUMAN)
     yt(human, 'p').delete(0, 3)
@@ -224,10 +268,10 @@ describe('bounded revert plan', () => {
   })
 
   it('expresses the plan as edits on the current text', () => {
-    const doc = sdRoom([{ id: 'p', text: 'AAA旧BBB' }])
+    const doc = workspace([{ id: 'p', text: 'AAA旧BBB' }])
     const u = agentReplace(doc, 'p', '旧', '新新')
     const plan = planRevert(doc, changeSetFromUpdates([u]))
-    const b = plan.blocks[0]
+    const b = plan.files[0]
     expect(b.expectedText).toBe('AAA新新BBB')
     expect(b.edits).toEqual([{ start: 3, end: 5, text: '旧' }])
     expect(applyEditsToString(b.expectedText, b.edits)).toBe('AAA旧BBB')
@@ -248,7 +292,7 @@ describe('deterministic simulation: revert never removes human text', () => {
     for (let seed = 1; seed <= SEEDS; seed++) {
       const r = rng(seed)
       const pick = <T,>(xs: T[]) => xs[Math.floor(r() * xs.length)]
-      const server = sdRoom([
+      const server = workspace([
         { id: 'a', text: '协作文档需要可追踪的修改记录。' },
         { id: 'b', text: 'agent 可以直接修改工作稿。' },
         { id: 'c', text: '撤回不能破坏他人的后续编辑。' },
@@ -320,7 +364,7 @@ describe('deterministic simulation: revert never removes human text', () => {
       const prev = server.clientID
       server.clientID = REVERT
       server.transact(() => {
-        for (const b of plan.blocks) applyEditsToYText(yt(server, b.blockId), b.edits)
+        for (const f of plan.files) applyEditsToYText(yt(server, f.fileId), f.edits)
       }, 'revert')
       server.clientID = prev
       drain()
@@ -331,8 +375,110 @@ describe('deterministic simulation: revert never removes human text', () => {
       const restored = [...visibleCharIds(server)].filter((id) => id.startsWith(REVERT + ':')).length
       expect(restored, `seed ${seed}`).toBe(plan.restoredChars)
       for (const h of humans) {
-        expect(listBlocks(h).map((b) => b.text), `seed ${seed}: replicas diverged`).toEqual(listBlocks(server).map((b) => b.text))
+        expect(snapshot(h).texts, `seed ${seed}: replicas diverged`).toEqual(snapshot(server).texts)
       }
     }
+  })
+})
+
+describe('source → PDF text matching', () => {
+  const doc = () =>
+    workspace([
+      {
+        id: 'm',
+        path: 'main.tex',
+        text: '\\documentclass{ctexart}\n\\usepackage{amsmath}\n\\title{修改追踪}\n\\begin{document}\n\\maketitle\n% 注释不显示\n\\section{引言}\\label{sec:a}\n我们提出一种\\textbf{分析框架}，设 $A$ 为集合。\n\\input{b}\n\\end{document}\n',
+      },
+      { id: 'b', path: 'b.tex', text: '\\section{方法}\n方法如下：\\cite{x} 先读取，再写入。\n' },
+    ])
+
+  it('projects what a reader sees, in reading order through \\input', () => {
+    const p = projectDocument(doc())
+    expect(p.text).toBe('修改追踪引言我们提出一种分析框架，设为集合。方法方法如下：先读取，再写入。')
+  })
+
+  it('finds a source range in PDF text with context, ignoring layout differences', () => {
+    const d = doc()
+    const p = projectDocument(d)
+    const src = fileById(d, 'm')!.text!.toString()
+    const at = src.indexOf('分析框架')
+    const range = projectRange(p, 'm', at, at + 4)!
+    // pdf.js items: title, date, numbered headings, text split across lines
+    const pdf = pdfText([['修改追踪', '2026 年 11 月 29 日', '1 引言', '我们提出一种分析', '框架，设 A 为集合。'], ['2 方法', '方法如下：[1] 先读取，再写入。', '1']])
+    const hit = locate(p.text, pdf.text, range[0], range[1])!
+    expect(pdf.text.slice(hit[0], hit[1])).toBe('分析框架')
+    expect(segments(pdf, hit[0], hit[1])).toEqual([
+      { page: 0, item: 3, from: 6, to: 8 },
+      { page: 0, item: 4, from: 0, to: 2 },
+    ])
+  })
+
+  it('picks the occurrence nearest to its context when the text repeats', () => {
+    const d = doc()
+    const p = projectDocument(d)
+    const src = fileById(d, 'b')!.text!.toString()
+    const at = src.indexOf('方法如下')
+    const range = projectRange(p, 'b', at, at + 2)!
+    const pdf = pdfText([['方法 方法如下：[1] 先读取，再写入。']])
+    const hit = locate(p.text, pdf.text, range[0], range[1])!
+    expect(hit[0]).toBe(2)
+  })
+
+  it('returns null for text that is not in the PDF', () => {
+    const p = projectDocument(doc())
+    const pdf = pdfText([['完全不同的内容']])
+    expect(locate(p.text, pdf.text, 0, 4)).toBeNull()
+  })
+})
+
+describe('signature spots in contracts and bids', () => {
+  const contract = [
+    '\\documentclass{ctexart}',
+    '\\begin{document}',
+    '甲方（委托方）：\\underline{\\hspace{6cm}}',
+    '本合同自双方签字盖章之日起生效。',
+    '% 乙方（盖章）：____ 这是注释',
+    '甲方（盖章）：\\underline{\\hspace{4cm}}\\\\[1em]',
+    '法定代表人或授权代表（签字）：\\underline{\\hspace{3cm}}\\\\',
+    '日期：\\underline{\\hspace{3cm}}',
+    '签订日期：2026年11月1日',
+    '投标人（盖章）：\\_\\_\\_\\_\\_\\_',
+    '委托代理人（签字）：',
+    'Signature: \\rule{4cm}{0.4pt}',
+    '\\end{document}',
+  ].join('\n')
+
+  it('finds sign, seal and date blanks and skips prose, comments and filled dates', () => {
+    const doc = workspace([{ id: 'c', path: 'main.tex', text: contract }])
+    const spots = findSignSpots(doc)
+    expect(spots.map((s) => [s.kind, s.label, s.line])).toEqual([
+      ['seal', '甲方（盖章）', 6],
+      ['sign', '法定代表人或授权代表（签字）', 7],
+      ['date', '日期', 8],
+      ['seal', '投标人（盖章）', 10],
+      ['sign', '委托代理人（签字）', 11],
+      ['sign', 'Signature', 12],
+    ])
+    const src = contract
+    const s = spots[1]
+    expect(src.slice(s.blankStart, s.blankEnd)).toBe('\\underline{\\hspace{3cm}}')
+    expect(src.slice(spots[3].blankStart, spots[3].blankEnd)).toBe('\\_\\_\\_\\_\\_\\_')
+    expect(spots[4].blankStart).toBe(spots[4].blankEnd) // nothing drawn: insert at the end of the label
+    expect(spots.every((x) => !x.signed)).toBe(true)
+  })
+
+  it('finds a blank placed on the line below its label', () => {
+    const src = '法定代表人或授权代表（签字）：\\\\[0.6em]\n\\underline{\\hspace{6.5cm}}\\\\[1.6em]\n日期：\\underline{\\hspace{4cm}}'
+    const doc = workspace([{ id: 'c', path: 'main.tex', text: src }])
+    const [s, d] = findSignSpots(doc)
+    expect(s).toMatchObject({ kind: 'sign', below: true })
+    expect(src.slice(s.blankStart, s.blankEnd)).toBe('\\underline{\\hspace{6.5cm}}')
+    expect(d).toMatchObject({ kind: 'date', below: false })
+  })
+
+  it('reports a spot as signed once the blank holds \\InkSigned', () => {
+    const doc = workspace([{ id: 'c', path: 'main.tex', text: '法定代表人（签字）：\\InkSigned{signatures/a.png}\\\\\n' }])
+    const [s] = findSignSpots(doc)
+    expect(s).toMatchObject({ kind: 'sign', signed: true, image: 'signatures/a.png' })
   })
 })

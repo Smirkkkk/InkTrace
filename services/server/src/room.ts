@@ -1,17 +1,17 @@
 /**
- * Room node: the single write authority for one document (spec v0.4).
+ * Room node: the single write authority for one LaTeX workspace (spec v0.5).
  *
- * Every writer is a SuperDoc runtime (browser editor, or the SDK in the
- * server / agent worker) connected over the y-websocket protocol with a
- * server-issued session. The room:
+ * Writers are Yjs clients (browser editors, agent workers) connected over the
+ * y-websocket protocol with a server-issued session, plus the server itself
+ * (import, upload, revert) through applyAs(). The room:
  *   - binds each Yjs client id to the session that first writes with it, and
- *     refuses that id from anyone else (SuperDoc upkeep ids >= 2^32 are shared);
+ *     refuses that id from anyone else;
  *   - refuses every write from a revoked session (stop barrier, single-use
  *     operation sessions) and closes its connections;
  *   - admits only the importing session while the room is initializing;
  *   - appends every accepted update to the log with its session, which is
  *     the boundary for attribution and for bounded revert;
- *   - remembers which blocks people are typing in, so agents step around them.
+ *   - remembers where people are typing, so agents step around those paragraphs.
  */
 import * as Y from 'yjs'
 import * as syncProtocol from 'y-protocols/sync'
@@ -19,7 +19,7 @@ import * as awarenessProtocol from 'y-protocols/awareness'
 import * as encoding from 'lib0/encoding'
 import * as decoding from 'lib0/decoding'
 import type { WebSocket } from 'ws'
-import { blockIdOf, checkUpdateBinding, enclosingBlock, isMaintenanceClient, updateClients } from '@inktrace/document-core'
+import { checkUpdateBinding, fileIdOfText, updateClients } from '@inktrace/document-core'
 import type { DocState, SessionRow, Store } from './store/types'
 
 const MSG_SYNC = 0
@@ -32,9 +32,18 @@ export interface ConnState {
   awarenessIds: Set<number>
 }
 
+/** Transaction origin for every accepted write: who wrote it, and over which connection. */
 interface SessionOrigin {
   kind: 'session'
-  conn: ConnState
+  session: SessionRow
+  conn: ConnState | null
+}
+
+interface HumanEdit {
+  fileId: string
+  pos: Y.RelativePosition
+  at: number
+  session: string
 }
 
 export interface RoomOptions {
@@ -60,7 +69,7 @@ export class Room {
   /** client id -> owning session id */
   readonly owners = new Map<number, string>()
   readonly revoked = new Set<string>()
-  readonly lastHumanEdit = new Map<string, { at: number; session: string }>()
+  private humanEdits: HumanEdit[] = []
   readonly sessionUpdates = new Map<string, number>()
   state: DocState = 'ready'
   seq = 0
@@ -95,7 +104,7 @@ export class Room {
     if (loaded.snapshot) Y.applyUpdate(room.doc, loaded.snapshot, LOAD_ORIGIN)
     for (const u of loaded.updates) Y.applyUpdate(room.doc, u.update, LOAD_ORIGIN)
     room.seq = room.persistedSeq = loaded.lastSeq
-    room.doc.getMap('content').observeDeep(room.onDeep)
+    room.doc.getMap('files').observeDeep(room.onDeep)
     return room
   }
 
@@ -121,11 +130,10 @@ export class Room {
   private onUpdate = (update: Uint8Array, origin: unknown) => {
     if (origin === LOAD_ORIGIN) return
     const o = origin as SessionOrigin | null
-    const session = o?.kind === 'session' ? o.conn.session : null
+    const session = o?.kind === 'session' ? o.session : null
     let actor = 0
     try {
-      const clients = updateClients(update)
-      actor = clients.find((c) => !isMaintenanceClient(c)) ?? clients[0] ?? 0
+      actor = updateClients(update)[0] ?? 0
     } catch {
       /* a malformed update would not have been applied */
     }
@@ -153,7 +161,7 @@ export class Room {
       encoding.writeVarUint(e, MSG_SYNC)
       syncProtocol.writeUpdate(e, update)
     })
-    for (const st of this.conns.values()) if (!(o && o.conn === st)) send(st.ws, msg)
+    for (const st of this.conns.values()) if (!(o?.conn && o.conn === st)) send(st.ws, msg)
   }
 
   private onAwareness = ({ added, updated, removed }: { added: number[]; updated: number[]; removed: number[] }, origin: unknown) => {
@@ -172,12 +180,23 @@ export class Room {
 
   private onDeep = (events: Array<Y.YEvent<any>>, tr: Y.Transaction) => {
     const o = tr.origin as SessionOrigin | null
-    if (!o || o.kind !== 'session' || o.conn.session.kind !== 'human') return
+    if (!o || o.kind !== 'session' || o.session.kind !== 'human') return
     const at = Date.now()
     for (const ev of events) {
-      const block = enclosingBlock(ev.target)
-      if (block) this.lastHumanEdit.set(blockIdOf(block), { at, session: o.conn.session.id })
+      if (!(ev.target instanceof Y.Text)) continue
+      const fileId = fileIdOfText(ev.target)
+      if (!fileId) continue
+      let index = 0
+      for (const d of ev.delta as Array<{ retain?: number; insert?: unknown; delete?: number }>) {
+        if (d.retain !== undefined) {
+          index += d.retain
+          continue
+        }
+        this.humanEdits.push({ fileId, pos: Y.createRelativePositionFromTypeIndex(ev.target, index), at, session: o.session.id })
+        if (typeof d.insert === 'string') index += d.insert.length
+      }
     }
+    if (this.humanEdits.length > 400) this.humanEdits = this.humanEdits.filter((e) => at - e.at < 60_000).slice(-200)
   }
 
   // ------------------------------------------------------------ connections
@@ -246,10 +265,43 @@ export class Room {
           if (!ok) this.opts.log('client id already bound in store', { docId: this.docId, client: c })
         })
       }
-      Y.applyUpdate(this.doc, update, { kind: 'session', conn: st } satisfies SessionOrigin)
+      Y.applyUpdate(this.doc, update, { kind: 'session', session: st.session, conn: st } satisfies SessionOrigin)
     } else if (type === MSG_AWARENESS) {
       awarenessProtocol.applyAwarenessUpdate(this.awareness, decoding.readVarUint8Array(dec), st)
     }
+  }
+
+  // ------------------------------------------------------------ server-side writes
+  /**
+   * Write as `session` from inside the server (import, upload, revert): the
+   * mutation runs on the room document under a client id bound to that
+   * session, so it is logged, attributed and broadcast like any other write.
+   * Synchronous, so a plan computed from the current state cannot go stale.
+   */
+  applyAs(session: SessionRow, mutate: (doc: Y.Doc) => void): boolean {
+    if (this.revoked.has(session.id)) throw new Error('session revoked')
+    if (!this.healthy) throw new Error('room paused')
+    let client: number | undefined
+    for (const [c, s] of this.owners) if (s === session.id) client = c
+    if (client === undefined) {
+      do client = Math.floor(Math.random() * 0xffffffff) + 1
+      while (this.owners.has(client) || this.doc.store.clients.has(client))
+      this.owners.set(client, session.id)
+      const c = client
+      this.enqueue(async () => {
+        const ok = await this.opts.store.bindActor({ client_id: c, doc_id: this.docId, session_id: session.id, kind: session.kind, user_id: session.user_id, task_id: session.task_id })
+        if (!ok) this.opts.log('client id already bound in store', { docId: this.docId, client: c })
+      })
+    }
+    const before = this.seq
+    const prev = this.doc.clientID
+    this.doc.clientID = client
+    try {
+      this.doc.transact(() => mutate(this.doc), { kind: 'session', session, conn: null } satisfies SessionOrigin)
+    } finally {
+      this.doc.clientID = prev
+    }
+    return this.seq > before
   }
 
   // ------------------------------------------------------------ control
@@ -278,10 +330,17 @@ export class Room {
     })
   }
 
-  activity(windowMs = 60_000): Record<string, number> {
+  /** Where people typed recently: fileId -> [{ offset, ago_ms }], newest first. */
+  activity(windowMs = 60_000): Record<string, Array<{ offset: number; ago_ms: number }>> {
     const now = Date.now()
-    const out: Record<string, number> = {}
-    for (const [id, e] of this.lastHumanEdit) if (now - e.at < windowMs) out[id] = now - e.at
+    const out: Record<string, Array<{ offset: number; ago_ms: number }>> = {}
+    for (let i = this.humanEdits.length - 1; i >= 0; i--) {
+      const e = this.humanEdits[i]
+      if (now - e.at >= windowMs) break
+      const abs = Y.createAbsolutePositionFromRelativePosition(e.pos, this.doc)
+      if (!abs) continue
+      ;(out[e.fileId] ??= []).push({ offset: abs.index, ago_ms: now - e.at })
+    }
     return out
   }
 

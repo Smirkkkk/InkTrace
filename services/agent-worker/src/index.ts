@@ -1,6 +1,6 @@
 import { existsSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
-import { httpApi, runReplaceTerm, superdocRuntime } from './worker'
+import { httpApi, runReplaceTerm, yjsRuntime } from './worker'
 
 const envFile = fileURLToPath(new URL('../../../.env', import.meta.url))
 if (existsSync(envFile)) process.loadEnvFile(envFile)
@@ -14,7 +14,7 @@ if (!token) {
 const stepMs = Number(process.env.INKTRACE_AGENT_STEP_MS ?? 700)
 const log = (msg: string, extra?: Record<string, unknown>) => console.log(JSON.stringify({ t: new Date().toISOString(), msg, ...extra }))
 const api = httpApi(serverUrl, token)
-const runtime = superdocRuntime(serverUrl.replace(/^http/, 'ws') + '/v1/rooms')
+const runtime = yjsRuntime(serverUrl.replace(/^http/, 'ws') + '/v1/rooms')
 
 let stopping = false
 for (const sig of ['SIGINT', 'SIGTERM'] as const) process.on(sig, () => (stopping = true))
@@ -44,5 +44,4 @@ while (!stopping) {
     await new Promise((r) => setTimeout(r, 2000))
   }
 }
-await runtime.dispose()
 log('agent worker stopped')

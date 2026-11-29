@@ -1,19 +1,22 @@
 /**
- * Deterministic agent (spec v0.4: test the protocol with programmatic
- * operations before plugging in a model).
+ * Deterministic agent over the LaTeX source (spec v0.5: test the protocol
+ * with programmatic operations before plugging in a model).
  *
  * The worker holds no document state. Each operation:
  *   1. asks the server for a single-use operation session (refused once the
  *      task is stopped: the stop barrier);
- *   2. joins the room as a SuperDoc runtime with that session, so every
- *      character it writes is bound to this task and this operation;
- *   3. matches the target with the Document API and replaces it, guarded by
- *      the revision it read;
+ *   2. joins the room as a Yjs client with that session, so every character
+ *      it writes is bound to this task and this operation;
+ *   3. replaces the target in one transaction, after checking that the text
+ *      at that position is still what it read;
  *   4. commits a receipt; the server records it as applied only if the room
  *      actually received the write.
- * Blocks that someone is typing in are skipped and revisited later.
+ * Paragraphs someone is typing in are skipped and revisited later. Text in
+ * comments, command names and arguments such as \label{}, \ref{}, \cite{},
+ * \input{} or \begin{} is never touched.
  */
-import type { BlockInfo, Receipt } from '@inktrace/document-core'
+import * as Y from 'yjs'
+import { fileById, paragraphRange, protectedMask, type Receipt } from '@inktrace/document-core'
 
 export interface WorkerTask {
   id: string
@@ -29,25 +32,29 @@ export interface Creds {
   auth: string
 }
 
+export interface WorkerFile {
+  id: string
+  path: string
+  kind: 'text' | 'blob'
+  hash: string
+  text?: string
+}
+
+export type Activity = Record<string, Array<{ offset: number; ago_ms: number }>>
+
 export interface WorkerApi {
   claim(): Promise<WorkerTask | null>
-  blocks(docId: string): Promise<BlockInfo[]>
-  activity(docId: string): Promise<Record<string, number>>
+  files(docId: string): Promise<WorkerFile[]>
+  activity(docId: string): Promise<Activity>
   opSession(taskId: string, opId: string, epoch: number): Promise<Creds | { denied: string } | { receipt: Receipt }>
   commit(taskId: string, opId: string, body: Record<string, unknown>): Promise<Receipt>
   progress(taskId: string, body: { status?: string; progress?: Record<string, unknown>; report?: Record<string, unknown> }): Promise<{ status: string }>
 }
 
-export interface TextMatch {
-  blockId: string
-  start: number
-  end: number
-}
-
 export interface DocSession {
-  revision(): Promise<unknown>
-  matches(pattern: string): Promise<TextMatch[]>
-  replace(m: TextMatch, text: string, expectedRevision: unknown): Promise<{ ok: boolean; code?: string; message?: string }>
+  text(fileId: string): string | null
+  /** Replace [start, end) if it still reads `expected`. */
+  replace(fileId: string, start: number, end: number, expected: string, text: string): { ok: boolean; code?: string }
   close(): Promise<void>
 }
 
@@ -64,13 +71,21 @@ export interface RunOptions {
 
 const defaultSleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms))
 
-/** Positions of `find` in `text` that are not part of an occurrence of `replace`. */
+/**
+ * Positions of `find` in `text` that an agent may edit: not inside an
+ * occurrence of `replace`, not in comments, command names or protected
+ * arguments.
+ */
 export function occurrences(text: string, find: string, replace: string): number[] {
   const out: number[] = []
   const k = replace.indexOf(find)
+  const mask = protectedMask(text)
   for (let i = text.indexOf(find); i >= 0; i = text.indexOf(find, i + Math.max(1, find.length))) {
     const inReplacement = k >= 0 && text.slice(i - k, i - k + replace.length) === replace
-    if (!inReplacement) out.push(i)
+    if (inReplacement) continue
+    let blocked = false
+    for (let j = i; j < i + find.length; j++) if (mask[j]) blocked = true
+    if (!blocked) out.push(i)
   }
   return out
 }
@@ -83,53 +98,55 @@ export async function runReplaceTerm(api: WorkerApi, runtime: DocRuntime, task: 
   const activeMs = opts.activeMs ?? 2500
   const find = String(task.params.find ?? '')
   const replace = String(task.params.replace ?? '')
-  const count = (bs: BlockInfo[]) => bs.reduce((s, b) => s + remainingOccurrences(b.text, find, replace), 0)
-  const total = count(await api.blocks(task.doc_id))
+  const texts = async () => (await api.files(task.doc_id)).filter((f) => f.kind === 'text' && typeof f.text === 'string')
+  const count = (fs: WorkerFile[]) => fs.reduce((s, f) => s + remainingOccurrences(f.text!, find, replace), 0)
+  const total = count(await texts())
   let applied = 0
   let seq = 0
   let deferred = 0
   let conflicts = 0
   let waits = 0
-  const skipped: Array<{ block_id: string; reason: string }> = []
+  const skipped: Array<{ path: string; reason: string }> = []
   const failedAt = new Set<string>()
 
-  await api.progress(task.id, { progress: { applied, total, current_block: null } })
+  await api.progress(task.id, { progress: { applied, total, current_path: null } })
 
   for (let guard = 0; guard < total * 4 + 20; guard++) {
-    const blocks = await api.blocks(task.doc_id)
+    const files = await texts()
     const busy = await api.activity(task.doc_id)
-    const candidates: Array<{ block: BlockInfo; index: number }> = []
-    for (const b of blocks) for (const i of occurrences(b.text, find, replace)) if (!failedAt.has(`${b.id}:${i}:${b.hash}`)) candidates.push({ block: b, index: i })
+    const candidates: Array<{ file: WorkerFile; index: number; busyAgo: number | null }> = []
+    for (const f of files) {
+      for (const i of occurrences(f.text!, find, replace)) {
+        if (failedAt.has(`${f.id}:${i}:${f.hash}`)) continue
+        const [a, b] = paragraphRange(f.text!, i)
+        const near = (busy[f.id] ?? []).filter((e) => e.offset >= a && e.offset <= b)
+        candidates.push({ file: f, index: i, busyAgo: near.length ? Math.min(...near.map((e) => e.ago_ms)) : null })
+      }
+    }
     if (!candidates.length) break
-    const free = candidates.filter((c) => !(c.block.id in busy) || busy[c.block.id] >= activeMs)
+    const free = candidates.filter((c) => c.busyAgo === null || c.busyAgo >= activeMs)
     if (!free.length) {
       // everything left is where someone is typing: wait for them
       if (++waits > 60) break
       deferred++
-      await api.progress(task.id, { progress: { applied, total, current_block: candidates[0].block.id, waiting: true } })
-      await sleep(Math.max(300, activeMs - Math.min(...candidates.map((c) => busy[c.block.id] ?? 0))))
+      await api.progress(task.id, { progress: { applied, total, current_path: candidates[0].file.path, waiting: true } })
+      await sleep(Math.max(300, activeMs - Math.max(...candidates.map((c) => c.busyAgo ?? 0))))
       continue
     }
     if (free.length < candidates.length) deferred++
-    const { block, index } = free[0]
+    const { file, index } = free[0]
     const opId = `${task.id}.${++seq}`
     const granted = await api.opSession(task.id, opId, task.epoch)
     if ('denied' in granted) return finish(api, task, 'cancelled', { applied, total, reason: granted.denied, skipped })
     if ('receipt' in granted) continue
-    await api.progress(task.id, { progress: { applied, total, current_block: block.id } })
+    await api.progress(task.id, { progress: { applied, total, current_path: file.path, current_file: file.id, current_offset: index } })
 
-    let body: Record<string, unknown> = { session_id: granted.session_id, block_id: block.id, start: index, before: find, after: replace }
+    let body: Record<string, unknown> = { session_id: granted.session_id, file_id: file.id, path: file.path, start: index, before: find, after: replace }
     let doc: DocSession | null = null
     try {
       doc = await runtime.open(task.doc_id, granted)
-      const rev = await doc.revision()
-      const m = (await doc.matches(find)).find((x) => x.blockId === block.id && x.start === index)
-      if (!m) {
-        body = { ...body, status: 'conflict', reason: 'stale_target' }
-      } else {
-        const res = await doc.replace(m, replace, rev)
-        body = res.ok ? { ...body, status: 'applied' } : { ...body, status: res.code === 'REVISION_MISMATCH' ? 'conflict' : 'failed', reason: res.code ?? res.message }
-      }
+      const res = doc.replace(file.id, index, index + find.length, find, replace)
+      body = res.ok ? { ...body, status: 'applied' } : { ...body, status: 'conflict', reason: res.code ?? 'stale_target' }
     } catch (err: any) {
       body = { ...body, status: 'failed', reason: String(err?.code ?? err?.message ?? err) }
       log('operation failed', { opId, err: String(err?.message ?? err) })
@@ -146,18 +163,18 @@ export async function runReplaceTerm(api: WorkerApi, runtime: DocRuntime, task: 
     }
     conflicts++
     if (receipt.status === 'failed') {
-      failedAt.add(`${block.id}:${index}:${block.hash}`)
-      skipped.push({ block_id: block.id, reason: receipt.reason ?? 'failed' })
+      failedAt.add(`${file.id}:${index}:${file.hash}`)
+      skipped.push({ path: file.path, reason: receipt.reason ?? 'failed' })
     }
     if (conflicts > total * 3 + 10) break
   }
 
-  const left = count(await api.blocks(task.doc_id))
+  const left = count(await texts())
   return finish(api, task, left === 0 ? 'completed' : 'partial', { applied, total, remaining: left, deferred, conflicts, skipped })
 }
 
 async function finish(api: WorkerApi, task: WorkerTask, status: string, report: Record<string, unknown>) {
-  const res = await api.progress(task.id, { status, report, progress: { applied: report.applied, total: report.total, current_block: null } })
+  const res = await api.progress(task.id, { status, report, progress: { applied: report.applied, total: report.total, current_path: null } })
   return { status: res.status, report }
 }
 
@@ -174,63 +191,75 @@ export function httpApi(serverUrl: string, token: string): WorkerApi {
   }
   return {
     claim: async () => (await call('/v1/worker/claim', {})).task,
-    blocks: async (docId) => (await call(`/v1/docs/${docId}/blocks`)).blocks,
-    activity: async (docId) => (await call(`/v1/docs/${docId}/activity`)).blocks,
+    files: async (docId) => (await call(`/v1/docs/${docId}/files?content=1`)).files,
+    activity: async (docId) => (await call(`/v1/docs/${docId}/activity`)).files,
     opSession: async (taskId, opId, epoch) => call(`/v1/tasks/${taskId}/ops`, { op_id: opId, task_epoch: epoch }),
     commit: async (taskId, opId, body) => (await call(`/v1/tasks/${taskId}/ops/${encodeURIComponent(opId)}/commit`, body)).receipt,
     progress: async (taskId, body) => (await call(`/v1/tasks/${taskId}/progress`, body)).task,
   }
 }
 
-const story = { kind: 'story', storyType: 'body' } as const
-
-/** DocRuntime backed by the SuperDoc Node SDK (one host process per worker). */
-export function superdocRuntime(wsUrl: string, user = { name: 'InkTrace Agent', email: 'agent@inktrace.local' }): DocRuntime & { dispose(): Promise<void> } {
-  let clientP: Promise<any> | null = null
-  const client = () => {
-    if (!clientP) {
-      clientP = (async () => {
-        const mod: any = await import('@superdoc/sdk')
-        const c = new mod.SuperDocClient({ user })
-        await c.connect()
-        return c
-      })().catch((e) => {
-        clientP = null
-        throw e
-      })
-    }
-    return clientP
-  }
+/**
+ * DocRuntime over y-websocket: a fresh Y.Doc (fresh client id) per session,
+ * synced from the room before any edit.
+ */
+export function yjsRuntime(wsUrl: string, opts: { syncTimeoutMs?: number } = {}): DocRuntime {
   return {
     async open(docId, creds) {
-      const c = await client()
-      const d = await c.open({
-        collaboration: { providerType: 'y-websocket', url: wsUrl, documentId: docId, roomMode: 'join', params: { session: creds.session_id, auth: creds.auth } },
+      const [{ WebsocketProvider }, { default: WebSocket }] = await Promise.all([import('y-websocket'), import('ws')])
+      const doc = new Y.Doc({ gc: false })
+      const provider = new WebsocketProvider(wsUrl, docId, doc, {
+        params: { session: creds.session_id, auth: creds.auth },
+        WebSocketPolyfill: WebSocket as any,
+        connect: true,
+        disableBc: true,
+        maxBackoffTime: 1000,
+      })
+      provider.awareness.setLocalState(null)
+      let closedWith: string | null = null
+      provider.on('connection-close', (ev: any) => {
+        if (ev?.code >= 4000) {
+          closedWith = `${ev.code} ${ev.reason ?? ''}`.trim()
+          provider.shouldConnect = false
+        }
+      })
+      await new Promise<void>((resolve, reject) => {
+        const t = setTimeout(() => reject(new Error(closedWith ? 'room refused: ' + closedWith : 'sync timeout')), opts.syncTimeoutMs ?? 8000)
+        const done = (synced: boolean) => {
+          if (!synced) return
+          clearTimeout(t)
+          resolve()
+        }
+        if (provider.synced) done(true)
+        provider.on('sync', done)
+      }).catch((e) => {
+        provider.destroy()
+        doc.destroy()
+        throw e
       })
       return {
-        revision: async () => (await d.info())?.document?.revision,
-        matches: async (pattern) => {
-          const r = await d.query.match({ select: { type: 'text', pattern }, require: 'all' }).catch(() => ({ items: [] }))
-          return (r.items ?? [])
-            .filter((it: any) => it.target?.kind === 'selection' && it.target.start?.blockId === it.target.end?.blockId)
-            .map((it: any) => ({ blockId: String(it.target.start.blockId), start: Number(it.target.start.offset), end: Number(it.target.end.offset) }))
+        text(fileId) {
+          return fileById(doc, fileId)?.text?.toString() ?? null
         },
-        replace: async (m, text, expectedRevision) => {
-          const target = { kind: 'selection', start: { kind: 'text', blockId: m.blockId, offset: m.start, story }, end: { kind: 'text', blockId: m.blockId, offset: m.end, story }, story }
-          try {
-            const out = await d.replace({ target, text }, { changeMode: 'direct', ...(expectedRevision !== undefined ? { expectedRevision } : {}) })
-            const rc = out?.receipt ?? out
-            return rc?.success ? { ok: true } : { ok: false, code: rc?.failure?.code, message: rc?.failure?.message }
-          } catch (err: any) {
-            return { ok: false, code: err?.code ?? 'ERROR', message: String(err?.message ?? err) }
-          }
+        replace(fileId, start, end, expected, text) {
+          if (closedWith) return { ok: false, code: 'session_closed' }
+          const t = fileById(doc, fileId)?.text
+          if (!t) return { ok: false, code: 'file_missing' }
+          if (t.toString().slice(start, end) !== expected) return { ok: false, code: 'stale_target' }
+          doc.transact(() => {
+            if (end > start) t.delete(start, end - start)
+            if (text) t.insert(start, text)
+          })
+          return { ok: true }
         },
-        close: () => d.close({ discard: true }),
+        async close() {
+          // let the update leave the socket before closing it
+          const ws: any = (provider as any).ws
+          for (let i = 0; i < 50 && ws && ws.readyState === 1 && ws.bufferedAmount > 0; i++) await new Promise((r) => setTimeout(r, 10))
+          provider.destroy()
+          doc.destroy()
+        },
       }
-    },
-    async dispose() {
-      if (clientP) (await clientP).dispose().catch(() => {})
-      clientP = null
     },
   }
 }

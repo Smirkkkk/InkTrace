@@ -12,6 +12,8 @@ import type {
   SessionRow,
   Store,
   StoredReceipt,
+  ChatMessage,
+  SignatureRow,
   Task,
   UpdateRow,
   User,
@@ -29,6 +31,8 @@ export class MemoryStore implements Store {
   snapshots = new Map<string, { seq: number; state: Uint8Array }>()
   tasks = new Map<string, Task>()
   receipts = new Map<string, StoredReceipt>()
+  chat: ChatMessage[] = []
+  signatures: SignatureRow[] = []
 
   async init() {}
   async close() {}
@@ -213,5 +217,26 @@ export class MemoryStore implements Store {
   async markReceiptReverted(opId: string) {
     const r = this.receipts.get(opId)
     if (r) r.reverted_at = now()
+  }
+
+  async addChat(m: Pick<ChatMessage, 'id' | 'doc_id' | 'role' | 'user_id' | 'text' | 'task_id'>) {
+    const row: ChatMessage = { ...m, user_name: m.user_id ? (this.users.get(m.user_id)?.name ?? null) : null, created_at: now() }
+    this.chat.push(row)
+    return { ...row }
+  }
+  async addSignature(s: Omit<SignatureRow, 'user_name' | 'created_at' | 'removed_at'>) {
+    const row: SignatureRow = { ...s, user_name: this.users.get(s.user_id)?.name ?? null, created_at: now(), removed_at: null }
+    this.signatures.push(row)
+    return { ...row }
+  }
+  async listSignatures(docId: string) {
+    return this.signatures.filter((s) => s.doc_id === docId).map((s) => ({ ...s }))
+  }
+  async markSignatureRemoved(id: string) {
+    const s = this.signatures.find((x) => x.id === id)
+    if (s) s.removed_at = now()
+  }
+  async listChat(docId: string, limit = 200) {
+    return this.chat.filter((m) => m.doc_id === docId).slice(-limit).map((m) => ({ ...m }))
   }
 }

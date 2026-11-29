@@ -11,6 +11,8 @@
   },
   "dependencies": {
     "@inktrace/document-core": "0.0.1",
-    "@superdoc/sdk": "2.33.0"
+    "yjs": "^13.6.20",
+    "y-websocket": "^2.1.0",
+    "ws": "^8.18.0"
   }
 }

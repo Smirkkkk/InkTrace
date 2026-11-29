@@ -8,7 +8,9 @@ export interface Receipt {
   task_id: string
   status: ReceiptStatus
   reason?: string
-  block_id?: string
+  /** File the operation edited (stable id) and its path at the time. */
+  file_id?: string
+  path?: string
   /** Text the operation replaced and what it wrote. */
   before?: string
   after?: string
@@ -23,7 +25,7 @@ export interface Receipt {
 
 export interface ActorRef {
   client_id: number
-  kind: 'system' | 'human' | 'agent' | 'revert' | 'maintenance'
+  kind: 'system' | 'human' | 'agent' | 'revert'
   user_name: string | null
   task_title: string | null
   session_id: string | null

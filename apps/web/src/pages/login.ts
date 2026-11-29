@@ -7,11 +7,11 @@ export function renderLogin(app: HTMLElement, done: () => void, message = '') {
     <section class="login-art">
       <a class="brand" href="/"><span class="brand-mark">I</span>InkTrace</a>
       <div>
-        <h1>人和 agent，<br>在同一份 Word 里协作。</h1>
-        <p>导入 DOCX，保留原有版式；多人实时编辑；agent 直接动手修改，每一个字都能查到是谁、在哪个任务里写的，并且可以有边界地撤回。</p>
+        <h1>人和 agent，<br>在同一份 LaTeX 里协作。</h1>
+        <p>云端源稿是 LaTeX：多人实时编辑、在线编译成 PDF；Word 文件可以导入，也能随时导出回 Word。agent 直接修改源稿，每一个字都能查到是谁、在哪个任务里写的，并且可以有边界地撤回。</p>
         <div class="redline-demo" aria-hidden="true">
           我们提出一种基于操作回执的<del>方法</del><ins>分析</ins><span class="h">统一</span><ins>框架</ins>，使每一处修改都能定位到作者与任务。
-          <span class="tag">红色：agent · 把“方法”替换为“分析框架”　蓝色：作者B</span>
+          <span class="tag">粉色：agent · 把“方法”替换为“分析框架”　青色：作者B</span>
         </div>
       </div>
       <p class="small">AGPL-3.0 开源 · M1 开发版</p>

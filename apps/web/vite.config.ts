@@ -1,9 +1,30 @@
-import { defineConfig } from 'vite'
+import { cpSync, existsSync } from 'node:fs'
+import { createRequire } from 'node:module'
+import path from 'node:path'
+import { defineConfig, type Plugin } from 'vite'
+
+/** pdf.js needs its CMaps (CJK fonts), standard fonts and wasm decoders as static files. */
+function pdfjsAssets(): Plugin {
+  const copy = (outDir: string) => {
+    const root = path.dirname(createRequire(import.meta.url).resolve('pdfjs-dist/package.json'))
+    for (const dir of ['cmaps', 'standard_fonts', 'wasm', 'iccs']) {
+      const from = path.join(root, dir)
+      if (existsSync(from)) cpSync(from, path.join(outDir, 'pdfjs', dir), { recursive: true })
+    }
+  }
+  return {
+    name: 'inktrace-pdfjs-assets',
+    configResolved(c) {
+      copy(c.publicDir)
+    },
+  }
+}
 
 export default defineConfig({
+  plugins: [pdfjsAssets()],
   resolve: {
-    // SuperDoc refuses to open a room if two copies of Yjs are loaded
-    dedupe: ['yjs', 'y-protocols', 'lib0'],
+    // one copy of Yjs: document-core's instanceof checks and y-codemirror must see the same types
+    dedupe: ['yjs', 'y-protocols', 'lib0', '@codemirror/state', '@codemirror/view'],
   },
   server: {
     host: '127.0.0.1',
@@ -15,6 +36,6 @@ export default defineConfig({
   build: {
     target: 'es2022',
     sourcemap: false,
-    chunkSizeWarningLimit: 8000,
+    chunkSizeWarningLimit: 2500,
   },
 })

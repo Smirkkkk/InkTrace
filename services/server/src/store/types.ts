@@ -107,6 +107,32 @@ export interface HistoryItem {
   last_at: string
 }
 
+export interface ChatMessage {
+  id: string
+  doc_id: string
+  role: 'user' | 'agent'
+  user_id: string | null
+  user_name: string | null
+  text: string
+  task_id: string | null
+  created_at: string
+}
+
+export interface SignatureRow {
+  id: string
+  doc_id: string
+  user_id: string
+  user_name: string | null
+  spot_id: string
+  label: string
+  kind: string
+  path: string
+  sha256: string
+  revision: number
+  created_at: string
+  removed_at: string | null
+}
+
 export interface StoredReceipt extends Receipt {
   reverted_at?: string | null
 }
@@ -154,4 +180,12 @@ export interface Store {
   saveReceipt(r: Receipt): Promise<void>
   listReceipts(docId: string, taskId?: string): Promise<StoredReceipt[]>
   markReceiptReverted(opId: string): Promise<void>
+
+  /** Project conversation with the agent, oldest first (the last `limit`). */
+  addChat(m: Pick<ChatMessage, 'id' | 'doc_id' | 'role' | 'user_id' | 'text' | 'task_id'>): Promise<ChatMessage>
+  listChat(docId: string, limit?: number): Promise<ChatMessage[]>
+
+  addSignature(s: Omit<SignatureRow, 'user_name' | 'created_at' | 'removed_at'>): Promise<SignatureRow>
+  listSignatures(docId: string): Promise<SignatureRow[]>
+  markSignatureRemoved(id: string): Promise<void>
 }

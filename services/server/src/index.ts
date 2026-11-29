@@ -26,14 +26,17 @@ const app = createApp(store, {
   dataDir: process.env.INKTRACE_DATA_DIR ?? root('data'),
   assetsDir: fileURLToPath(new URL('../assets', import.meta.url)),
   webRoot: existsSync(webRoot) ? webRoot : null,
+  texBin: process.env.INKTRACE_TEXLIVE_BIN || null,
+  pandoc: process.env.INKTRACE_PANDOC || 'pandoc',
+  sandbox: process.env.INKTRACE_SANDBOX === 'none' ? 'none' : process.env.INKTRACE_SANDBOX === 'bwrap' ? 'bwrap' : undefined,
 })
 
 const port = Number(process.env.INKTRACE_PORT ?? 8787)
 const host = process.env.INKTRACE_HOST ?? '127.0.0.1'
 app.server.listen(port, host, async () => {
   console.log(JSON.stringify({ t: new Date().toISOString(), msg: 'inktrace server listening', url: `http://${host}:${port}` }))
-  const ok = await app.superdoc.available()
-  console.log(JSON.stringify({ t: new Date().toISOString(), msg: ok ? 'superdoc runtime ready' : 'superdoc runtime unavailable: imports and exports will fail' }))
+  const v = await app.tex.version()
+  console.log(JSON.stringify({ t: new Date().toISOString(), msg: v.latexmk && v.pandoc ? 'tex toolchain ready' : 'tex toolchain incomplete: compile or conversion will fail', ...v }))
 })
 
 let closing = false

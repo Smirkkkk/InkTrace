@@ -1,32 +1,33 @@
 /**
  * Bounded revert, planned at the Yjs item level and executed as text edits.
  *
- * For each block's Y.Text the plan:
+ * For each file's Y.Text the plan:
  *   - removes every character the change set inserted that is still visible;
  *   - re-inserts, at its original relative position, the text the change set
  *     deleted;
  *   - never touches characters anyone else wrote. Text a collaborator typed
- *     inside the agent's text survives, and the block is flagged
+ *     inside the agent's text survives, and the file is flagged
  *     "interleaved" for a three-way review.
  *
- * The plan is a list of replace-range edits on the block's *current* text,
- * so the SuperDoc runtime can apply it (keeping its own invariants), guarded
- * by the block text the plan was computed from. Requires gc: false.
+ * The plan is a list of replace-range edits on the file's *current* text.
+ * The room computes and applies it in one synchronous step, so it cannot go
+ * stale; expectedText is kept for verification and reports. Requires gc: false.
  */
 import * as Y from 'yjs'
 import { overlaps, type ChangeSet } from './changes'
-import { blockIdOf, blockTextType, storyBlocks, textOf } from './model'
+import { entries, textOf } from './model'
 import { firstItem } from './attribution'
 
 export interface TextEdit {
-  /** Replace [start, end) of the current block text with `text`. */
+  /** Replace [start, end) of the current file text with `text`. */
   start: number
   end: number
   text: string
 }
 
-export interface BlockRevert {
-  blockId: string
+export interface FileRevert {
+  fileId: string
+  path: string
   expectedText: string
   /** Edits in descending order of `start`; apply in order. */
   edits: TextEdit[]
@@ -36,11 +37,12 @@ export interface BlockRevert {
 }
 
 export interface RevertPlan {
-  blocks: BlockRevert[]
+  files: FileRevert[]
   removedChars: number
   restoredChars: number
-  /** Deleted objects the plan cannot restore as text (embeds, whole blocks). */
+  /** Deleted things the plan cannot restore as text (embeds, whole files). */
   unsupported: number
+  /** paths of files where someone else's text sits inside the reverted text */
   interleaved: string[]
 }
 
@@ -48,7 +50,7 @@ function isFormat(c: any): boolean {
   return c && typeof c.key === 'string' && 'value' in c && c.str === undefined
 }
 
-export function planTextRevert(t: Y.Text, cs: ChangeSet): Omit<BlockRevert, 'blockId'> & { unsupported: number } {
+export function planTextRevert(t: Y.Text, cs: ChangeSet): Omit<FileRevert, 'fileId' | 'path'> & { unsupported: number } {
   const dels: Array<{ start: number; end: number }> = []
   const insAt = new Map<number, string>()
   let index = 0
@@ -126,18 +128,16 @@ export function planTextRevert(t: Y.Text, cs: ChangeSet): Omit<BlockRevert, 'blo
 }
 
 export function planRevert(doc: Y.Doc, cs: ChangeSet): RevertPlan {
-  const plan: RevertPlan = { blocks: [], removedChars: 0, restoredChars: 0, unsupported: 0, interleaved: [] }
-  for (const b of storyBlocks(doc)) {
-    const t = blockTextType(b)
-    if (!t) continue
-    const r = planTextRevert(t, cs)
+  const plan: RevertPlan = { files: [], removedChars: 0, restoredChars: 0, unsupported: 0, interleaved: [] }
+  for (const e of entries(doc)) {
+    if (!e.text) continue
+    const r = planTextRevert(e.text, cs)
     plan.unsupported += r.unsupported
     if (!r.edits.length) continue
-    const blockId = blockIdOf(b)
-    plan.blocks.push({ blockId, expectedText: r.expectedText, edits: r.edits, removed: r.removed, restored: r.restored, interleaved: r.interleaved })
+    plan.files.push({ fileId: e.id, path: e.path, expectedText: r.expectedText, edits: r.edits, removed: r.removed, restored: r.restored, interleaved: r.interleaved })
     plan.removedChars += r.removed
     plan.restoredChars += r.restored
-    if (r.interleaved) plan.interleaved.push(blockId)
+    if (r.interleaved) plan.interleaved.push(e.path)
   }
   return plan
 }
@@ -149,7 +149,7 @@ export function applyEditsToString(text: string, edits: TextEdit[]): string {
   return out
 }
 
-/** Apply a block plan directly to a Y.Text (tests, or a runtime-less fallback). */
+/** Apply a file plan to its Y.Text (inside the caller's transaction). */
 export function applyEditsToYText(t: Y.Text, edits: TextEdit[]): void {
   for (const e of edits) {
     if (e.end > e.start) t.delete(e.start, e.end - e.start)
