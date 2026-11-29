@@ -40,7 +40,7 @@ import {
   wordHunks,
 } from '@inktrace/document-core'
 import * as Y from 'yjs'
-import type { ModelSources } from '@inktrace/models'
+import { effortsOf, type ModelSources } from '@inktrace/models'
 import { BlobStore, mimeOf } from './blobs'
 import { Rooms, type Room } from './room'
 import { TexToolchain, type CompileResult } from './tex'
@@ -70,6 +70,10 @@ export interface AppConfig {
   face?: FaceVerifier | null
   /** where the agent's model comes from; without it the agent only finds and replaces */
   models?: ModelSources | null
+  /** behind a reverse proxy on this machine (Caddy, nginx): take the client's address from X-Forwarded-For */
+  trustProxy?: boolean
+  /** who may create an account: anyone (default), only people holding an invite link, or nobody; the first account always may */
+  registration?: 'open' | 'invite' | 'closed'
   log?: (msg: string, extra?: Record<string, unknown>) => void
 }
 
@@ -133,6 +137,7 @@ const MIME: Record<string, string> = {
   '.css': 'text/css; charset=utf-8',
   '.svg': 'image/svg+xml',
   '.json': 'application/json',
+  '.webmanifest': 'application/manifest+json',
   '.png': 'image/png',
   '.jpg': 'image/jpeg',
   '.jpeg': 'image/jpeg',
@@ -312,7 +317,17 @@ export function createApp(store: Store, cfg: AppConfig) {
       else f.n++
     }
   }
-  const clientIp = (req: http.IncomingMessage) => String(req.socket.remoteAddress ?? '')
+  /**
+   * The client's address: the socket's, or, behind a trusted proxy on this
+   * machine, the one that proxy added last to X-Forwarded-For (earlier
+   * entries come from the client and can be forged).
+   */
+  const clientIp = (req: http.IncomingMessage) => {
+    const peer = String(req.socket.remoteAddress ?? '')
+    if (!cfg.trustProxy || !/^(127\.|::1$|::ffff:127\.)/.test(peer)) return peer
+    const hops = String(req.headers['x-forwarded-for'] ?? '').split(',').map((s) => s.trim()).filter(Boolean)
+    return hops.length ? hops[hops.length - 1] : peer
+  }
 
   const user = async (ctx: Ctx, allowQuery = false): Promise<UserCtx> => {
     const p = verify(bearer(ctx.req) ?? (allowQuery ? ctx.query.get('token') : null))
@@ -722,11 +737,14 @@ export function createApp(store: Store, cfg: AppConfig) {
   async function pickOf(body: any): Promise<{ choice: string; effort: string | null } | null> {
     const choice = typeof body?.model === 'string' && body.model.trim() ? body.model.trim() : null
     if (!choice || !models) return null
-    const [src] = choice.split(':')
+    const i = choice.indexOf(':')
+    const [src, model] = i < 0 ? [choice, ''] : [choice.slice(0, i), choice.slice(i + 1)]
     const s = (await models.list()).find((x) => x.id === src)
     if (!s?.available) throw new HttpError(400, L('这个模型来源现在不可用'))
+    const m = s.models.find((x) => x.id === model)
+    if (m?.available === false) throw new HttpError(400, m.needs ? L('需要更新 Claude Code 到 {0} 或更新的版本', m.needs) : L('这个账户用不了这个模型：{0}', m.detail ?? m.name))
     const effort = typeof body.effort === 'string' && body.effort ? body.effort : null
-    if (effort && !s.efforts.includes(effort)) throw new HttpError(400, L('这个模型没有这个思考强度'))
+    if (effort && !effortsOf(s, model).includes(effort)) throw new HttpError(400, L('这个模型没有这个思考强度'))
     return { choice, effort }
   }
 
@@ -735,18 +753,19 @@ export function createApp(store: Store, cfg: AppConfig) {
     const m = models ? await models.resolve(pick?.choice ?? doc.agent_model ?? null).catch(() => null) : null
     if (!m) return null
     const effort = pick ? pick.effort ?? '' : doc.agent_effort ?? ''
+    const title_ = m.source.models.find((x) => x.id === m.model)?.name || m.model
     return store.createTask({
       id: rid('t'),
       doc_id: doc.id,
       kind,
       title: excerpt(title, 80),
-      params: { ...params, user_name: u.name, source: m.source.id, model: m.model, effort: m.source.efforts.includes(effort) ? effort : '', model_name: m.source.name, vendor: m.source.vendor },
+      params: { ...params, user_name: u.name, source: m.source.id, model: m.model, model_title: title_, effort: effortsOf(m.source, m.model).includes(effort) ? effort : '', model_name: m.source.name, vendor: m.source.vendor },
       status: 'queued',
       epoch: 1,
       created_by: u.uid,
     })
   }
-  const modelLabel = (t: Task) => `${String(t.params.model_name ?? '')}${t.params.model ? ' · ' + String(t.params.model) : ''}`
+  const modelLabel = (t: Task) => `${String(t.params.model_name ?? '')}${t.params.model ? ' · ' + String(t.params.model_title || t.params.model) : ''}`
 
   const compileView = (docId: string, r: CompileResult | null, lang: string) =>
     r && {
@@ -774,7 +793,8 @@ export function createApp(store: Store, cfg: AppConfig) {
   on('GET', '/healthz', async () => ({ ok: true }))
   on('GET', '/v1/toolchain', async () => await tex.version())
 
-  on('GET', '/v1/auth/config', async () => ({ dev_login: !!cfg.devLogin, registration: true }))
+  const registration = cfg.registration ?? 'open'
+  on('GET', '/v1/auth/config', async () => ({ dev_login: !!cfg.devLogin, registration, first: registration !== 'open' && (await store.countAccounts()) === 0 }))
 
   on('POST', '/v1/auth/register', async (ctx) => {
     const body = (await ctx.body()) ?? {}
@@ -787,6 +807,12 @@ export function createApp(store: Store, cfg: AppConfig) {
     if (email && !EMAIL_RE.test(email)) throw new HttpError(400, L('邮箱格式不对'))
     if (password.length < 8 || password.length > 200 || !/[a-zA-Z]/.test(password) || !/\d/.test(password)) throw new HttpError(400, L('密码至少 8 位，需要同时包含字母和数字'))
     if (password.toLowerCase().includes(login)) throw new HttpError(400, L('密码不能包含用户名'))
+    // on a public server: the first account (the person setting it up), then only people someone invited
+    if (registration !== 'open' && (await store.countAccounts()) > 0) {
+      if (registration === 'closed') throw new HttpError(403, L('这台服务器不开放注册，请联系管理员。'))
+      if (!body.invite) throw new HttpError(403, L('这台服务器只接受受邀注册：请打开项目所有者发给你的邀请链接再注册。'))
+      await liveInvite(String(body.invite))
+    }
     const acct = await store.createAccount({ id: rid('u'), login, name, email, password_hash: await hashPassword(password) })
     if (!acct) throw new HttpError(409, L('这个用户名或邮箱已经注册过了'))
     log('account created', { uid: acct.id })
@@ -1083,12 +1109,7 @@ export function createApp(store: Store, cfg: AppConfig) {
       if (role !== 'owner') throw new HttpError(403, L('只有项目所有者可以选择 agent 用的模型：它决定文字发到哪里'))
       const choice = body.agent_model === undefined ? docRow.agent_model ?? null : body.agent_model ? String(body.agent_model) : null
       const effort = body.agent_effort === undefined ? docRow.agent_effort ?? null : body.agent_effort ? String(body.agent_effort) : null
-      if (choice) {
-        const [src] = choice.split(':')
-        const s = models ? (await models.list()).find((x) => x.id === src) : null
-        if (!s || !s.available) throw new HttpError(400, L('这个模型来源现在不可用'))
-        if (effort && !s.efforts.includes(effort)) throw new HttpError(400, L('这个模型没有这个思考强度'))
-      }
+      if (choice) await pickOf({ model: choice, effort })
       await store.setDocumentAgent(docRow.id, choice, effort)
       if (body.compiler === undefined && body.main === undefined) return { agent_model: choice, agent_effort: effort }
     }

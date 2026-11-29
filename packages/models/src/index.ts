@@ -15,7 +15,7 @@
  * Every call asks for JSON that fits a schema and returns it parsed.
  */
 import { spawn } from 'node:child_process'
-import { existsSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import path from 'node:path'
@@ -26,6 +26,19 @@ export interface ModelChoice {
   /** '' is the source's own default */
   id: string
   name: string
+  /** the reasoning efforts this model has ('' first: its default); absent: the source's */
+  efforts?: string[]
+  /** false when this account cannot use it; absent until checked */
+  available?: boolean
+  /** why not; for the default, which model it turned out to be */
+  detail?: string
+  /** the command line is too old for this model: the version it needs */
+  needs?: string
+}
+
+/** The efforts a model of a source offers. */
+export function effortsOf(s: ModelSource, model: string): string[] {
+  return s.models.find((m) => m.id === model)?.efforts ?? s.efforts
 }
 
 export interface ModelSource {
@@ -40,6 +53,8 @@ export interface ModelSource {
   models: ModelChoice[]
   /** '' first: the model's own default */
   efforts: string[]
+  /** still finding out which models this account can use */
+  checking?: boolean
 }
 
 export interface CompleteRequest {
@@ -94,6 +109,29 @@ export interface SourcesOptions {
   fetch?: typeof fetch
   /** how long a detection result is reused */
   cacheMs?: number
+  /** find out which Claude Code models this account can use: one tiny request each, in the background */
+  probe?: boolean
+  /** how long that answer is kept (default 12 hours; "detect again" asks anew) */
+  probeTtlMs?: number
+}
+
+/** Current Claude models, newest first; the account decides which of them work. */
+const CLAUDE_MODELS: Array<[string, string]> = [
+  ['claude-fable-5-2', 'Fable 5.2'],
+  ['claude-opus-5-5', 'Opus 5.5'],
+  ['claude-sonnet-5-5', 'Sonnet 5.5'],
+  ['claude-haiku-5-5', 'Haiku 5.5'],
+  ['claude-fable-5-1', 'Fable 5.1'],
+  ['claude-opus-5', 'Opus 5'],
+  ['claude-sonnet-5', 'Sonnet 5'],
+]
+const CLAUDE_EFFORTS = ['', 'low', 'medium', 'high', 'xhigh', 'max']
+
+/** claude-opus-5-5 → Opus 5.5; claude-opus-5[1m] → Opus 5 (1M) */
+export function claudeName(id: string) {
+  const big = /\[1m\]$/i.test(id)
+  const m = /^claude-([a-z]+)-(\d+)(?:-(\d+))?(?:-\d{8})?$/.exec(id.replace(/\[[^\]]*\]$/, ''))
+  return m ? `${m[1][0].toUpperCase()}${m[1].slice(1)} ${m[2]}${m[3] ? '.' + m[3] : ''}${big ? ' (1M)' : ''}` : id
 }
 
 const ORDER = ['claude-code', 'codex', 'ollama', 'openai-compatible']
@@ -161,6 +199,8 @@ export function createSources(opts: SourcesOptions = {}): ModelSources {
   const http = opts.fetch ?? fetch
   const cacheMs = opts.cacheMs ?? 60_000
   let cached: { at: number; list: ModelSource[] } | null = null
+  let probed: { at: number; results: Map<string, { ok: boolean; detail: string; needs?: string }> } | null = null
+  let probing: Promise<void> | null = null
 
   const findBin = (name: string, override?: string) => {
     if (override) return existsSync(override) ? override : null
@@ -196,6 +236,83 @@ export function createSources(opts: SourcesOptions = {}): ModelSources {
     return r.json() as Promise<any>
   }
 
+  /** Claude models to offer: the current ones, and any the Claude Code on this account already names. */
+  function claudeCandidates(): Array<[string, string]> {
+    const ids = new Map(CLAUDE_MODELS)
+    const add = (v: unknown) => {
+      const id = String(v ?? '').replace(/\[[^\]]*\]$/, '')
+      if (/^claude-[a-z0-9-]+$/.test(id) && !ids.has(id)) ids.set(id, claudeName(id))
+    }
+    const dir = env.CLAUDE_CONFIG_DIR || path.join(home, '.claude')
+    try {
+      const s = JSON.parse(readFileSync(path.join(dir, 'settings.json'), 'utf8'))
+      add(s.model)
+      for (const k of Object.keys(s.modelSettings ?? {})) add(k)
+    } catch {
+      /* no settings */
+    }
+    try {
+      const c = JSON.parse(readFileSync(path.join(home, '.claude.json'), 'utf8'))
+      for (const o of c.additionalModelOptionsCache ?? []) add(o?.value)
+    } catch {
+      /* no cache */
+    }
+    return [...ids.entries()]
+  }
+
+  /** Ask each Claude model for one word, as the agent would call it, and note which answer. */
+  async function probeClaude(bin: string, ids: string[]) {
+    const out = new Map<string, { ok: boolean; detail: string; needs?: string }>()
+    const one = async (id: string) => {
+      const dir = await mkdtemp(path.join(tmpdir(), 'inktrace-probe-'))
+      try {
+        const args = ['-p', '--tools', '', '--strict-mcp-config', '--setting-sources', '', '--disable-slash-commands', '--no-session-persistence', '--output-format', 'json', '--system-prompt', 'Answer with the single word OK.']
+        if (id) args.push('--model', id)
+        const r = await run(bin, args, { cwd: dir, env: childEnv(bin), input: 'OK?', timeoutMs: 120_000 })
+        let j: any = null
+        try {
+          j = JSON.parse(r.stdout)
+        } catch {
+          /* not JSON */
+        }
+        if (!j) return void out.set(id, { ok: false, detail: firstLine(r.stderr) || firstLine(r.stdout) || 'no answer' })
+        if (j.is_error) {
+          const detail = String(j.result || j.subtype || 'error').slice(0, 300)
+          const needs = /version ([\d.]+) or newer is required/i.exec(detail)?.[1]
+          return void out.set(id, { ok: false, detail, ...(needs ? { needs } : {}) })
+        }
+        // Claude Code also makes a small call of its own (an older Haiku): the answer came from the other one
+        const used = Object.keys(j.modelUsage ?? {})
+        const main = used.length > 1 ? used.filter((k) => !/haiku-4/.test(k)) : used
+        const same = (k: string) => k === id || k.startsWith(id + '-2')
+        if (id && !main.some(same)) return void out.set(id, { ok: false, detail: main.length ? `answered by ${main.join(', ')}` : 'not available' })
+        out.set(id, { ok: true, detail: id ? '' : main.map(claudeName).join(', ') })
+      } finally {
+        await rm(dir, { recursive: true, force: true })
+      }
+    }
+    const queue = [...ids]
+    await Promise.all(Array.from({ length: 3 }, async () => {
+      while (queue.length) await one(queue.shift()!)
+    }))
+    return out
+  }
+
+  function probeNow(force: boolean): Promise<void> {
+    if (probing) return probing
+    if (!force && probed && Date.now() - probed.at < (opts.probeTtlMs ?? 12 * 3600_000)) return Promise.resolve()
+    const bin = bins().claude
+    if (!bin) return Promise.resolve()
+    probing = probeClaude(bin, ['', ...claudeCandidates().map(([id]) => id)])
+      .then((results) => {
+        probed = { at: Date.now(), results }
+        cached = null
+      })
+      .catch(() => {})
+      .finally(() => (probing = null))
+    return probing
+  }
+
   async function detect(): Promise<ModelSource[]> {
     const b = bins()
     const out: ModelSource[] = []
@@ -206,18 +323,22 @@ export function createSources(opts: SourcesOptions = {}): ModelSources {
       vendor: 'Anthropic',
       available: false,
       detail: 'not installed',
-      models: [
-        { id: '', name: '' },
-        { id: 'opus', name: 'Opus' },
-        { id: 'sonnet', name: 'Sonnet' },
-        { id: 'haiku', name: 'Haiku' },
-      ],
-      efforts: ['', 'low', 'medium', 'high', 'xhigh', 'max'],
+      models: [],
+      efforts: CLAUDE_EFFORTS,
     }
     if (b.claude) {
       const v = await run(b.claude, ['--version'], { cwd: tmpdir(), env: childEnv(b.claude), timeoutMs: 15_000 })
       claude.available = v.code === 0
       claude.detail = v.code === 0 ? firstLine(v.stdout) : firstLine(v.stderr) || 'does not start'
+    }
+    if (claude.available) {
+      if (opts.probe) void probeNow(false)
+      const seen = (id: string) => {
+        const r = probed?.results.get(id)
+        return r ? { available: r.ok, ...(r.detail ? { detail: r.detail } : {}), ...(r.needs ? { needs: r.needs } : {}) } : {}
+      }
+      claude.models = [{ id: '', name: '', efforts: CLAUDE_EFFORTS, ...seen('') }, ...claudeCandidates().map(([id, name]) => ({ id, name, efforts: CLAUDE_EFFORTS, ...seen(id) }))]
+      claude.checking = !!probing
     }
     out.push(claude)
 
@@ -240,6 +361,23 @@ export function createSources(opts: SourcesOptions = {}): ModelSources {
       const signedIn = s.code === 0 && /logged in/i.test(said) && !/not logged in/i.test(said)
       codex.available = v.code === 0 && signedIn
       codex.detail = v.code !== 0 ? firstLine(v.stderr) || 'does not start' : signedIn ? firstLine(v.stdout) : 'not signed in (run: codex login)'
+      // Codex lists its own models, each with the efforts it has
+      if (codex.available) {
+        const cat = await run(b.codex, ['debug', 'models'], { cwd: tmpdir(), env: childEnv(b.codex), timeoutMs: 20_000 })
+        try {
+          const all = new Set<string>([''])
+          for (const m of JSON.parse(cat.stdout).models ?? []) {
+            if (m?.visibility !== 'list' || typeof m.slug !== 'string' || !SAFE.test(m.slug)) continue
+            const efforts = ['', ...(m.supported_reasoning_levels ?? []).map((x: any) => String(x?.effort ?? '')).filter((e: string) => /^[a-z]+$/.test(e))]
+            efforts.forEach((e) => all.add(e))
+            codex.models.push({ id: m.slug, name: String(m.display_name ?? m.slug), efforts })
+          }
+          codex.efforts = [...all]
+          codex.models[0].efforts = codex.efforts
+        } catch {
+          /* an older Codex: its default model only */
+        }
+      }
     }
     out.push(codex)
 
@@ -280,6 +418,7 @@ export function createSources(opts: SourcesOptions = {}): ModelSources {
   }
 
   async function list(fresh = false) {
+    if (fresh && opts.probe) await probeNow(true)
     if (!fresh && cached && Date.now() - cached.at < cacheMs) return cached.list
     cached = { at: Date.now(), list: await detect() }
     return cached.list
@@ -298,7 +437,9 @@ export function createSources(opts: SourcesOptions = {}): ModelSources {
 
   function check(req: CompleteRequest, s: ModelSource) {
     if (req.model && !SAFE.test(req.model)) throw new ModelError('invalid model name', 'bad_request')
-    if (req.effort && !s.efforts.includes(req.effort)) throw new ModelError('invalid effort', 'bad_request')
+    if (req.effort && !effortsOf(s, req.model ?? '').includes(req.effort)) throw new ModelError('invalid effort', 'bad_request')
+    const m = s.models.find((x) => x.id === (req.model ?? ''))
+    if (m?.available === false) throw new ModelError(`${m.name || s.name} is not available on this account: ${m.detail ?? ''}`.trim(), 'unavailable')
   }
 
   async function complete(sourceId: string, req: CompleteRequest): Promise<CompleteResult> {

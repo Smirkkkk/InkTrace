@@ -8,6 +8,8 @@ Register with your **real name**: it appears on everything you write and sign. Y
 
 The avatar menu (top right) holds **Enroll your face** (needed before you can sign), the **language** picker, **Change password** and **Sign out**. The language follows your browser until you pick one.
 
+**As a desktop app.** In Chrome or Edge, choose **Install as a desktop app** in the avatar menu (or the install icon in the address bar). InkTrace then opens in its own window, with its own icon in the Dock or Start menu, on macOS, Windows and Linux. In Safari, choose **File → Add to Dock**. It is the same app on the same server, so there is nothing else to download or update.
+
 ## Projects
 
 **New project** offers:
@@ -52,7 +54,7 @@ Tell it what you want in your own words, in any interface language:
 - In the **Log**, **Hand to agent** next to an error or a warning group asks it to fix that. If it can't be fixed in the source (a package missing on the server, a harmless warning), the agent says so instead.
 - Find and replace still works without a model: `method → framework`, `Replace “method” with “framework”`. Commands, comments and arguments like `\label{…}` and `\cite{…}` are never touched.
 
-**Which model.** The chip above the input shows the model and where the text goes: **text goes to Anthropic** for Claude Code, **to OpenAI** for Codex, **stays on the server** for a local model. Click it to switch: every model the server has is listed (for Claude Code: its own default, Opus, Sonnet, Haiku), with a reasoning-effort row. Your pick applies to your own requests and is remembered in your browser; the project owner can also **make it the project default** for everyone who hasn't picked. The agent gets no tools: it sees the files sent to it and answers with exact edits.
+**Which model.** The chip above the input shows the model and where the text goes: **text goes to Anthropic** for Claude Code, **to OpenAI** for Codex, **stays on the server** for a local model. Click it to switch: every model the server has is listed by its exact version (for Claude Code: Fable 5.2, Opus 5.5, Sonnet 5.5, Haiku 5.5 and the previous ones; for Codex: the models in its own catalog), with the reasoning efforts that model has. Models your account can't use are greyed out with the reason, and the default shows which model it really is. Your pick applies to your own requests and is remembered in your browser; the project owner can also **make it the project default** for everyone who hasn't picked. The agent gets no tools: it sees the files sent to it and answers with exact edits.
 
 **Two modes**, switched above the input:
 

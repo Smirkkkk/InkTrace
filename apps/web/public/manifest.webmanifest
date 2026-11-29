@@ -1,0 +1,16 @@
+{
+  "name": "InkTrace",
+  "short_name": "InkTrace",
+  "description": "Write LaTeX together, with people and an agent, and always know who wrote what.",
+  "id": "/",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#0a0518",
+  "theme_color": "#0a0518",
+  "icons": [
+    { "src": "/icon-192.png", "sizes": "192x192", "type": "image/png" },
+    { "src": "/icon-512.png", "sizes": "512x512", "type": "image/png" },
+    { "src": "/icon-maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+  ]
+}

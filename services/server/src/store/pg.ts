@@ -288,6 +288,9 @@ export class PgStore implements Store {
     const r = await this.pool.query(`select * from users where login = $1 or email = $1 limit 1`, [login])
     return r.rows[0] ? this.toAccount(r.rows[0]) : null
   }
+  async countAccounts() {
+    return Number((await this.pool.query(`select count(*) as n from users where password_hash is not null`)).rows[0].n)
+  }
   async setPassword(id: string, hash: string) {
     await this.pool.query(`update users set password_hash = $2 where id = $1`, [id, hash])
   }

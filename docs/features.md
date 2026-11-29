@@ -59,7 +59,9 @@
 | 内容缓存 | 源稿没变就直接返回上次结果 | ✅ | 测试 |
 | PDF 预览 | 右半边；适应宽度或缩放；按页懒渲染；重新编译不闪、不跳位置；PDF 里的文字可以选中复制 | ✅ | 实测 |
 | 模型来源 | 和 The Harness 一样，用服务器上已有的：已登录的 Claude Code / Codex（无工具、空目录、最小环境）、Ollama、OpenAI 兼容服务；界面标明文字去向 | ✅ | 测试 + 实测 |
-| 切换模型 | 输入框上方的菜单随时切换模型和思考强度，只影响自己的请求；所有者可设为项目默认；服务器默认 Claude Code | ✅ | 测试 + 实测 |
+| 切换模型 | 输入框上方的菜单随时切换模型和思考强度，只影响自己的请求；按具体版本列出（Claude Fable 5.2、Opus 5.5、Sonnet 5.5、Haiku 5.5 等，Codex 读它自己的模型目录），逐个试过账户能不能用；所有者可设为项目默认；服务器默认 Claude Code | ✅ | 测试 + 实测 |
+| 桌面应用 | Chrome / Edge 里“安装为桌面应用”（PWA）：独立窗口和图标，macOS、Windows、Linux；Safari 可添加到程序坞 | ✅ | 实测 |
+| 上线部署 | 一条命令装好新的 Ubuntu 24.04 服务器（scripts/deploy/setup-server.sh）：TeX Live、pandoc、人脸核验、数据库、systemd、Caddy 自动 HTTPS、防火墙、每晚备份、Claude Code；反向代理后按真实客户端地址限流和记录；默认只接受受邀注册 | ✅ | 测试 + 容器实测 |
 | PDF 跳到源码 | 在 PDF 上按住、双击或 ⌘/Ctrl 点击，跳到对应文件的那一行（SyncTeX），公式、表格也行 | ✅ | 测试 + 实测 |
 | 自由指令 | 用自己的话让 agent 改；可限定在选中的文字；日志里的错误、警告可一键交给 agent | ✅ | 测试 + 实测 |
 | 审阅模式 | agent 的修改按词拆成提议，源码删除线/绿字、PDF 标黄、右栏审阅面板；逐处接受、拒绝、拒绝并写意见（agent 按意见重改）；整句、整个任务一次决定；快捷键；原文变了自动标出 | ✅ | 测试 + 实测 |
@@ -149,12 +151,13 @@
 | 文件 | 内容 |
 | --- | --- |
 | `packages/document-core/test/review.test.ts`（5 项） | 把一处修改按词拆开（英文、中文、插入、删除），按原文或换行后的原文定位 |
-| `packages/models/test/models.test.ts`（5 项） | 找到已登录的 Claude Code / Codex 和 Ollama；Claude Code 不带工具、不读用户设置、环境里没有密钥；Codex 关掉 shell、只读沙箱；拒绝可疑的模型名和思考强度 |
+| `packages/models/test/models.test.ts`（6 项） | 找到已登录的 Claude Code / Codex 和 Ollama；按具体版本列出模型、试出账户能用哪些、默认实际是哪个；Codex 每个模型自己的思考强度；Claude Code 不带工具、不读用户设置、环境里没有密钥；Codex 关掉 shell、只读沙箱；拒绝可疑的模型名和思考强度 |
 | `packages/document-core/test/core.test.ts`（37 项） | 工作区模型、大纲、路径安全、按字归属、身份绑定、撤回计划、150 组随机交错模拟、源稿与 PDF 文字匹配、签字处识别（多种语言）、日期写法、引擎与编译目录、主文件选择 |
 | `services/server/test/room.test.ts`（8 项） | 写入身份绑定、冒用被断开、吊销会话、导入期间锁定、输入位置记录、重启后内容一致 |
 | `services/server/test/intent.test.ts`（61 项） | 对话里的替换、停止、撤回说法（17 种语言），以及不把普通的话误当命令 |
 | `services/server/test/texlang.test.ts`（2 项） | Word 文档的语言识别；每种语言的 LaTeX 设置 |
 | `packages/i18n/test/i18n.test.ts`（3 项） | 语言选择、缺译回退、每种语言的目录完整且参数一致 |
+| `services/server/test/proxy.test.ts`（2 项） | 反向代理后按真实客户端限流，伪造的前置地址无效；受邀注册：第一个账户可以直接注册，之后只能凭邀请链接 |
 | `services/server/test/accounts.test.ts`（10 项） | 注册、登录、退出、锁定、改密码、错误信息按语言返回、项目权限与只读连接、删除与恢复、邀请链接、退出项目、刷脸签署、证据链与篡改检测、agent 拒签 |
 | `services/server/test/face.test.ts`（1 项） | 真实的 OpenCV 人脸检测与比对（装了模型才运行） |
 | `services/agent-worker/test/review.test.ts`（10 项） | 用替身模型从头到尾：按人选择模型、拒绝不可用的模型、审阅模式按词提议、接受（作为 agent 的操作写入并记下接受人）、拒绝、拒绝并写意见后重改、原文变了不能接受、整任务撤回、停止屏障、只有成员能审、查找替换的审阅模式、只改选中的文字、日志里的警告交给 agent、直接改模式、模型出错 |

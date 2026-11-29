@@ -258,6 +258,8 @@ export interface Store {
   createAccount(a: { id: string; login: string; name: string; email: string | null; password_hash: string }): Promise<Account | null>
   getAccount(id: string): Promise<Account | null>
   getAccountByLogin(login: string): Promise<Account | null>
+  /** accounts that log in with a password */
+  countAccounts(): Promise<number>
   setPassword(id: string, hash: string): Promise<void>
   setFace(id: string, f: { embedding: number[]; photo: string }): Promise<void>
   createAuthSession(s: { id: string; user_id: string; expires_at: string }): Promise<void>

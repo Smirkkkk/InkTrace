@@ -1,4 +1,5 @@
 import './styles.css'
+import './install'
 import { initI18n, tr } from './i18n'
 
 // load the interface language first: page modules build translated constants when they load
@@ -25,7 +26,7 @@ async function route() {
   cleanup = null
   app.className = ''
   const join = /^\/join\/([\w-]+)$/.exec(location.pathname)
-  if (!auth.token) return renderLogin(app, () => go(location.pathname === '/' ? '/' : location.pathname + location.search), join ? tr('登录或注册后即可加入项目。') : '')
+  if (!auth.token) return renderLogin(app, () => go(location.pathname === '/' ? '/' : location.pathname + location.search), join ? tr('登录或注册后即可加入项目。') : '', 'login', join ? join[1] : null)
   const m = /^\/project\/([^/]+)$/.exec(location.pathname)
   try {
     if (join) {

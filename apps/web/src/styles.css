@@ -698,3 +698,5 @@ html:has(.ws), html:has(.ws) body { overflow: clip; height: 100%; }
 /* ---- PDF → LaTeX: a ripple where the page was pressed */
 .pdf-ping { position: absolute; z-index: 5; width: 10px; height: 10px; margin: -5px 0 0 -5px; border-radius: 50%; border: 2px solid var(--cyan); pointer-events: none; animation: pdfping .7s ease-out forwards; box-shadow: 0 0 12px var(--cyan); }
 @keyframes pdfping { to { transform: scale(5); opacity: 0; } }
+.model-menu [data-pick].off { opacity: .5; cursor: not-allowed; }
+.model-menu [data-pick].off:hover { background: none; }

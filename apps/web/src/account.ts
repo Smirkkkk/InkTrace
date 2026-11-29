@@ -1,4 +1,5 @@
 /** Account menu: who you are, face enrollment, password, logout. */
+import { installApp, installedApp } from './install'
 import { api, auth, ApiError } from './api'
 import { captureFace } from './camera'
 import { ago, esc, icon, initials, modal, toast, toggleMenu, userColor } from './ui'
@@ -103,6 +104,7 @@ export function accountButton(host: HTMLElement, go: (p: string) => void, opts: 
       <button data-a="face">${icon('camera')}<span><span class="m-t">${m?.face_enrolled ? tr('重新登记人脸') : tr('登记本人人脸')}</span><span class="m-d">${m?.face_enrolled ? `${tr('已登记 · {0}', esc(ago(m.face_enrolled_at!)))}` : tr('签字、盖章前必须登记')}</span></span></button>
       <div class="acct-lang">${icon('globe')}${langSelect('field lang-select sm')}</div>
       <button data-a="password">${icon('lock')}<span><span class="m-t">${tr('修改密码')}</span></span></button>
+      ${installedApp() ? '' : `<button data-a="install">${icon('download')}<span><span class="m-t">${tr('安装为桌面应用')}</span><span class="m-d">${tr('单独的窗口和图标，像普通软件一样从程序坞或开始菜单打开')}</span></span></button>`}
       <div class="m-sep"></div>
       <button data-a="logout">${icon('logout')}<span><span class="m-t">${tr('退出登录')}</span></span></button>`
   }
@@ -121,6 +123,11 @@ export function accountButton(host: HTMLElement, go: (p: string) => void, opts: 
     menu.hidden = true
     if (a === 'face') await enrollFace()
     if (a === 'password') passwordDialog()
+    if (a === 'install') {
+      const r = await installApp()
+      if (r === 'manual') toast(tr('这个浏览器不能直接安装：Chrome 或 Edge 里点地址栏右侧的“安装”图标；Safari 里选“文件 → 添加到程序坞”。'), 'info', 9000)
+      else if (r === 'accepted') toast(tr('已安装。以后可以从程序坞或开始菜单直接打开 InkTrace。'))
+    }
     if (a === 'logout') await logout(go)
   })
 }

@@ -5,7 +5,7 @@ import path from 'node:path'
 import { createSources, parseChoice, type Runner } from '../src'
 
 /** a fake home with `claude` and `codex` on its PATH, and a runner that records calls */
-function setup(reply: (cmd: string, args: string[], input?: string) => { code: number; stdout: string; stderr?: string; answer?: string }) {
+function setup(reply: (cmd: string, args: string[], input?: string) => { code: number; stdout: string; stderr?: string; answer?: string }, extra: { probe?: boolean } = {}) {
   const home = mkdtempSync(path.join(tmpdir(), 'inktrace-models-'))
   const bin = path.join(home, 'bin')
   for (const name of ['claude', 'codex']) {
@@ -27,7 +27,7 @@ function setup(reply: (cmd: string, args: string[], input?: string) => { code: n
     throw new Error('offline')
   }) as unknown as typeof fetch
   const env = { PATH: bin, HOME: home, INKTRACE_WORKER_TOKEN: 'secret', DATABASE_URL: 'postgres://x' }
-  return { sources: createSources({ env, home, run, fetch: noOllama }), calls }
+  return { sources: createSources({ env, home, run, fetch: noOllama, ...extra }), calls }
 }
 
 const schema = { type: 'object', properties: { reply: { type: 'string' } }, required: ['reply'], additionalProperties: false }
@@ -54,11 +54,11 @@ describe('model sources', () => {
     expect((await sources.resolve(null))?.source.id).toBe('claude-code')
     expect((await sources.resolve('codex'))?.source.id).toBe('codex')
 
-    const r = await sources.complete('claude-code', { model: 'opus', effort: 'high', system: 'SYS', prompt: 'the paper text', schema })
+    const r = await sources.complete('claude-code', { model: 'claude-opus-5-5', effort: 'high', system: 'SYS', prompt: 'the paper text', schema })
     expect(r.data).toEqual({ reply: 'ok' })
     expect(r.costUsd).toBe(0.01)
     const c = calls.at(-1)!
-    expect(c.args).toEqual(expect.arrayContaining(['-p', '--strict-mcp-config', '--disable-slash-commands', '--no-session-persistence', '--model', 'opus', '--effort', 'high', '--system-prompt', 'SYS']))
+    expect(c.args).toEqual(expect.arrayContaining(['-p', '--strict-mcp-config', '--disable-slash-commands', '--no-session-persistence', '--model', 'claude-opus-5-5', '--effort', 'high', '--system-prompt', 'SYS']))
     expect(c.args[c.args.indexOf('--tools') + 1]).toBe('')
     expect(c.args[c.args.indexOf('--setting-sources') + 1]).toBe('')
     expect(c.input).toBe('the paper text')
@@ -88,6 +88,46 @@ describe('model sources', () => {
     await expect(sources.complete('claude-code', { system: '', prompt: '', schema, effort: 'turbo' })).rejects.toMatchObject({ code: 'bad_request' })
     await expect(sources.complete('claude-code', { system: '', prompt: '', schema, model: '--dangerously-skip-permissions' })).rejects.toMatchObject({ code: 'bad_request' })
     await expect(sources.complete('codex', { system: '', prompt: '', schema })).rejects.toMatchObject({ code: 'unavailable' })
+  })
+
+  it('lists exact Claude and Codex models, and finds out which ones this account can use', async () => {
+    const catalog = {
+      models: [
+        { slug: 'gpt-6-astra', display_name: 'GPT-6-Astra', visibility: 'list', supported_reasoning_levels: [{ effort: 'low' }, { effort: 'ultra' }] },
+        { slug: 'gpt-5.6-luna', display_name: 'GPT-5.6-Luna', visibility: 'list', supported_reasoning_levels: [{ effort: 'low' }, { effort: 'high' }] },
+        { slug: 'hidden-one', display_name: 'Hidden', visibility: 'hide', supported_reasoning_levels: [] },
+      ],
+    }
+    let probes = 0
+    const { sources } = setup((cmd, args) => {
+      if (args[0] === '--version') return { code: 0, stdout: 'v' }
+      if (args[0] === 'login') return { code: 0, stdout: 'Logged in' }
+      if (args[0] === 'debug') return { code: 0, stdout: JSON.stringify(catalog) }
+      if (cmd === 'claude') {
+        probes++
+        const m = args.includes('--model') ? args[args.indexOf('--model') + 1] : ''
+        if (m === 'claude-fable-5-2') return { code: 0, stdout: JSON.stringify({ is_error: true, result: 'model not available on your plan' }) }
+        if (m === 'claude-opus-5-5') return { code: 0, stdout: JSON.stringify({ is_error: true, result: 'API Error: 400 Claude Code 2.1.263 does not support this model; version 2.1.280 or newer is required.' }) }
+        // Claude Code adds a small call of its own with an older Haiku; its default here is Opus 5 with 1M context
+        const used = m || 'claude-opus-5[1m]'
+        return { code: 0, stdout: JSON.stringify({ is_error: false, result: 'OK', modelUsage: { 'claude-haiku-4-5-20251001': {}, [used]: {} } }) }
+      }
+      return { code: 0, stdout: '' }
+    }, { probe: true })
+    const first = (await sources.list(true)).find((x) => x.id === 'claude-code')!
+    expect(probes).toBeGreaterThan(5)
+    const by = new Map(first.models.map((m) => [m.id, m]))
+    expect(by.get('claude-sonnet-5-5')).toMatchObject({ name: 'Sonnet 5.5', available: true })
+    expect(by.get('claude-fable-5-2')).toMatchObject({ available: false, detail: 'model not available on your plan' })
+    expect(by.get('claude-opus-5-5')).toMatchObject({ available: false, needs: '2.1.280' })
+    expect(by.get('')?.detail).toBe('Opus 5 (1M)')
+    await expect(sources.complete('claude-code', { model: 'claude-fable-5-2', system: '', prompt: '', schema })).rejects.toMatchObject({ code: 'unavailable' })
+
+    const codex = (await sources.list()).find((x) => x.id === 'codex')!
+    expect(codex.models.map((m) => m.id)).toEqual(['', 'gpt-6-astra', 'gpt-5.6-luna'])
+    expect(codex.models[1].efforts).toEqual(['', 'low', 'ultra'])
+    // efforts belong to each model
+    await expect(sources.complete('codex', { model: 'gpt-5.6-luna', effort: 'ultra', system: '', prompt: '', schema })).rejects.toMatchObject({ code: 'bad_request' })
   })
 
   it('talks to Ollama on this server', async () => {

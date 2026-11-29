@@ -68,8 +68,9 @@ interface AgentSource {
   vendor: string
   available: boolean
   detail: string
-  models: Array<{ id: string; name: string }>
+  models: Array<{ id: string; name: string; efforts?: string[]; available?: boolean; detail?: string; needs?: string }>
   efforts: string[]
+  checking?: boolean
 }
 interface AgentInfo {
   sources: AgentSource[]
@@ -140,7 +141,7 @@ const taskTitle = (t: { title: string; kind?: string; params?: Record<string, un
       ? tr('按意见重改：{0}', String(t.params.excerpt ?? ''))
       : t.title
 /** which model a task used, and where its text went */
-const modelLabel = (p?: Record<string, unknown>) => (p?.model_name ? `${String(p.model_name)}${p.model ? ' · ' + String(p.model) : ''}` : '')
+const modelLabel = (p?: Record<string, unknown>) => (p?.model_name ? `${String(p.model_name)}${p.model ? ' · ' + String(p.model_title || p.model) : ''}` : '')
 const whereLabel = (vendor: string) => (vendor ? tr('文字发给 {0}', vendor) : tr('文字不出服务器'))
 
 const fileIcon = (p: string) => {
@@ -1715,20 +1716,32 @@ export async function renderWorkspace(app: HTMLElement, projectId: string, docPa
   })
 
   // which model the agent uses: chosen by the owner, since it decides where the text goes
+  let agentRetry = 0
   const loadAgent = async (fresh = false) => {
     agentInfo = await api<AgentInfo>(`/v1/docs/${docId}/agent${fresh ? '?fresh=1' : ''}`).catch(() => null)
     paintModel()
     renderChat()
     renderIssues()
+    clearTimeout(agentRetry)
+    if (agentInfo?.sources.some((s) => s.checking) && !disposed)
+      agentRetry = window.setTimeout(async () => {
+        await loadAgent()
+        if (!app.querySelector<HTMLElement>('#model-menu')?.hidden) renderModelMenu()
+      }, 6000)
   }
   // each person picks the model for their own requests (remembered in this browser); the owner sets the project's default
   const PICK = 'inktrace.agentModel'
   const EFFORT = 'inktrace.agentEffort'
   const valueOf = (source: string, model: string) => source + (model ? ':' + model : '')
+  const modelOf = (s: AgentSource, id: string) => s.models.find((m) => m.id === id)
+  const titleOf = (s: AgentSource, id: string) => modelOf(s, id)?.name || id
+  const effortsFor = (s: AgentSource, id: string) => modelOf(s, id)?.efforts ?? s.efforts
   const myPick = () => {
     const v = localStorage.getItem(PICK)
     const s = v && agentInfo?.sources.find((x) => x.id === v.split(':')[0] && x.available)
-    return s && v ? { value: v, source: s, model: v.includes(':') ? v.slice(v.indexOf(':') + 1) : '' } : null
+    const model = v && v.includes(':') ? v.slice(v.indexOf(':') + 1) : ''
+    // a model this account turned out not to have falls back to the project's
+    return s && v && modelOf(s, model)?.available !== false ? { value: v, source: s, model } : null
   }
   const shown = () => {
     const p = myPick()
@@ -1740,7 +1753,7 @@ export async function renderWorkspace(app: HTMLElement, projectId: string, docPa
   const myEffort = () => {
     const e = localStorage.getItem(EFFORT) ?? ''
     const p = myPick()
-    return p && e && p.source.efforts.includes(e) ? e : ''
+    return p && e && effortsFor(p.source, p.model).includes(e) ? e : ''
   }
   /** what a request carries: the person's own pick, if any */
   const modelPick = () => {
@@ -1754,7 +1767,7 @@ export async function renderWorkspace(app: HTMLElement, projectId: string, docPa
     b.hidden = !agentInfo
     b.title = tr('换 agent 用的模型')
     b.innerHTML = c
-      ? `${icon('spark')}<span>${esc(c.source.name)}${c.model ? ' · ' + esc(c.model) : ''}${myEffort() ? ' · ' + esc(myEffort()) : ''}</span><span class="where ${c.source.vendor ? 'out' : 'here'}">${esc(whereLabel(c.source.vendor))}</span>${icon('chevron')}`
+      ? `${icon('spark')}<span>${esc(c.source.name)}${c.model ? ' · ' + esc(titleOf(c.source, c.model)) : ''}${myEffort() ? ' · ' + esc(myEffort()) : ''}</span><span class="where ${c.source.vendor ? 'out' : 'here'}">${esc(whereLabel(c.source.vendor))}</span>${icon('chevron')}`
       : `${icon('spark')}<span>${tr('没有模型 · 只能查找替换')}</span>`
     const ta = app.querySelector<HTMLTextAreaElement>('#chat-text')
     if (ta && c) ta.placeholder = tr('告诉 agent 要改什么，例如：把摘要压缩到 150 词（Enter 发送，Shift + Enter 换行）')
@@ -1766,22 +1779,25 @@ export async function renderWorkspace(app: HTMLElement, projectId: string, docPa
     const projectDefault = agentInfo.current ? valueOf(agentInfo.current.source, agentInfo.current.model) : ''
     const groups = agentInfo.sources
       .map((s) => {
-        const head = `<div class="m-src"><b>${esc(s.name)}</b>${s.available ? `<span class="where ${s.vendor ? 'out' : 'here'}">${esc(whereLabel(s.vendor))}</span>` : `<span class="muted small">${esc(s.detail)}</span>`}</div>`
+        const head = `<div class="m-src"><b>${esc(s.name)}</b>${s.available ? `<span class="where ${s.vendor ? 'out' : 'here'}">${esc(whereLabel(s.vendor))}</span>` : `<span class="muted small">${esc(s.detail)}</span>`}${s.checking ? `<span class="muted small">${tr('正在检测这个账户能用哪些模型…')}</span>` : ''}</div>`
         if (!s.available) return head
-        const ms = s.models.length ? s.models : [{ id: '', name: '' }]
+        const ms = s.models.length ? s.models : [{ id: '', name: '' } as AgentSource['models'][number]]
         return (
           head +
           ms
             .map((m) => {
               const v = valueOf(s.id, m.id)
-              const label = m.id ? m.name || m.id : tr('{0} 自己的默认模型', s.name)
-              return `<button type="button" role="menuitemradio" data-pick="${esc(v)}" class="${cur?.value === v ? 'on' : ''}">${icon('check')}<span><span class="m-t">${esc(label)}</span>${v === projectDefault ? `<span class="m-d">${tr('本项目默认')}</span>` : ''}</span></button>`
+              const off = m.available === false
+              const label = m.id ? m.name || m.id : `${tr('{0} 自己的默认模型', s.name)}${m.detail ? ' · ' + m.detail : ''}`
+              const why = off ? (m.needs ? tr('需要更新 Claude Code 到 {0} 或更新的版本', m.needs) : tr('这个账户用不了')) : ''
+              const notes = [v === projectDefault ? tr('本项目默认') : '', why, m.id && m.id !== m.name ? m.id : ''].filter(Boolean)
+              return `<button type="button" role="menuitemradio" data-pick="${esc(v)}" class="${cur?.value === v ? 'on' : ''}${off ? ' off' : ''}" ${off ? `disabled title="${esc(m.detail ?? '')}"` : ''}>${icon('check')}<span><span class="m-t">${esc(label)}</span>${notes.length ? `<span class="m-d">${esc(notes.join(' · '))}</span>` : ''}</span></button>`
             })
             .join('')
         )
       })
       .join('')
-    const efforts = cur?.source.efforts ?? []
+    const efforts = cur ? effortsFor(cur.source, cur.model) : []
     const effortRow =
       efforts.length > 1
         ? `<div class="m-sep"></div><div class="m-effort"><span class="muted small">${tr('思考强度')}</span><div class="seg sm">${efforts
@@ -1816,6 +1832,9 @@ export async function renderWorkspace(app: HTMLElement, projectId: string, docPa
       paintModel()
       renderModelMenu()
     } else if (act === 'rescan') {
+      const b = t.closest<HTMLButtonElement>('[data-model-act]')!
+      b.disabled = true
+      b.querySelector('.m-t')!.textContent = tr('正在检测这个账户能用哪些模型…')
       await loadAgent(true)
       renderModelMenu()
     } else if (act === 'default') {

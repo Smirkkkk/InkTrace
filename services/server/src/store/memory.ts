@@ -75,6 +75,9 @@ export class MemoryStore implements Store {
     for (const u of this.users.values()) if (u.login === login || (u.email && u.email === login)) return { ...u }
     return null
   }
+  async countAccounts() {
+    return [...this.users.values()].filter((u) => u.password_hash).length
+  }
   async setPassword(id: string, hash: string) {
     const u = this.users.get(id)
     if (u) u.password_hash = hash

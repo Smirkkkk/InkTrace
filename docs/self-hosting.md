@@ -94,6 +94,8 @@ All settings live in `.env`.
 | `INKTRACE_OLLAMA_URL` | `http://127.0.0.1:11434` | an Ollama server |
 | `INKTRACE_LLM_BASE_URL`, `INKTRACE_LLM_API_KEY`, `INKTRACE_LLM_NAME` | | any OpenAI-compatible server (vLLM, SGLang, LM Studio) |
 | `INKTRACE_DEV_LOGIN` | off | name-only login for local demos and tests; never on a shared server |
+| `INKTRACE_TRUST_PROXY` | off | `1` behind a reverse proxy on the same machine: client addresses come from `X-Forwarded-For` |
+| `INKTRACE_REGISTRATION` | `open` | `invite`: sign-up only through an invite link; `closed`: no sign-up. The first account can always register |
 
 ## The agent's model
 
@@ -106,9 +108,42 @@ Like [The Harness](https://github.com/EvolvingLMMs-Lab/the-harness), InkTrace ta
 | **Ollama** | run Ollama and pull a model (`ollama pull qwen3:32b`); small models edit poorly | stays on the server |
 | **OpenAI-compatible server** | set `INKTRACE_LLM_BASE_URL` (vLLM, SGLang, LM Studio …) | stays on the server if the address is local |
 
+Which models are offered: Claude Code has no command that lists them, so the server asks each current Claude model (and any your Claude Code settings name) for one word, once at start and again on **Detect again**, and greys out the ones the account can't use. That costs a fraction of a cent. Codex models come from `codex debug models`, with the efforts each one has.
+
 An agent command line is used only as a model. Each call runs in an empty temporary folder with a minimal environment (no database address, no tokens), with no tools: Claude Code gets `--tools ""`, no MCP servers and no user settings or hooks; Codex runs with its shell switched off in a read-only sandbox. Nothing is kept between calls. The edits come back as JSON and go through the same checks as every other agent write.
 
 The agent sends the relevant files, or the selected passage, only when someone asks it to do something. The chat says where the text went.
+
+## Put it online
+
+For other people to use InkTrace you need a server of your own, a domain name, and HTTPS. Browsers only allow the camera on HTTPS, so signing needs it too.
+
+**One command.** On a fresh Ubuntu 24.04 server, as root, `scripts/deploy/setup-server.sh` does all of the steps below: packages, TeX Live with every language pack, pandoc, the face check, a database, systemd services, Caddy with HTTPS, a firewall, nightly backups, and Claude Code. It sets sign-up to invite-only: the first account is yours, everyone else joins through a project's invite link.
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/XuweiyiChen/InkTrace/main/scripts/deploy/setup-server.sh -o setup.sh
+sudo bash setup.sh inktrace.example.org    # or with no domain yet: sudo bash setup.sh   (uses <ip>.sslip.io)
+sudo -iu inktrace claude                   # sign the agent's Claude Code in once
+```
+
+It takes 20 to 45 minutes, mostly TeX Live. Run it again to update. The steps it takes, if you'd rather do them by hand:
+
+1. **A server.** A cloud VM with Ubuntu 24.04, 4 vCPUs, 8–16 GB of memory and 80 GB of disk is plenty for a research group (TeX Live alone takes about 5 GB, and each compile uses one core). Any provider works (Hetzner, DigitalOcean, AWS Lightsail and so on), or ask your university's research computing for a VM, which also keeps papers and faces on campus. For users in mainland China, a mainland server needs an ICP filing for its domain; a Hong Kong or Singapore region does not.
+2. **A domain.** Buy one from any registrar, and add an `A` record pointing `inktrace.example.org` at the server's address.
+3. **Install InkTrace** as above, as an ordinary user, listening on `127.0.0.1`. Set `INKTRACE_TRUST_PROXY=1` in `.env`.
+4. **HTTPS in front.** [Caddy](https://caddyserver.com) gets and renews the certificate by itself and passes WebSockets through. Its whole configuration (`/etc/caddy/Caddyfile`):
+
+   ```text
+   inktrace.example.org {
+       reverse_proxy 127.0.0.1:8787
+   }
+   ```
+
+   Open ports 80 and 443 in the firewall, and nothing else besides SSH.
+5. **The agent's model.** Sign in to Claude Code (or Codex) as the user that runs InkTrace, or run a local model. For a service many people use, prefer an account that belongs to your group or organization over a personal plan.
+6. **Run it** with `scripts/run.sh up`, or as systemd services, and set up the backups below.
+
+To show it to someone for an hour without a server, `cloudflared tunnel --url http://localhost:8787` prints a temporary `trycloudflare.com` address. Don't do this from a shared machine, and don't use it with real papers or faces.
 
 ## Your data
 

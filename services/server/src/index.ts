@@ -23,7 +23,7 @@ await store.init()
 
 const webRoot = root('apps/web/dist')
 // the agent's models: agent command lines signed in here (Claude Code, Codex), Ollama, an OpenAI-compatible server
-const models = process.env.INKTRACE_AGENT_MODELS === 'off' ? null : createSources()
+const models = process.env.INKTRACE_AGENT_MODELS === 'off' ? null : createSources({ probe: true })
 const app = createApp(store, {
   secret: need('INKTRACE_SECRET'),
   workerToken: need('INKTRACE_WORKER_TOKEN'),
@@ -36,6 +36,8 @@ const app = createApp(store, {
   devLogin: process.env.INKTRACE_DEV_LOGIN === '1',
   compileTimeoutMs: Number(process.env.INKTRACE_COMPILE_TIMEOUT || 0) * 1000 || undefined,
   models,
+  trustProxy: process.env.INKTRACE_TRUST_PROXY === '1',
+  registration: process.env.INKTRACE_REGISTRATION === 'invite' || process.env.INKTRACE_REGISTRATION === 'closed' ? process.env.INKTRACE_REGISTRATION : 'open',
 })
 // face verification for signing: needs scripts/setup-face.sh, then INKTRACE_FACE_PYTHON and INKTRACE_FACE_MODELS
 if (process.env.INKTRACE_FACE_PYTHON && process.env.INKTRACE_FACE_MODELS) {
