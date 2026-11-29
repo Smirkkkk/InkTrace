@@ -3,6 +3,7 @@ const KEY = 'inktrace.auth'
 export interface AuthUser {
   id: string
   name: string
+  login?: string | null
 }
 
 function load(): { token: string; user: AuthUser } | null {

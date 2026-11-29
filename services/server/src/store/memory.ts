@@ -14,6 +14,10 @@ import type {
   StoredReceipt,
   ChatMessage,
   SignatureRow,
+  Account,
+  AuthSession,
+  Member,
+  Role,
   Task,
   UpdateRow,
   User,
@@ -22,7 +26,9 @@ import type {
 const now = () => new Date().toISOString()
 
 export class MemoryStore implements Store {
-  users = new Map<string, User>()
+  users = new Map<string, Account>()
+  authSessions = new Map<string, AuthSession>()
+  members: Member[] = []
   projects = new Map<string, ProjectRow>()
   documents = new Map<string, DocumentRow>()
   sessions = new Map<string, SessionRow>()
@@ -37,14 +43,68 @@ export class MemoryStore implements Store {
   async init() {}
   async close() {}
 
+  private blank(id: string, name: string): Account {
+    return { id, name, login: null, email: null, password_hash: null, face_embedding: null, face_photo: null, face_enrolled_at: null, created_at: now() }
+  }
   async upsertUser(name: string) {
-    for (const u of this.users.values()) if (u.name === name) return u
-    const u = { id: randomUUID(), name }
+    for (const u of this.users.values()) if (u.name === name && !u.login) return { id: u.id, name: u.name }
+    const u = this.blank(randomUUID(), name)
     this.users.set(u.id, u)
-    return u
+    return { id: u.id, name }
   }
   async getUser(id: string) {
-    return this.users.get(id) ?? null
+    const u = this.users.get(id)
+    return u ? { id: u.id, name: u.name } : null
+  }
+  async createAccount(a: { id: string; login: string; name: string; email: string | null; password_hash: string }) {
+    for (const u of this.users.values()) if (u.login === a.login || (a.email && u.email === a.email)) return null
+    const u = { ...this.blank(a.id, a.name), login: a.login, email: a.email, password_hash: a.password_hash }
+    this.users.set(u.id, u)
+    return { ...u }
+  }
+  async getAccount(id: string) {
+    const u = this.users.get(id)
+    return u ? { ...u } : null
+  }
+  async getAccountByLogin(login: string) {
+    for (const u of this.users.values()) if (u.login === login || (u.email && u.email === login)) return { ...u }
+    return null
+  }
+  async setPassword(id: string, hash: string) {
+    const u = this.users.get(id)
+    if (u) u.password_hash = hash
+  }
+  async setFace(id: string, f: { embedding: number[]; photo: string }) {
+    const u = this.users.get(id)
+    if (u) Object.assign(u, { face_embedding: f.embedding, face_photo: f.photo, face_enrolled_at: now() })
+  }
+  async createAuthSession(s: { id: string; user_id: string; expires_at: string }) {
+    this.authSessions.set(s.id, { ...s, created_at: now(), revoked_at: null })
+  }
+  async getAuthSession(id: string) {
+    const s = this.authSessions.get(id)
+    return s ? { ...s } : null
+  }
+  async revokeAuthSession(id: string) {
+    const s = this.authSessions.get(id)
+    if (s) s.revoked_at = now()
+  }
+  async addMember(m: { project_id: string; user_id: string; role: Role; added_by: string | null }) {
+    const cur = this.members.find((x) => x.project_id === m.project_id && x.user_id === m.user_id)
+    if (cur) cur.role = m.role
+    else {
+      const u = this.users.get(m.user_id)
+      this.members.push({ ...m, name: u?.name ?? '', login: u?.login ?? null, added_at: now() })
+    }
+  }
+  async removeMember(projectId: string, userId: string) {
+    this.members = this.members.filter((x) => !(x.project_id === projectId && x.user_id === userId))
+  }
+  async getRole(projectId: string, userId: string) {
+    return this.members.find((x) => x.project_id === projectId && x.user_id === userId)?.role ?? null
+  }
+  async listMembers(projectId: string) {
+    return this.members.filter((x) => x.project_id === projectId).map((x) => ({ ...x, name: this.users.get(x.user_id)?.name ?? x.name }))
   }
 
   async createProject(p: { id: string; title: string; owner_id: string | null }) {
@@ -56,11 +116,13 @@ export class MemoryStore implements Store {
     const p = this.projects.get(id)
     return p ? { ...p } : null
   }
-  async listProjects(): Promise<ProjectListItem[]> {
+  async listProjects(userId?: string): Promise<ProjectListItem[]> {
     return [...this.projects.values()]
+      .filter((p) => !userId || this.members.some((m) => m.project_id === p.id && m.user_id === userId))
       .map((p) => {
         const docs = [...this.documents.values()].filter((d) => d.project_id === p.id).sort((a, b) => a.created_at.localeCompare(b.created_at))
-        return { ...p, owner_name: p.owner_id ? this.users.get(p.owner_id)?.name ?? null : null, documents: docs.length, main_doc_id: docs[0]?.id ?? null }
+        const role = userId ? this.members.find((m) => m.project_id === p.id && m.user_id === userId)?.role ?? null : null
+        return { ...p, role, owner_name: p.owner_id ? this.users.get(p.owner_id)?.name ?? null : null, documents: docs.length, main_doc_id: docs[0]?.id ?? null }
       })
       .sort((a, b) => b.updated_at.localeCompare(a.updated_at))
   }
@@ -224,8 +286,8 @@ export class MemoryStore implements Store {
     this.chat.push(row)
     return { ...row }
   }
-  async addSignature(s: Omit<SignatureRow, 'user_name' | 'created_at' | 'removed_at'>) {
-    const row: SignatureRow = { ...s, user_name: this.users.get(s.user_id)?.name ?? null, created_at: now(), removed_at: null }
+  async addSignature(s: Omit<SignatureRow, 'created_at' | 'removed_at'>) {
+    const row: SignatureRow = { ...s, created_at: now(), removed_at: null }
     this.signatures.push(row)
     return { ...row }
   }

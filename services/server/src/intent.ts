@@ -8,6 +8,7 @@ export type Intent =
   | { kind: 'replace_term'; find: string; replace: string }
   | { kind: 'stop' }
   | { kind: 'revert' }
+  | { kind: 'sign' }
   | { kind: 'help' }
 
 const QUOTES = /^[\s“”"'‘’「」『』《》`]+|[\s“”"'‘’「」『』《》`]+$/g
@@ -30,6 +31,7 @@ export function parseIntent(input: string): Intent {
   const text = input.trim().replace(END, '')
   if (/^(?:停|停止|停下|暂停|别改了|stop|cancel|halt)/i.test(text)) return { kind: 'stop' }
   if (/^(?:撤回|撤销|还原|回滚|undo|revert|roll ?back)/i.test(text)) return { kind: 'revert' }
+  if (/(?:签字|签名|签署|盖章|用印|sign|seal)/i.test(text) && !/替换|改成|换成|->|→/.test(text)) return { kind: 'sign' }
   for (let i = 0; i < REPLACE.length; i++) {
     const m = REPLACE[i].exec(text)
     if (!m) continue

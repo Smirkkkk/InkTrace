@@ -93,7 +93,7 @@ export class TexToolchain {
     }
   }
 
-  private sandboxArgs(jobDir: string): string[] {
+  private sandboxArgs(jobDir: string, ro: string[] = []): string[] {
     const a = ['--unshare-all', '--die-with-parent', '--new-session', '--clearenv']
     a.push('--ro-bind', '/usr', '/usr')
     for (const d of ['/bin', '/lib', '/lib64', '/sbin']) {
@@ -106,12 +106,13 @@ export class TexToolchain {
     if (this.texRoot) a.push('--ro-bind', this.texRoot, this.texRoot)
     const pandocRoot = path.resolve(path.dirname(this.cfg.pandoc), '..')
     if (path.isAbsolute(this.cfg.pandoc) && !pandocRoot.startsWith('/usr')) a.push('--ro-bind', pandocRoot, pandocRoot)
+    for (const d of ro) if (d && path.isAbsolute(d) && !d.startsWith('/usr')) a.push('--ro-bind', d, d)
     a.push('--tmpfs', '/tmp', '--proc', '/proc', '--dev', '/dev', '--bind', jobDir, jobDir)
     return a
   }
 
   /** Run a tool in `cwd` (which must be inside `jobDir`). */
-  run(cmd: string, args: string[], opts: { jobDir: string; cwd: string; timeoutMs: number; env?: Record<string, string> }): Promise<RunResult> {
+  run(cmd: string, args: string[], opts: { jobDir: string; cwd: string; timeoutMs: number; env?: Record<string, string>; ro?: string[] }): Promise<RunResult> {
     const env: Record<string, string> = {
       PATH: [this.cfg.texBin, '/usr/bin', '/bin'].filter(Boolean).join(':'),
       HOME: opts.jobDir,
@@ -125,7 +126,7 @@ export class TexToolchain {
     let file = cmd
     let argv = args
     if (this.cfg.sandbox === 'bwrap') {
-      const inner = [...this.sandboxArgs(opts.jobDir)]
+      const inner = [...this.sandboxArgs(opts.jobDir, opts.ro)]
       for (const [k, v] of Object.entries(env)) inner.push('--setenv', k, v)
       inner.push('--chdir', opts.cwd, '--', cmd, ...args)
       file = 'prlimit'

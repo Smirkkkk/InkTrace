@@ -247,6 +247,12 @@ export class Room {
       if (this.revoked.has(st.session.id)) return this.reject(st, 4403, 'session revoked')
       if (!this.healthy) return this.reject(st, 4503, 'room paused')
       if (this.state !== 'ready' && st.session.kind !== 'system') return this.reject(st, 4423, 'room initializing')
+      if (st.session.readonly) {
+        // viewers and signers sync but never write (their initial empty sync step is fine)
+        const { structs, ds } = Y.decodeUpdate(update)
+        if (structs.length || (ds as any).clients.size) return this.reject(st, 4403, 'read only')
+        return
+      }
       const d = checkUpdateBinding(
         update,
         st.session.id,

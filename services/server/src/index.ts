@@ -1,6 +1,7 @@
 import { existsSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { createApp } from './app'
+import { OpenCvFace } from './face'
 import { PgStore } from './store/pg'
 
 const root = (p: string) => fileURLToPath(new URL('../../../' + p, import.meta.url))
@@ -29,12 +30,25 @@ const app = createApp(store, {
   texBin: process.env.INKTRACE_TEXLIVE_BIN || null,
   pandoc: process.env.INKTRACE_PANDOC || 'pandoc',
   sandbox: process.env.INKTRACE_SANDBOX === 'none' ? 'none' : process.env.INKTRACE_SANDBOX === 'bwrap' ? 'bwrap' : undefined,
+  devLogin: process.env.INKTRACE_DEV_LOGIN === '1',
 })
+// face verification for signing: needs scripts/setup-face.sh, then INKTRACE_FACE_PYTHON and INKTRACE_FACE_MODELS
+if (process.env.INKTRACE_FACE_PYTHON && process.env.INKTRACE_FACE_MODELS) {
+  app.setFace(
+    new OpenCvFace(app.tex, {
+      python: process.env.INKTRACE_FACE_PYTHON,
+      models: process.env.INKTRACE_FACE_MODELS,
+      script: fileURLToPath(new URL('../face/face.py', import.meta.url)),
+      dataDir: process.env.INKTRACE_DATA_DIR ?? root('data'),
+    }),
+  )
+}
 
 const port = Number(process.env.INKTRACE_PORT ?? 8787)
 const host = process.env.INKTRACE_HOST ?? '127.0.0.1'
 app.server.listen(port, host, async () => {
   console.log(JSON.stringify({ t: new Date().toISOString(), msg: 'inktrace server listening', url: `http://${host}:${port}` }))
+  console.log(JSON.stringify({ t: new Date().toISOString(), msg: app.hasFace() ? 'face verification ready' : 'face verification not configured: signing is disabled' }))
   const v = await app.tex.version()
   console.log(JSON.stringify({ t: new Date().toISOString(), msg: v.latexmk && v.pandoc ? 'tex toolchain ready' : 'tex toolchain incomplete: compile or conversion will fail', ...v }))
 })

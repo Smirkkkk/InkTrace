@@ -32,6 +32,9 @@ import { api, auth, uploadFile, withToken, wsBase, ApiError } from '../api'
 import { createEditor, type AuthorMark } from '../editor'
 import { PdfViewer, type PdfMark } from '../pdf'
 import { signatureDialog } from '../sign'
+import { captureFace } from '../camera'
+import { accountButton, enrollFace, loadMe } from '../account'
+import { ROLE_LABEL } from './projects'
 import { AGENT_COLOR, REVERT_COLOR, ago, esc, icon, initials, modal, toast, toggleMenu, userColor } from '../ui'
 
 interface Doc {
@@ -49,7 +52,14 @@ interface Task {
   report: Record<string, any> | null
   revert_report: Record<string, any> | null
   reverted_at: string | null
+  created_by: string | null
   created_at: string
+}
+interface Member {
+  user_id: string
+  name: string
+  login: string | null
+  role: 'owner' | 'editor' | 'signer' | 'viewer'
 }
 interface Actor {
   client_id: number
@@ -111,7 +121,11 @@ export async function renderWorkspace(app: HTMLElement, projectId: string, docPa
   let disposed = false
   const every = (ms: number, fn: () => void) => timers.push(window.setInterval(() => !disposed && fn(), ms))
 
-  const { project, documents } = await api<{ project: { id: string; title: string }; documents: Doc[] }>(`/v1/projects/${encodeURIComponent(projectId)}`)
+  const { project, documents, role: myRole } = await api<{ project: { id: string; title: string }; documents: Doc[]; role: Member['role'] }>(`/v1/projects/${encodeURIComponent(projectId)}`)
+  const canEdit = myRole === 'owner' || myRole === 'editor'
+  const canSign = canEdit || myRole === 'signer'
+  let members: Member[] = []
+  const nameOf = (uid: string | null) => (uid ? members.find((m) => m.user_id === uid)?.name ?? (uid === me.id ? me.name : '成员') : '—')
   const doc: Doc | undefined = documents.find((d) => d.id === docParam) ?? documents[0]
   document.title = `${project.title} · InkTrace`
 
@@ -162,6 +176,8 @@ export async function renderWorkspace(app: HTMLElement, projectId: string, docPa
           ${doc.source_name ? `<a href="${esc(withToken(`/v1/docs/${docId}/source`))}" download>${icon('upload')}<span><span class="m-t">导入原件</span><span class="m-d">${esc(doc.source_name)}</span></span></a>` : ''}
         </div>
       </div>
+      <span class="chip role-chip" id="role-chip" title="你在这个项目里的角色"></span>
+      <div id="acct"></div>
       <button class="btn ghost" id="toggle-right" aria-pressed="true" title="显示或隐藏右栏（签署、来源、历史、成员） ⌘/Ctrl + Alt + B">${icon('panel')}</button>
     </header>
     <div class="ws-body" id="body">
@@ -294,13 +310,64 @@ export async function renderWorkspace(app: HTMLElement, projectId: string, docPa
   paintSides()
   $('#dl').onclick = (e) => (e.stopPropagation(), toggleMenu($('#dl-menu')))
   $('#compile-more').onclick = (e) => (e.stopPropagation(), paintCompileMenu(), toggleMenu($('#compile-menu')))
-  $('#share').onclick = async () => {
-    try {
-      await navigator.clipboard.writeText(location.href)
-      toast('链接已复制。对方登录后即可一起编辑。')
-    } catch {
-      toast(location.href)
+  $('#share').onclick = () => membersDialog()
+  $('#role-chip').textContent = ROLE_LABEL[myRole] ?? myRole
+  $('#role-chip').classList.add('role-' + myRole)
+  accountButton($('#acct'), go, { compact: true })
+  const loadMembers = async () => {
+    const r = await api<{ members: Member[] }>(`/v1/projects/${encodeURIComponent(projectId)}/members`).catch(() => null)
+    if (r) members = r.members
+  }
+  const membersDialog = async () => {
+    await loadMembers()
+    const own = myRole === 'owner'
+    const roleOpts = (cur: string) => (['owner', 'editor', 'signer', 'viewer'] as const).map((r) => `<option value="${r}"${r === cur ? ' selected' : ''}>${ROLE_LABEL[r]}</option>`).join('')
+    const m = modal(
+      '成员与分享',
+      `<div class="members">
+        <div class="share-link"><input class="field" readonly value="${esc(location.origin + location.pathname)}"><button class="btn" data-copy>${icon('share')}复制链接</button></div>
+        <p class="muted small" style="margin:0">只有项目成员能打开这个链接。角色：所有者可管理成员；编辑可以修改和指派 agent；签署人只能查看和签字盖章；查看只能看。</p>
+        <ul class="member-list"></ul>
+        ${own ? `<div class="member-add"><input class="field" data-login placeholder="对方的用户名或邮箱（需要先注册）" spellcheck="false"><select class="field" data-role>${roleOpts('editor')}</select><button class="btn primary" data-add>${icon('plus')}添加</button></div>` : ''}
+        <p class="muted small" data-err style="margin:0"></p>
+      </div>`,
+      `<button class="btn primary" data-close>完成</button>`,
+    )
+    const list = m.root.querySelector<HTMLElement>('.member-list')!
+    const paint = () => {
+      list.innerHTML = members
+        .map(
+          (x) => `<li><span class="avatar" style="--c:${userColor(x.user_id)}">${esc(initials(x.name))}</span><span class="who"><b>${esc(x.name)}</b>${x.user_id === me.id ? '（你）' : ''}<span class="muted small"> @${esc(x.login ?? '')}</span></span>
+            ${own && x.user_id !== me.id ? `<select class="field" data-set="${esc(x.user_id)}" data-login="${esc(x.login ?? '')}">${roleOpts(x.role)}</select><button class="btn ghost sm" data-remove="${esc(x.user_id)}" title="移出项目">${icon('x')}</button>` : `<span class="chip role-${x.role}">${ROLE_LABEL[x.role]}</span>`}</li>`,
+        )
+        .join('')
     }
+    paint()
+    const err = m.root.querySelector<HTMLElement>('[data-err]')!
+    const act = async (fn: () => Promise<{ members: Member[] }>) => {
+      try {
+        members = (await fn()).members
+        err.textContent = ''
+        paint()
+      } catch (e) {
+        err.textContent = e instanceof ApiError ? e.message : String(e)
+      }
+    }
+    m.root.querySelector<HTMLButtonElement>('[data-copy]')!.onclick = async () => {
+      await navigator.clipboard.writeText(location.origin + location.pathname).catch(() => {})
+      toast('链接已复制。先把对方加为成员，对方登录后才能打开。')
+    }
+    m.root.querySelector<HTMLButtonElement>('[data-add]')?.addEventListener('click', () =>
+      act(() => api(`/v1/projects/${encodeURIComponent(projectId)}/members`, { login: m.root.querySelector<HTMLInputElement>('[data-login]')!.value.trim(), role: m.root.querySelector<HTMLSelectElement>('[data-role]')!.value })),
+    )
+    list.addEventListener('change', (e) => {
+      const sel = (e.target as HTMLElement).closest<HTMLSelectElement>('[data-set]')
+      if (sel) act(() => api(`/v1/projects/${encodeURIComponent(projectId)}/members`, { login: sel.dataset.login, role: sel.value }))
+    })
+    list.addEventListener('click', (e) => {
+      const b = (e.target as HTMLElement).closest<HTMLElement>('[data-remove]')
+      if (b) act(() => api(`/v1/projects/${encodeURIComponent(projectId)}/members/remove`, { user_id: b.dataset.remove }))
+    })
   }
   const setView = (v: string) => {
     center.dataset.view = v
@@ -447,7 +514,7 @@ export async function renderWorkspace(app: HTMLElement, projectId: string, docPa
       const isMain = f.id === main
       rows.push(`<li style="--d:${d}" class="${f.id === currentId ? 'cur' : ''}">
         <button class="row" data-open="${esc(f.id)}" aria-current="${f.id === currentId}" title="${esc(f.path)}">${fileIcon(f.path)}<span class="name">${esc(segs[d])}</span>${isMain ? '<span class="main-dot" title="主文件">主</span>' : ''}</button>
-        <span class="acts">
+        <span class="acts"${canEdit ? '' : ' hidden'}>
           ${f.text && extOf(f.path) === 'tex' && !isMain ? `<button class="btn ghost xs" data-fact="main" data-id="${esc(f.id)}" title="设为主文件">${icon('star')}</button>` : ''}
           <button class="btn ghost xs" data-fact="rename" data-id="${esc(f.id)}" title="重命名或移动">${icon('edit')}</button>
           ${isMain ? '' : `<button class="btn ghost xs" data-fact="delete" data-id="${esc(f.id)}" title="删除">${icon('trash')}</button>`}
@@ -477,7 +544,7 @@ export async function renderWorkspace(app: HTMLElement, projectId: string, docPa
         let um = undoManagers.get(id)
         if (!um) undoManagers.set(id, (um = new Y.UndoManager(e.text)))
         const vs = viewState.get(id)
-        ed.open(e.text, um, { scrollTop: at === undefined ? vs?.scrollTop : undefined, anchor: at ?? vs?.anchor })
+        ed.open(e.text, um, { readOnly: !canEdit, scrollTop: at === undefined ? vs?.scrollTop : undefined, anchor: at ?? vs?.anchor })
         applyDiagnostics()
         scheduleMarks(0)
       }
@@ -654,7 +721,7 @@ export async function renderWorkspace(app: HTMLElement, projectId: string, docPa
     if (key === 'r') return { label: '撤回时恢复', color: REVERT_COLOR, cls: 'revert' }
     if (key.startsWith('t:')) {
       const a = [...actors.values()].find((x) => 't:' + x.task_id === key)
-      return { label: `agent · ${a?.task_title ?? '任务'}`, color: AGENT_COLOR, cls: 'agent' }
+      return { label: `agent · ${a?.task_title ?? '任务'} · 责任人 ${a?.user_name ?? '—'}`, color: AGENT_COLOR, cls: 'agent' }
     }
     const uid = key.slice(2)
     const a = [...actors.values()].find((x) => x.user_id === uid && x.kind === 'human')
@@ -754,22 +821,46 @@ export async function renderWorkspace(app: HTMLElement, projectId: string, docPa
   }
   paintPdfSrc()
 
-  // ------------------------------------------------------------ signatures
+  // ------------------------------------------------------------ signatures (each one a person, a face check and a time)
   interface SigRecord {
     id: string
+    event: 'sign' | 'revoke'
+    ref_id: string | null
     user_id: string
     user_name: string | null
+    user_login: string | null
     spot_id: string
     label: string
+    kind: string
     path: string
-    created_at: string
+    sha256: string
+    photo_sha256: string | null
+    has_photo: boolean
+    face_score: number | null
+    doc_sha256: string
+    revision: number
+    signed_at: string
+    signed_at_local: string
+    ip: string | null
+    prev_hash: string
+    record_hash: string
     removed_at: string | null
   }
+  interface Chain {
+    ok: boolean
+    length: number
+    broken_at?: number
+  }
   let sigRecords: SigRecord[] = []
-  const signerOf = (s: SignSpot) => (s.image ? [...sigRecords].reverse().find((r) => r.path === s.image && !r.removed_at) ?? null : null)
+  let chain: Chain = { ok: true, length: 0 }
+  const signerOf = (s: SignSpot) => (s.image ? [...sigRecords].reverse().find((r) => r.event === 'sign' && r.path === s.image && !r.removed_at) ?? null : null)
+  const takeView = (r: { records: SigRecord[]; chain: Chain }) => {
+    sigRecords = r.records
+    chain = r.chain
+  }
   const loadSignatures = async () => {
-    const r = await api<{ records: SigRecord[] }>(`/v1/docs/${docId}/signatures`).catch(() => null)
-    if (r) sigRecords = r.records
+    const r = await api<{ records: SigRecord[]; chain: Chain }>(`/v1/docs/${docId}/signatures`).catch(() => null)
+    if (r) takeView(r)
   }
   const spotMarks = (): PdfMark[] => {
     const spots = findSignSpots(ydoc)
@@ -805,8 +896,8 @@ export async function renderWorkspace(app: HTMLElement, projectId: string, docPa
       const color = s.signed ? '#3bffb0' : s.kind === 'date' ? '#05d9e8' : '#fee440'
       const label = s.signed ? `已签 · ${rec?.user_name ?? ''}` : s.kind === 'seal' ? '在此盖章' : s.kind === 'date' ? '签字时自动填日期' : '在此签字'
       const title = s.signed
-        ? `<b style="color:${color}">${esc(s.label)} · 已签</b><span>${esc(rec?.user_name ?? '')} · ${esc(rec ? ago(rec.created_at) : '')}</span>`
-        : `<b style="color:${color}">${esc(s.label)}</b><span>${todo ? '点击' + (s.kind === 'seal' ? '盖章' : '签字') : '签字时自动填写'}</span>`
+        ? `<b style="color:${color}">${esc(s.label)} · ${s.kind === 'seal' ? '已盖章' : '已签'}</b><span>${esc(rec?.user_name ?? '')}${rec?.user_login ? ' @' + esc(rec.user_login) : ''}</span><span>${esc(rec?.signed_at_local ?? '')}</span><span>人脸核验 ${rec?.face_score != null ? '通过 · 相似度 ' + rec.face_score.toFixed(2) : '—'} · 记录 #${esc(rec?.id.slice(1, 9) ?? '')}</span>`
+        : `<b style="color:${color}">${esc(s.label)}</b><span>${todo ? (canSign ? '点击' + (s.kind === 'seal' ? '盖章' : '签字') + '（需要刷脸）' : '你在这个项目里不能签署') : '签字时自动填写'}</span>`
       out.push({ ...(s.below ? segs[0] : segs[segs.length - 1]), mode: s.below ? 'below' : 'after', color, cls: `spot ${s.signed ? 'done' : todo ? 'todo' : 'date'}`, label, title, data: { kind: 'spot', spotId: s.id } })
     }
     return out
@@ -817,31 +908,81 @@ export async function renderWorkspace(app: HTMLElement, projectId: string, docPa
     openFile(s.fileId, s.labelStart, s.blankEnd)
     pdf.reveal((m) => (m.data as any)?.spotId === id)
   }
+  /** Every signature, seal and withdrawal needs the person's own face, freshly. */
+  const faceCheck = async (what: string): Promise<string | null> => {
+    let m = await loadMe(true)
+    if (!m.face_enrolled) {
+      toast('签署前需要先登记本人人脸')
+      if (!(await enrollFace())) return null
+      m = await loadMe(true)
+    }
+    return captureFace({
+      title: '刷脸确认本人',
+      note: `你正在以「${m.name}」的身份${what}。照片会和你登记的人脸比对，并作为签署证据保存，只有你本人和项目所有者能查看。`,
+      confirm: '确认并签署',
+    })
+  }
+  const withFace = async <T,>(what: string, send: (photo: string) => Promise<T>): Promise<T | null> => {
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      const photo = await faceCheck(what)
+      if (!photo) return null
+      try {
+        return await send(photo)
+      } catch (err) {
+        toast(err instanceof ApiError ? err.message : String(err), 'err', 8000)
+        if (!(err instanceof ApiError) || ![403, 422].includes(err.status) || /只能撤销|没有签署权限/.test(err.message)) return null
+      }
+    }
+    return null
+  }
   const startSign = async (id: string) => {
     const s = findSignSpots(ydoc).find((x) => x.id === id)
     if (!s || s.signed) return
-    const png = await signatureDialog({ title: `${s.kind === 'seal' ? '盖章' : '签字'} · ${s.label}`, kind: s.kind === 'seal' ? 'seal' : 'sign', name: me.name })
+    if (!canSign) return toast('你在这个项目里不能签署', 'err')
+    const verb = s.kind === 'seal' ? '盖章' : '签字'
+    const png = await signatureDialog({ title: `${verb} · ${s.label}`, kind: s.kind === 'seal' ? 'seal' : 'sign', name: me.name })
     if (!png) return
-    try {
-      const r = await api<{ records: SigRecord[]; dated: boolean }>(`/v1/docs/${docId}/sign`, { spot_id: id, image: png })
-      sigRecords = r.records
-      toast(`已${s.kind === 'seal' ? '盖章' : '签字'}${r.dated ? '，并填写了日期' : ''}，正在重新编译`)
-      renderSign()
-      compile()
-    } catch (err) {
-      toast(err instanceof ApiError ? err.message : String(err), 'err')
-    }
+    const r = await withFace(`在「${s.label}」${verb}`, (photo) => api<{ records: SigRecord[]; chain: Chain; dated: boolean }>(`/v1/docs/${docId}/sign`, { spot_id: id, image: png, photo }))
+    if (!r) return
+    takeView(r)
+    toast(`已${verb}：本人核验通过${r.dated ? '，并填写了日期' : ''}，正在重新编译`)
+    renderSign()
+    compile()
   }
   const unsign = async (id: string) => {
-    try {
-      const r = await api<{ records: SigRecord[] }>(`/v1/docs/${docId}/unsign`, { spot_id: id })
-      sigRecords = r.records
-      toast('已撤销签名，签名记录保留在签署记录里')
-      renderSign()
-      compile()
-    } catch (err) {
-      toast(err instanceof ApiError ? err.message : String(err), 'err')
-    }
+    const s = findSignSpots(ydoc).find((x) => x.id === id)
+    if (!s) return
+    const r = await withFace(`撤销「${s.label}」的${s.kind === 'seal' ? '印章' : '签名'}`, (photo) => api<{ records: SigRecord[]; chain: Chain }>(`/v1/docs/${docId}/unsign`, { spot_id: id, photo }))
+    if (!r) return
+    takeView(r)
+    toast('已撤销：撤销本身也记入了签署证据链')
+    renderSign()
+    compile()
+  }
+  const evidenceDialog = () => {
+    const rows = sigRecords
+      .map((r, i) => {
+        const photo = r.has_photo && (r.user_id === me.id || myRole === 'owner') ? `<a href="${esc(withToken(`/v1/docs/${docId}/evidence/${r.id}/photo`))}" target="_blank" rel="noopener">核验照片</a>` : r.has_photo ? '<span class="muted">仅本人和所有者可见</span>' : ''
+        return `<tr class="${chain.ok || (chain.broken_at ?? 1e9) > i ? '' : 'bad'}">
+          <td class="num">${i + 1}</td>
+          <td><b>${r.event === 'sign' ? (r.kind === 'seal' ? '盖章' : '签字') : '撤销'}</b><div class="muted small">${esc(r.label)}</div></td>
+          <td>${esc(r.user_name ?? '')}<div class="muted small">@${esc(r.user_login ?? '')}</div></td>
+          <td class="num">${esc(r.signed_at_local)}<div class="muted small">${esc(r.signed_at)}</div></td>
+          <td class="num">${r.face_score != null ? r.face_score.toFixed(2) : '—'}<div class="small">${photo}</div></td>
+          <td class="hash" title="文档内容 sha256">${esc(r.doc_sha256.slice(0, 12))}…</td>
+          <td class="hash" title="${esc(r.record_hash)}">#${esc(r.id.slice(1, 9))}<div class="muted small">${esc(r.record_hash.slice(0, 12))}…</div></td>
+        </tr>`
+      })
+      .join('')
+    modal(
+      '签署证据',
+      `<div class="evidence">
+        <p class="${chain.ok ? 'ok' : 'bad'}">${icon('shield')}${chain.ok ? `证据链完整：${chain.length} 条记录，逐条哈希相连，任何一条被改动都会被发现。` : `证据链校验失败：第 ${(chain.broken_at ?? 0) + 1} 条记录和存档不一致，可能被改动过。`}</p>
+        <div class="ev-table"><table><thead><tr><th>#</th><th>事件</th><th>本人</th><th>时间</th><th>人脸</th><th>文档</th><th>记录</th></tr></thead><tbody>${rows || '<tr><td colspan="7" class="muted">还没有签署记录</td></tr>'}</tbody></table></div>
+        <p class="muted small">每条记录包含：本人账户、服务器时间（精确到毫秒）、签名图片和核验照片的 sha256、人脸相似度、签署后整份源稿的 sha256、上一条记录的哈希。PDF 上每个签名和印章下方印有姓名、时间和记录号。</p>
+      </div>`,
+      `<a class="btn" href="${esc(withToken(`/v1/docs/${docId}/evidence`))}" download="signing-evidence.json">${icon('download')}下载证据（JSON）</a><button class="btn primary" data-close>关闭</button>`,
+    ).root.querySelector('.modal')!.classList.add('wide')
   }
   const renderSign = () => {
     const spots = findSignSpots(ydoc)
@@ -857,23 +998,28 @@ export async function renderWorkspace(app: HTMLElement, projectId: string, docPa
         const where = `<button class="link" data-spot-locate="${esc(s.id)}">${esc(s.path)}:${s.line}</button>`
         if (s.kind === 'date')
           return `<li class="spot-item date"><span class="chip">日期</span><div class="sp-main"><b>${esc(s.label)}</b><span class="muted small">签字时自动填写 · ${where}</span></div></li>`
+        const mine = rec && rec.user_id === me.id
+        const canUndo = s.signed && (mine || myRole === 'owner')
         return `<li class="spot-item ${s.signed ? 'done' : 'todo'}">
-          <span class="chip ${s.signed ? 'ok' : 'warn'}">${s.signed ? '已签' : s.kind === 'seal' ? '待盖章' : '待签字'}</span>
-          <div class="sp-main"><b>${esc(s.label)}</b><span class="muted small">${s.signed ? `${esc(rec?.user_name ?? '未知')} · ${esc(rec ? ago(rec.created_at) : '')} · ` : ''}${where}</span></div>
-          <div class="sp-acts">${s.signed ? `<button class="btn ghost sm" data-unsign="${esc(s.id)}">撤销</button>` : `<button class="btn primary sm" data-sign="${esc(s.id)}">${icon('pen')}${s.kind === 'seal' ? '盖章' : '签字'}</button>`}</div>
+          <span class="chip ${s.signed ? 'ok' : 'warn'}">${s.signed ? (s.kind === 'seal' ? '已盖章' : '已签') : s.kind === 'seal' ? '待盖章' : '待签字'}</span>
+          <div class="sp-main"><b>${esc(s.label)}</b>
+            ${s.signed && rec ? `<span class="small sp-who">${icon('shield')}${esc(rec.user_name ?? '')} · ${esc(rec.signed_at_local)}</span><span class="muted small">人脸相似度 ${rec.face_score?.toFixed(2) ?? '—'} · 记录 #${esc(rec.id.slice(1, 9))} · ${where}</span>` : `<span class="muted small">${where}</span>`}
+          </div>
+          <div class="sp-acts">${s.signed ? (canUndo ? `<button class="btn ghost sm" data-unsign="${esc(s.id)}">撤销</button>` : '') : canSign ? `<button class="btn primary sm" data-sign="${esc(s.id)}">${icon('camera')}${s.kind === 'seal' ? '盖章' : '签字'}</button>` : ''}</div>
         </li>`
       })
       .join('')
     const log = sigRecords
       .slice()
       .reverse()
-      .map((r) => `<li${r.removed_at ? ' class="removed"' : ''}><span>${esc(r.user_name ?? '')}</span> ${r.removed_at ? '曾签署' : '签署了'}「${esc(r.label)}」<span class="muted">· ${esc(ago(r.created_at))}${r.removed_at ? ' · 已撤销' : ''}</span></li>`)
+      .map((r) => `<li${r.removed_at ? ' class="removed"' : ''}><span class="num">${esc(r.signed_at_local.slice(5, 19))}</span> <b>${esc(r.user_name ?? '')}</b> ${r.event === 'revoke' ? '撤销了' : r.kind === 'seal' ? '盖章' : '签署了'}「${esc(r.label)}」${r.removed_at ? '<span class="muted"> · 已撤销</span>' : ''}</li>`)
       .join('')
     $('#sign').innerHTML = `
       <div class="card sign-sum">
         <div class="t-head"><strong>签署</strong><span class="chip ${need.length && done === need.length ? 'ok' : need.length ? 'warn' : ''}">${need.length ? `${done} / ${need.length}` : '无'}</span></div>
         <div class="meter" style="margin:8px 0"><i style="width:${need.length ? Math.round((100 * done) / need.length) : 0}%"></i></div>
-        <p class="muted small" style="margin:0">${need.length ? '自动找到源稿里“签字、签名、盖章、Signature”等字样后面的空白。PDF 上黄色框是待签的位置，点它就能签。' : '这个项目里没有找到需要签字或盖章的地方。合同或标书里写“甲方（盖章）：____”“签字：____”这样的格式，就会自动识别。'}</p>
+        <p class="muted small" style="margin:0 0 8px">${need.length ? '自动找到源稿里“签字、签名、盖章、Signature”等字样后面的空白。每次签字、盖章都要本人刷脸，记下时间和证据。' : '这个项目里没有找到需要签字或盖章的地方。合同或标书里写“甲方（盖章）：____”“签字：____”这样的格式，就会自动识别。'}</p>
+        ${sigRecords.length ? `<button class="chain ${chain.ok ? 'ok' : 'bad'}" data-evidence>${icon('shield')}${chain.ok ? `证据链完整 · ${chain.length} 条` : '证据链校验失败'}<span class="grow"></span>查看证据 ›</button>` : ''}
       </div>
       <ol class="spots">${rows}</ol>
       ${log ? `<div class="pane-h" style="padding:16px 0 6px">签署记录</div><ol class="sig-log">${log}</ol>` : ''}`
@@ -886,7 +1032,9 @@ export async function renderWorkspace(app: HTMLElement, projectId: string, docPa
     if (u) return unsign(u.dataset.unsign!)
     const l = t.closest<HTMLElement>('[data-spot-locate]')
     if (l) locateSpot(l.dataset.spotLocate!)
+    if (t.closest('[data-evidence]')) evidenceDialog()
   })
+
 
   // ------------------------------------------------------------ compile
   let auto = localStorage.getItem('inktrace.autocompile') !== '0'
@@ -907,7 +1055,7 @@ export async function renderWorkspace(app: HTMLElement, projectId: string, docPa
       localStorage.setItem('inktrace.autocompile', auto ? '1' : '0')
       toast(auto ? '已开启自动编译' : '已关闭自动编译，按 Ctrl/⌘ + S 编译')
     }
-    const c = t.closest<HTMLElement>('[data-compiler]')?.dataset.compiler as Compiler | undefined
+    const c = canEdit ? (t.closest<HTMLElement>('[data-compiler]')?.dataset.compiler as Compiler | undefined) : undefined
     if (c && c !== compilerOf(ydoc)) {
       ydoc.transact(() => setCompiler(ydoc, c))
       toast(`编译器改为 ${COMPILER_LABEL[c]}`)
@@ -1078,7 +1226,7 @@ export async function renderWorkspace(app: HTMLElement, projectId: string, docPa
             let color = '#9a8cc4'
             if (h.kind === 'system') label = h.first_seq === firstSeq ? (doc.source_name ? `导入 ${doc.source_name}` : '创建项目') : '系统写入'
             else if (h.kind === 'human') (label = `${h.user_name ?? '成员'} 编辑`), (color = userColor(String(h.user_name)))
-            else if (h.kind === 'agent') (label = `agent · ${h.task_title ?? '任务'}`), (color = AGENT_COLOR)
+            else if (h.kind === 'agent') (label = `${h.user_name ?? '成员'} 指派 agent · ${h.task_title ?? '任务'}`), (color = AGENT_COLOR)
             else if (h.kind === 'revert') (label = `${h.user_name ?? ''} 撤回 · ${h.task_title ?? ''}`), (color = REVERT_COLOR)
             else label = '其他写入'
             const range = h.first_seq === h.last_seq ? `版本 ${h.last_seq}` : `版本 ${h.first_seq}–${h.last_seq}`
@@ -1191,6 +1339,7 @@ export async function renderWorkspace(app: HTMLElement, projectId: string, docPa
     const [label, cls] = t.reverted_at ? ['已撤回', ''] : STATUS[t.status]
     return `<div class="task-card st-${t.status}" data-id="${esc(t.id)}">
       <div class="t-head"><strong>${esc(t.title)}</strong><span class="chip ${cls}">${label}</span></div>
+      <div class="t-owner">${icon('user')}责任人：<b>${esc(nameOf(t.created_by))}</b><span class="muted">（指派 agent 的人；agent 的每处修改都记在这个人名下）</span></div>
       <div class="t-meta"><div class="meter"><i style="width:${pct}%"></i></div><span class="num">${done} / ${total || '—'}</span></div>
       <div class="t-note">${note(t)}</div>
       <div class="t-actions">
@@ -1425,8 +1574,16 @@ export async function renderWorkspace(app: HTMLElement, projectId: string, docPa
     scheduleCompile()
   })
 
+  if (!canEdit) {
+    // signers and viewers: read-only source, no file changes, no agent instructions
+    $('#new-file').hidden = true
+    $('#upload').hidden = true
+    $('#chat-form').innerHTML = `<p class="chat-ro">${icon('lock')}你在这个项目里是「${esc(ROLE_LABEL[myRole])}」：源码只读，不能指派 agent。${canSign ? '需要你签字、盖章的地方在右侧“签署”里。' : ''}</p>`
+    app.querySelectorAll<HTMLElement>('[data-compiler]').forEach((b) => (b.hidden = true))
+  }
   const start = async () => {
     synced = true
+    await loadMembers()
     paintConn()
     renderTree()
     renderOutline()

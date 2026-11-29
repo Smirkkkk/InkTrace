@@ -199,7 +199,7 @@ export function createEditor(parent: HTMLElement, opts: { awareness: Awareness; 
         EditorState.create({
           doc,
           selection: EditorSelection.cursor(anchor),
-          extensions: [...base(), ro.of(EditorState.readOnly.of(!!o.readOnly)), collab.of(yCollab(text, opts.awareness, { undoManager: undo }))],
+          extensions: [...base(), ro.of([EditorState.readOnly.of(!!o.readOnly), EditorView.editable.of(!o.readOnly)]), collab.of(yCollab(text, opts.awareness, { undoManager: undo }))],
         }),
       )
       requestAnimationFrame(() => {

@@ -509,3 +509,60 @@ details.receipts summary { cursor: pointer; color: var(--mute); font-size: 12.5p
 
 /* the workspace never scrolls as a page: every pane scrolls on its own */
 html:has(.ws), html:has(.ws) body { overflow: clip; height: 100%; }
+
+/* accounts, roles, camera, evidence */
+.auth-tabs { margin-bottom: 14px; }
+.login-form form { display: grid; gap: 6px; }
+.login-form form h2 { margin-top: 4px; }
+.login-form form .lbl { margin-top: 6px; }
+.auth-err { color: var(--pink); min-height: 1.2em; margin: 6px 0 0; font-size: 13px; }
+.auth-foot { display: flex; align-items: center; gap: 6px; margin: 4px 0 0; }
+.acct { position: relative; }
+.acct-btn { display: inline-flex; align-items: center; gap: 8px; border: 0; background: none; color: inherit; cursor: pointer; padding: 2px; border-radius: 99px; }
+.acct-btn:hover .avatar { box-shadow: 0 0 0 2px var(--cyan), 0 0 12px var(--cyan); }
+.acct-btn .avatar { margin: 0; }
+.acct-name { font-weight: 600; }
+.acct-menu { right: 0; top: 40px; min-width: 260px; }
+.dash-side .acct-menu { left: 0; right: auto; top: auto; bottom: 46px; }
+.acct-head { display: grid; gap: 2px; padding: 6px 10px; }
+.dash-side .me { position: relative; }
+.role-chip { flex: none; }
+.chip.role-owner { color: var(--yellow); border-color: rgba(254, 228, 64, .45); background: rgba(254, 228, 64, .08); }
+.chip.role-editor { color: var(--cyan); border-color: rgba(5, 217, 232, .45); background: rgba(5, 217, 232, .08); }
+.chip.role-signer { color: var(--magenta); border-color: rgba(255, 60, 172, .45); background: rgba(255, 60, 172, .08); }
+.chip.role-viewer { color: var(--mute); }
+.chat-ro { display: flex; align-items: center; gap: 8px; margin: 0; padding: 10px 12px; border-radius: 10px; background: var(--side-2); color: var(--ink-2); font-size: 13px; }
+.t-owner { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 12.5px; margin: 6px 0 0; color: var(--ink-2); }
+.t-owner b { color: #fff; }
+.members { display: grid; gap: 12px; }
+.share-link { display: flex; gap: 8px; }
+.member-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
+.member-list li { display: flex; align-items: center; gap: 10px; }
+.member-list .avatar { margin: 0; border-color: var(--paper); }
+.member-list .who { flex: 1; }
+.member-list select.field { width: 110px; flex: none; }
+.member-add { display: flex; gap: 8px; }
+.member-add select.field { width: 110px; flex: none; }
+.cam { display: grid; gap: 10px; }
+.cam-view { position: relative; aspect-ratio: 4 / 3; border-radius: 12px; overflow: hidden; background: #000; border: 1px solid var(--line-2); box-shadow: 0 0 24px rgba(5, 217, 232, .2); }
+.cam-view video, .cam-view img { width: 100%; height: 100%; object-fit: cover; transform: scaleX(-1); display: block; }
+.cam-view img { transform: none; }
+.cam-oval { position: absolute; left: 50%; top: 47%; width: 44%; aspect-ratio: 3 / 4; transform: translate(-50%, -50%); border: 2px dashed rgba(5, 217, 232, .85); border-radius: 50%; box-shadow: 0 0 0 9999px rgba(10, 5, 24, .35); pointer-events: none; }
+.cam-msg { position: absolute; left: 12px; right: 12px; bottom: 10px; text-align: center; font-size: 13px; color: #fff; text-shadow: 0 1px 6px #000; }
+.cam-msg.err { color: var(--pink); font-weight: 700; }
+.chain { display: flex; align-items: center; gap: 6px; width: 100%; border: 1px solid; border-radius: 8px; padding: 6px 10px; background: transparent; cursor: pointer; font-size: 12.5px; }
+.chain .grow { flex: 1; }
+.chain.ok { color: var(--mint); border-color: rgba(59, 255, 176, .4); }
+.chain.bad { color: var(--pink); border-color: var(--pink); box-shadow: var(--glow-pink); }
+.sp-who { display: flex; align-items: center; gap: 4px; color: var(--mint); }
+.modal.wide { width: min(980px, 100%); }
+.evidence { display: grid; gap: 10px; }
+.evidence > p.ok, .evidence > p.bad { display: flex; gap: 8px; align-items: center; margin: 0; padding: 8px 12px; border-radius: 8px; }
+.evidence > p.ok { color: var(--mint); background: rgba(59, 255, 176, .08); }
+.evidence > p.bad { color: var(--pink); background: rgba(255, 42, 109, .12); }
+.ev-table { max-height: 52vh; overflow: auto; border: 1px solid var(--line); border-radius: 10px; }
+.ev-table table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+.ev-table th { position: sticky; top: 0; background: var(--side); text-align: left; padding: 8px; color: var(--mute); font-weight: 700; }
+.ev-table td { padding: 8px; border-top: 1px solid var(--line); vertical-align: top; }
+.ev-table tr.bad td { background: rgba(255, 42, 109, .12); }
+.ev-table .hash { font-family: var(--mono); font-size: 11.5px; }

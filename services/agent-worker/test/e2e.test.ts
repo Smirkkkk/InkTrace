@@ -33,6 +33,9 @@ beforeAll(async () => {
     assetsDir: ASSETS,
     texBin: process.env.INKTRACE_TEXLIVE_BIN || null,
     pandoc: process.env.INKTRACE_PANDOC || 'pandoc',
+    devLogin: true,
+    // stand-in face model: the same photo always matches itself
+    face: { analyze: async (img: Buffer) => ({ width: 640, height: 480, faces: [{ box: [200, 120, 220, 260], score: 0.97 }], embedding: Array.from({ length: 128 }, (_, i) => img[(i * 7) % img.length] - 128), sharpness: 60, brightness: 120 }) },
     log: () => {},
   })
   await new Promise<void>((r) => app.server.listen(0, '127.0.0.1', () => r()))
@@ -267,21 +270,25 @@ describe('TeX toolchain (compile, DOCX import and export)', () => {
     ])
     const png = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABAAAAAICAYAAADwdn+XAAAAFUlEQVR4nGNQUEj4TwlmGDVgOBgAABUWz4GWCOo/AAAAAElFTkSuQmCC'
     const target = spots[1]
-    const r = await api(`/v1/docs/${docId}/sign`, { spot_id: target.id, image: png })
+    const face = 'data:image/png;base64,' + readFileSync(path.join(ASSETS, 'sample.docx')).subarray(0, 4000).toString('base64') // any bytes: the stand-in model only compares them
+    const selfie = 'data:image/png;base64,' + Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47]), Buffer.alloc(2000, 7)]).toString('base64')
+    await api('/v1/me/face', { photo: selfie, consent: true })
+    expect(face).toBeTruthy()
+    const r = await api(`/v1/docs/${docId}/sign`, { spot_id: target.id, image: png, photo: selfie })
     expect(r.dated).toBe(true)
     const signed = r.spots.find((s: any) => s.id === target.id)
     expect(signed).toMatchObject({ signed: true, signer: { name: '作者A' } })
     expect(r.spots.filter((s: any) => s.kind === 'date')).toHaveLength(1) // the first block's date is filled now
     const main = (await files(docId)).find((f) => f.path === 'main.tex')!.text!
-    expect(main).toContain(`\\InkSigned{${signed.image}}`)
+    expect(main).toContain(`\\InkSign{${signed.image}}{作者A `)
     expect(main).toMatch(/日期：\d{4}年\d{1,2}月\d{1,2}日/)
-    expect(main).toContain('\\providecommand{\\InkSigned}')
-    expect(main).toContain('\\providecommand{\\InkSeal}')
+    expect(main).toContain('\\providecommand{\\InkSign}')
+    expect(main).toContain('\\providecommand{\\InkStamp}')
     // a seal goes in as a stamp
     const seal = r.spots.find((s: any) => s.kind === 'seal')
-    const r2 = await api(`/v1/docs/${docId}/sign`, { spot_id: seal.id, image: png })
+    const r2 = await api(`/v1/docs/${docId}/sign`, { spot_id: seal.id, image: png, photo: selfie })
     expect(r2.spots.find((s: any) => s.id === seal.id).signed).toBe(true)
-    expect((await files(docId)).find((f) => f.path === 'main.tex')!.text).toContain('\\InkSeal{signatures/')
+    expect((await files(docId)).find((f) => f.path === 'main.tex')!.text).toContain('\\InkStamp{signatures/')
     expect((await files(docId)).some((f) => f.path === signed.image && f.kind === 'blob')).toBe(true)
     // signed text is attributed to the signer
     const { actors } = await api(`/v1/docs/${docId}/actors`)
@@ -289,10 +296,11 @@ describe('TeX toolchain (compile, DOCX import and export)', () => {
     const { compile } = await api(`/v1/docs/${docId}/compile`, {})
     expect(compile.errors).toBe(0)
     expect(compile.ok).toBe(true)
-    await expect(api(`/v1/docs/${docId}/sign`, { spot_id: target.id, image: png })).rejects.toThrow(/已经签过/)
-    const u = await api(`/v1/docs/${docId}/unsign`, { spot_id: target.id })
+    await expect(api(`/v1/docs/${docId}/sign`, { spot_id: target.id, image: png, photo: selfie })).rejects.toThrow(/已经签过/)
+    const u = await api(`/v1/docs/${docId}/unsign`, { spot_id: target.id, photo: selfie })
     expect(u.spots.find((s: any) => s.id === target.id).signed).toBe(false)
-    expect(u.records.find((x: any) => x.spot_id === target.id).removed_at).toBeTruthy()
+    expect(u.records.find((x: any) => x.spot_id === target.id && x.event === 'sign').removed_at).toBeTruthy()
+    expect(u.chain.ok).toBe(true)
   }, 180_000)
 
   it('creates the bid template with its signature spots', async () => {

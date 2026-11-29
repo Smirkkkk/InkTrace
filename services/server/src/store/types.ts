@@ -8,6 +8,38 @@ export interface User {
   name: string
 }
 
+export interface Account extends User {
+  login: string | null
+  email: string | null
+  password_hash: string | null
+  face_embedding: number[] | null
+  face_photo: string | null
+  face_enrolled_at: string | null
+  created_at: string
+}
+
+export interface AuthSession {
+  id: string
+  user_id: string
+  created_at: string
+  expires_at: string
+  revoked_at: string | null
+}
+
+/** owner: everything; editor: edit and sign; signer: read and sign; viewer: read only */
+export type Role = 'owner' | 'editor' | 'signer' | 'viewer'
+export const ROLES: Role[] = ['owner', 'editor', 'signer', 'viewer']
+
+export interface Member {
+  project_id: string
+  user_id: string
+  role: Role
+  name: string
+  login: string | null
+  added_by: string | null
+  added_at: string
+}
+
 export interface ProjectRow {
   id: string
   title: string
@@ -17,6 +49,7 @@ export interface ProjectRow {
 }
 
 export interface ProjectListItem extends ProjectRow {
+  role: Role | null
   owner_name: string | null
   documents: number
   main_doc_id: string | null
@@ -42,6 +75,8 @@ export interface SessionRow {
   user_id: string | null
   task_id: string | null
   op_id: string | null
+  /** read-only sessions (viewers, signers) may sync but not write */
+  readonly?: boolean
   revoked_at: string | null
   created_at: string
 }
@@ -118,17 +153,36 @@ export interface ChatMessage {
   created_at: string
 }
 
+/** One link of a document's signing evidence chain (a signature, a seal, or its withdrawal). */
 export interface SignatureRow {
   id: string
   doc_id: string
+  event: 'sign' | 'revoke'
+  /** for a revoke: the signature it withdraws */
+  ref_id: string | null
   user_id: string
+  /** account name at signing time (kept even if the account is renamed) */
   user_name: string | null
+  user_login: string | null
   spot_id: string
   label: string
   kind: string
   path: string
+  /** sha256 of the signature or seal image */
   sha256: string
+  /** face check: sha256 of the camera photo and its similarity to the enrolled face */
+  photo_sha256: string | null
+  photo_path: string | null
+  face_score: number | null
+  /** sha256 over the whole source (all files) right after this event */
+  doc_sha256: string
   revision: number
+  /** server time, ISO with milliseconds */
+  signed_at: string
+  ip: string | null
+  user_agent: string | null
+  prev_hash: string
+  record_hash: string
   created_at: string
   removed_at: string | null
 }
@@ -144,9 +198,24 @@ export interface Store {
   upsertUser(name: string): Promise<User>
   getUser(id: string): Promise<User | null>
 
+  createAccount(a: { id: string; login: string; name: string; email: string | null; password_hash: string }): Promise<Account | null>
+  getAccount(id: string): Promise<Account | null>
+  getAccountByLogin(login: string): Promise<Account | null>
+  setPassword(id: string, hash: string): Promise<void>
+  setFace(id: string, f: { embedding: number[]; photo: string }): Promise<void>
+  createAuthSession(s: { id: string; user_id: string; expires_at: string }): Promise<void>
+  getAuthSession(id: string): Promise<AuthSession | null>
+  revokeAuthSession(id: string): Promise<void>
+
+  addMember(m: { project_id: string; user_id: string; role: Role; added_by: string | null }): Promise<void>
+  removeMember(projectId: string, userId: string): Promise<void>
+  getRole(projectId: string, userId: string): Promise<Role | null>
+  listMembers(projectId: string): Promise<Member[]>
+
   createProject(p: { id: string; title: string; owner_id: string | null }): Promise<ProjectRow>
   getProject(id: string): Promise<ProjectRow | null>
-  listProjects(): Promise<ProjectListItem[]>
+  /** projects the user is a member of (all projects when userId is omitted) */
+  listProjects(userId?: string): Promise<ProjectListItem[]>
   touchProject(id: string): Promise<void>
 
   createDocument(d: Omit<DocumentRow, 'created_at' | 'updated_at'>): Promise<DocumentRow>
@@ -185,7 +254,8 @@ export interface Store {
   addChat(m: Pick<ChatMessage, 'id' | 'doc_id' | 'role' | 'user_id' | 'text' | 'task_id'>): Promise<ChatMessage>
   listChat(docId: string, limit?: number): Promise<ChatMessage[]>
 
-  addSignature(s: Omit<SignatureRow, 'user_name' | 'created_at' | 'removed_at'>): Promise<SignatureRow>
+  /** append to the document's evidence chain; prev_hash/record_hash are computed by the caller */
+  addSignature(s: Omit<SignatureRow, 'created_at' | 'removed_at'>): Promise<SignatureRow>
   listSignatures(docId: string): Promise<SignatureRow[]>
   markSignatureRemoved(id: string): Promise<void>
 }

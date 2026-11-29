@@ -12,6 +12,7 @@ import {
   fileByPath,
   fileIdOfText,
   findSignSpots,
+  signDate,
   listFiles,
   locate,
   mainFile,
@@ -474,6 +475,12 @@ describe('signature spots in contracts and bids', () => {
     expect(s).toMatchObject({ kind: 'sign', below: true })
     expect(src.slice(s.blankStart, s.blankEnd)).toBe('\\underline{\\hspace{6.5cm}}')
     expect(d).toMatchObject({ kind: 'date', below: false })
+  })
+
+  it('writes the signing date in the signing time zone', () => {
+    const d = new Date('2026-11-29T18:06:50Z')
+    expect(signDate(d, true, 'Asia/Shanghai')).toBe('2026年11月30日')
+    expect(signDate(d, false, 'America/New_York')).toBe('2026-11-29')
   })
 
   it('reports a spot as signed once the blank holds \\InkSigned', () => {

@@ -15,6 +15,9 @@ import type {
   StoredReceipt,
   ChatMessage,
   SignatureRow,
+  Account,
+  Member,
+  Role,
   Task,
   UpdateRow,
   User,
@@ -141,6 +144,50 @@ create table if not exists signatures (
 create index if not exists signatures_doc_idx on signatures(doc_id, created_at);
 `
 
+// v4: real accounts, login sessions, project members, read-only room sessions, signing evidence chain
+const MIGRATE = `
+alter table users drop constraint if exists users_name_key;
+alter table users add column if not exists login text;
+alter table users add column if not exists email text;
+alter table users add column if not exists password_hash text;
+alter table users add column if not exists face_embedding jsonb;
+alter table users add column if not exists face_photo text;
+alter table users add column if not exists face_enrolled_at timestamptz;
+create unique index if not exists users_login_idx on users(login) where login is not null;
+create unique index if not exists users_email_idx on users(email) where email is not null;
+create table if not exists auth_sessions (
+  id text primary key,
+  user_id text not null references users(id),
+  created_at timestamptz not null default now(),
+  expires_at timestamptz not null,
+  revoked_at timestamptz
+);
+create table if not exists project_members (
+  project_id text not null references projects(id),
+  user_id text not null references users(id),
+  role text not null check (role in ('owner','editor','signer','viewer')),
+  added_by text references users(id),
+  added_at timestamptz not null default now(),
+  primary key (project_id, user_id)
+);
+create index if not exists project_members_user_idx on project_members(user_id);
+insert into project_members(project_id, user_id, role) select id, owner_id, 'owner' from projects where owner_id is not null on conflict do nothing;
+alter table sessions add column if not exists readonly boolean not null default false;
+alter table signatures add column if not exists event text not null default 'sign';
+alter table signatures add column if not exists ref_id text;
+alter table signatures add column if not exists user_name text;
+alter table signatures add column if not exists user_login text;
+alter table signatures add column if not exists photo_sha256 text;
+alter table signatures add column if not exists photo_path text;
+alter table signatures add column if not exists face_score double precision;
+alter table signatures add column if not exists doc_sha256 text not null default '';
+alter table signatures add column if not exists signed_at text not null default '';
+alter table signatures add column if not exists ip text;
+alter table signatures add column if not exists user_agent text;
+alter table signatures add column if not exists prev_hash text not null default '';
+alter table signatures add column if not exists record_hash text not null default '';
+`
+
 const iso = (v: unknown) => (v instanceof Date ? v.toISOString() : (v as string | null))
 const toTask = (r: any): Task => ({ ...r, epoch: Number(r.epoch), reverted_at: iso(r.reverted_at), created_at: iso(r.created_at)!, updated_at: iso(r.updated_at)! })
 const toDoc = (r: any): DocumentRow => ({ ...r, source_bytes: r.source_bytes === null ? null : Number(r.source_bytes), created_at: iso(r.created_at)!, updated_at: iso(r.updated_at)! })
@@ -157,6 +204,7 @@ export class PgStore implements Store {
     const old = await this.pool.query(`select 1 from information_schema.columns where table_name = 'tasks' and column_name = 'actor_client'`)
     if (old.rowCount) throw new Error('database has the M0 schema; reset it (scripts/run.sh down --db && docker volume rm inktrace_inktrace-pg)')
     await this.pool.query(SCHEMA)
+    await this.pool.query(MIGRATE)
     // Schema v3 (LaTeX workspaces): rooms written by v2 hold SuperDoc content instead.
     const v = await this.pool.query(`select max(version) as v from schema_info`)
     const version = v.rows[0]?.v === null || v.rows[0]?.v === undefined ? null : Number(v.rows[0].v)
@@ -171,11 +219,67 @@ export class PgStore implements Store {
   }
 
   async upsertUser(name: string): Promise<User> {
-    const r = await this.pool.query(
-      `insert into users(id, name) values ($1, $2) on conflict (name) do update set name = excluded.name returning id, name`,
-      [randomUUID(), name],
-    )
+    const cur = await this.pool.query(`select id, name from users where name = $1 and login is null limit 1`, [name])
+    if (cur.rows[0]) return cur.rows[0]
+    const r = await this.pool.query(`insert into users(id, name) values ($1, $2) returning id, name`, [randomUUID(), name])
     return r.rows[0]
+  }
+  private toAccount(r: any): Account {
+    return { ...r, face_enrolled_at: iso(r.face_enrolled_at), created_at: iso(r.created_at)! }
+  }
+  async createAccount(a: { id: string; login: string; name: string; email: string | null; password_hash: string }) {
+    try {
+      const r = await this.pool.query(`insert into users(id, name, login, email, password_hash) values ($1,$2,$3,$4,$5) returning *`, [a.id, a.name, a.login, a.email, a.password_hash])
+      return this.toAccount(r.rows[0])
+    } catch (err: any) {
+      if (err?.code === '23505') return null
+      throw err
+    }
+  }
+  async getAccount(id: string) {
+    const r = await this.pool.query(`select * from users where id = $1`, [id])
+    return r.rows[0] ? this.toAccount(r.rows[0]) : null
+  }
+  async getAccountByLogin(login: string) {
+    const r = await this.pool.query(`select * from users where login = $1 or email = $1 limit 1`, [login])
+    return r.rows[0] ? this.toAccount(r.rows[0]) : null
+  }
+  async setPassword(id: string, hash: string) {
+    await this.pool.query(`update users set password_hash = $2 where id = $1`, [id, hash])
+  }
+  async setFace(id: string, f: { embedding: number[]; photo: string }) {
+    await this.pool.query(`update users set face_embedding = $2, face_photo = $3, face_enrolled_at = now() where id = $1`, [id, JSON.stringify(f.embedding), f.photo])
+  }
+  async createAuthSession(s: { id: string; user_id: string; expires_at: string }) {
+    await this.pool.query(`insert into auth_sessions(id, user_id, expires_at) values ($1,$2,$3)`, [s.id, s.user_id, s.expires_at])
+  }
+  async getAuthSession(id: string) {
+    const r = await this.pool.query(`select * from auth_sessions where id = $1`, [id])
+    const x = r.rows[0]
+    return x ? { ...x, created_at: iso(x.created_at)!, expires_at: iso(x.expires_at)!, revoked_at: iso(x.revoked_at) } : null
+  }
+  async revokeAuthSession(id: string) {
+    await this.pool.query(`update auth_sessions set revoked_at = now() where id = $1 and revoked_at is null`, [id])
+  }
+  async addMember(m: { project_id: string; user_id: string; role: Role; added_by: string | null }) {
+    await this.pool.query(
+      `insert into project_members(project_id, user_id, role, added_by) values ($1,$2,$3,$4) on conflict (project_id, user_id) do update set role = excluded.role`,
+      [m.project_id, m.user_id, m.role, m.added_by],
+    )
+  }
+  async removeMember(projectId: string, userId: string) {
+    await this.pool.query(`delete from project_members where project_id = $1 and user_id = $2`, [projectId, userId])
+  }
+  async getRole(projectId: string, userId: string) {
+    const r = await this.pool.query(`select role from project_members where project_id = $1 and user_id = $2`, [projectId, userId])
+    return (r.rows[0]?.role as Role) ?? null
+  }
+  async listMembers(projectId: string) {
+    const r = await this.pool.query(
+      `select m.project_id, m.user_id, m.role, m.added_by, m.added_at, u.name, u.login from project_members m join users u on u.id = m.user_id where m.project_id = $1 order by m.added_at`,
+      [projectId],
+    )
+    return r.rows.map((x) => ({ ...x, added_at: iso(x.added_at)! }) as Member)
   }
   async getUser(id: string) {
     const r = await this.pool.query(`select id, name from users where id = $1`, [id])
@@ -190,14 +294,19 @@ export class PgStore implements Store {
     const r = await this.pool.query(`select * from projects where id = $1`, [id])
     return r.rows[0] ? toProject(r.rows[0]) : null
   }
-  async listProjects(): Promise<ProjectListItem[]> {
-    const r = await this.pool.query(`
-      select p.*, u.name as owner_name,
+  async listProjects(userId?: string): Promise<ProjectListItem[]> {
+    const r = await this.pool.query(
+      `
+      select p.*, u.name as owner_name, m.role,
              (select count(*) from documents d where d.project_id = p.id)::int as documents,
              (select d.id from documents d where d.project_id = p.id order by d.created_at limit 1) as main_doc_id
         from projects p left join users u on u.id = p.owner_id
-       order by p.updated_at desc limit 500`)
-    return r.rows.map((x) => ({ ...toProject(x), owner_name: x.owner_name, documents: Number(x.documents), main_doc_id: x.main_doc_id }))
+        left join project_members m on m.project_id = p.id and m.user_id = $1
+       where $1::text is null or m.user_id is not null
+       order by p.updated_at desc limit 500`,
+      [userId ?? null],
+    )
+    return r.rows.map((x) => ({ ...toProject(x), role: x.role ?? null, owner_name: x.owner_name, documents: Number(x.documents), main_doc_id: x.main_doc_id }))
   }
   async touchProject(id: string) {
     await this.pool.query(`update projects set updated_at = now() where id = $1`, [id])
@@ -225,8 +334,8 @@ export class PgStore implements Store {
 
   async createSession(s: Omit<SessionRow, 'created_at' | 'revoked_at'>) {
     const r = await this.pool.query(
-      `insert into sessions(id, doc_id, kind, user_id, task_id, op_id) values ($1,$2,$3,$4,$5,$6) returning *`,
-      [s.id, s.doc_id, s.kind, s.user_id, s.task_id, s.op_id],
+      `insert into sessions(id, doc_id, kind, user_id, task_id, op_id, readonly) values ($1,$2,$3,$4,$5,$6,$7) returning *`,
+      [s.id, s.doc_id, s.kind, s.user_id, s.task_id, s.op_id, !!s.readonly],
     )
     return toSession(r.rows[0])
   }
@@ -389,16 +498,19 @@ export class PgStore implements Store {
     await this.pool.query(`insert into chat_messages(id, doc_id, role, user_id, text, task_id) values ($1,$2,$3,$4,$5,$6)`, [m.id, m.doc_id, m.role, m.user_id, m.text, m.task_id])
     return (await this.listChat(m.doc_id, 1))[0]
   }
-  async addSignature(s: Omit<SignatureRow, 'user_name' | 'created_at' | 'removed_at'>) {
+  async addSignature(s: Omit<SignatureRow, 'created_at' | 'removed_at'>) {
     await this.pool.query(
-      `insert into signatures(id, doc_id, user_id, spot_id, label, kind, path, sha256, revision) values ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
-      [s.id, s.doc_id, s.user_id, s.spot_id, s.label, s.kind, s.path, s.sha256, s.revision],
+      `insert into signatures(id, doc_id, event, ref_id, user_id, user_name, user_login, spot_id, label, kind, path, sha256, photo_sha256, photo_path, face_score,
+         doc_sha256, revision, signed_at, ip, user_agent, prev_hash, record_hash)
+       values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22)`,
+      [s.id, s.doc_id, s.event, s.ref_id, s.user_id, s.user_name, s.user_login, s.spot_id, s.label, s.kind, s.path, s.sha256, s.photo_sha256, s.photo_path, s.face_score,
+        s.doc_sha256, s.revision, s.signed_at, s.ip, s.user_agent, s.prev_hash, s.record_hash],
     )
     return (await this.listSignatures(s.doc_id)).find((x) => x.id === s.id)!
   }
   async listSignatures(docId: string) {
-    const r = await this.pool.query(`select s.*, u.name as user_name from signatures s join users u on u.id = s.user_id where s.doc_id = $1 order by s.created_at`, [docId])
-    return r.rows.map((x) => ({ ...x, revision: Number(x.revision), created_at: iso(x.created_at)!, removed_at: iso(x.removed_at) }) as SignatureRow)
+    const r = await this.pool.query(`select * from signatures where doc_id = $1 order by created_at, signed_at`, [docId])
+    return r.rows.map((x) => ({ ...x, revision: Number(x.revision), face_score: x.face_score === null ? null : Number(x.face_score), created_at: iso(x.created_at)!, removed_at: iso(x.removed_at) }) as SignatureRow)
   }
   async markSignatureRemoved(id: string) {
     await this.pool.query(`update signatures set removed_at = now() where id = $1`, [id])

@@ -1,5 +1,5 @@
 import http from 'node:http'
-import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
+import { createHash, createHmac, randomBytes, scrypt, timingSafeEqual } from 'node:crypto'
 import { createReadStream, existsSync } from 'node:fs'
 import { mkdir, readdir, readFile, stat, unlink, writeFile } from 'node:fs/promises'
 import path from 'node:path'
@@ -38,7 +38,8 @@ import { BlobStore, mimeOf } from './blobs'
 import { Rooms, type Room } from './room'
 import { TexToolchain, type CompileResult } from './tex'
 import { parseIntent } from './intent'
-import type { DocumentRow, ProjectRow, SessionKind, SessionRow, Store, Task, TaskStatus } from './store/types'
+import { MATCH_THRESHOLD, checkPhoto, cosine, type FaceVerifier } from './face'
+import { ROLES, type SignatureRow, type DocumentRow, type ProjectRow, type Role, type SessionKind, type SessionRow, type Store, type Task, type TaskStatus } from './store/types'
 
 export interface AppConfig {
   secret: string
@@ -52,8 +53,33 @@ export interface AppConfig {
   texBin?: string | null
   pandoc?: string
   sandbox?: 'bwrap' | 'none'
+  /** name-only login for tests and local demos; off in production */
+  devLogin?: boolean
+  /** face analysis for signing; without it nobody can sign or seal */
+  face?: FaceVerifier | null
   log?: (msg: string, extra?: Record<string, unknown>) => void
 }
+
+type Need = 'view' | 'sign' | 'edit' | 'own'
+interface UserCtx {
+  uid: string
+  name: string
+  sid: string | null
+}
+const NEED: Record<Need, Role[]> = {
+  view: ['viewer', 'signer', 'editor', 'owner'],
+  sign: ['signer', 'editor', 'owner'],
+  edit: ['editor', 'owner'],
+  own: ['owner'],
+}
+const DENY: Record<Need, string> = {
+  view: '没有权限',
+  sign: '你在这个项目里没有签署权限',
+  edit: '你在这个项目里只能查看，不能修改',
+  own: '只有项目所有者可以这样做',
+}
+const LOGIN_RE = /^[a-z0-9][a-z0-9_.-]{2,31}$/
+const EMAIL_RE = /^[^\s@]{1,64}@[^\s@]{1,190}\.[^\s@]{2,}$/
 
 class HttpError extends Error {
   constructor(
@@ -91,6 +117,8 @@ const MIME: Record<string, string> = {
   '.svg': 'image/svg+xml',
   '.json': 'application/json',
   '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
   '.ico': 'image/x-icon',
   '.woff2': 'font/woff2',
   '.woff': 'font/woff',
@@ -237,22 +265,64 @@ export function createApp(store: Store, cfg: AppConfig) {
     const b = Buffer.from(cfg.workerToken)
     return a.length === b.length && timingSafeEqual(a, b)
   }
-  const knownUsers = new Set<string>()
-  const user = async (ctx: Ctx, allowQuery = false) => {
+  // ---------------------------------------------------------------- accounts and login sessions
+  const scryptKey = (pw: string, salt: Buffer, n: number) =>
+    new Promise<Buffer>((ok, bad) => scrypt(pw.normalize('NFKC'), salt, 32, { N: n, r: 8, p: 1, maxmem: 64 * 1024 * 1024 }, (e, k) => (e ? bad(e) : ok(k))))
+  async function hashPassword(pw: string) {
+    const salt = randomBytes(16)
+    return `scrypt$16384$${salt.toString('base64')}$${(await scryptKey(pw, salt, 16384)).toString('base64')}`
+  }
+  async function checkPassword(pw: string, stored: string | null) {
+    const [alg, n, salt, hash] = (stored ?? '').split('$')
+    if (alg !== 'scrypt' || !salt || !hash) return false
+    const got = await scryptKey(pw, Buffer.from(salt, 'base64'), Number(n))
+    const want = Buffer.from(hash, 'base64')
+    return got.length === want.length && timingSafeEqual(got, want)
+  }
+  const SESSION_DAYS = 14
+  const authCache = new Map<string, { ok: boolean; until: number }>()
+  async function startSession(uid: string, name: string) {
+    const sid = rid('a')
+    const exp = Date.now() + SESSION_DAYS * 86400_000
+    await store.createAuthSession({ id: sid, user_id: uid, expires_at: new Date(exp).toISOString() })
+    return sign({ typ: 'user', uid, sid, name, exp })
+  }
+  // 5 failed logins per account, 30 per address (offices share one address), within 15 minutes
+  const failures = new Map<string, { n: number; until: number }>()
+  const throttled = (keys: string[]) => keys.some((k) => {
+    const f = failures.get(k)
+    return !!f && f.until > Date.now() && f.n >= (k.startsWith('ip:') ? 30 : 5)
+  })
+  const noteFailure = (keys: string[]) => {
+    const now = Date.now()
+    for (const k of keys) {
+      const f = failures.get(k)
+      if (!f || f.until < now) failures.set(k, { n: 1, until: now + 15 * 60_000 })
+      else f.n++
+    }
+  }
+  const clientIp = (req: http.IncomingMessage) => String(req.socket.remoteAddress ?? '')
+
+  const user = async (ctx: Ctx, allowQuery = false): Promise<UserCtx> => {
     const p = verify(bearer(ctx.req) ?? (allowQuery ? ctx.query.get('token') : null))
     if (!p || p.typ !== 'user') throw new HttpError(401, '请先登录')
-    if (!knownUsers.has(p.uid)) {
-      // a token can outlive its user (e.g. a reset dev database): ask to log in again
-      if (!(await store.getUser(p.uid))) throw new HttpError(401, '登录已失效，请重新登录')
-      knownUsers.add(p.uid)
+    if (p.sid) {
+      const c = authCache.get(p.sid)
+      let ok = c && c.until > Date.now() ? c.ok : null
+      if (ok === null) {
+        const s = await store.getAuthSession(p.sid)
+        ok = !!s && !s.revoked_at && Date.parse(s.expires_at) > Date.now() && s.user_id === p.uid
+        authCache.set(p.sid, { ok, until: Date.now() + 30_000 })
+      }
+      if (!ok) throw new HttpError(401, '登录已失效，请重新登录')
+    } else {
+      // name-only tokens exist only while dev login is enabled
+      if (!cfg.devLogin || !(await store.getUser(p.uid))) throw new HttpError(401, '登录已失效，请重新登录')
     }
-    return { uid: p.uid as string, name: p.name as string }
+    return { uid: p.uid as string, name: p.name as string, sid: (p.sid as string | undefined) ?? null }
   }
   const worker = (ctx: Ctx) => {
     if (!isWorker(ctx.req)) throw new HttpError(401, 'worker token required')
-  }
-  const userOrWorker = async (ctx: Ctx) => {
-    if (!isWorker(ctx.req)) await user(ctx)
   }
 
   // ---------------------------------------------------------------- helpers
@@ -261,6 +331,19 @@ export function createApp(store: Store, cfg: AppConfig) {
     const d = await store.getDocument(id)
     if (!d) throw new HttpError(404, '文档不存在')
     return d
+  }
+  async function projectAccess(u: UserCtx, projectId: string, need: Need): Promise<Role> {
+    const role = await store.getRole(projectId, u.uid)
+    if (!role) throw new HttpError(404, '项目不存在，或你不是这个项目的成员')
+    if (!NEED[need].includes(role)) throw new HttpError(403, DENY[need])
+    return role
+  }
+  /** The caller's access to a document; the agent worker (worker token) passes where `worker` is set. */
+  async function onDoc(ctx: Ctx, docId: string, need: Need, opts: { query?: boolean; worker?: boolean } = {}): Promise<{ u: UserCtx | null; role: Role; doc: DocumentRow }> {
+    if (opts.worker && isWorker(ctx.req)) return { u: null, role: 'owner', doc: await docOr404(docId) }
+    const u = await user(ctx, opts.query)
+    const doc = await docOr404(docId)
+    return { u, role: await projectAccess(u, doc.project_id, need), doc }
   }
   async function readyRoom(id: string): Promise<{ doc: DocumentRow; room: Room }> {
     const doc = await docOr404(id)
@@ -467,19 +550,78 @@ export function createApp(store: Store, cfg: AppConfig) {
   on('GET', '/healthz', async () => ({ ok: true }))
   on('GET', '/v1/toolchain', async () => await tex.version())
 
+  on('GET', '/v1/auth/config', async () => ({ dev_login: !!cfg.devLogin, registration: true }))
+
+  on('POST', '/v1/auth/register', async (ctx) => {
+    const body = (await ctx.body()) ?? {}
+    const login = String(body.login ?? '').trim().toLowerCase()
+    const name = String(body.name ?? '').trim()
+    const email = String(body.email ?? '').trim().toLowerCase() || null
+    const password = String(body.password ?? '')
+    if (!LOGIN_RE.test(login)) throw new HttpError(400, '用户名需要 3 到 32 位，以字母或数字开头，只能包含小写字母、数字和 _ . -')
+    if (!name || name.length > 40) throw new HttpError(400, '请填写真实姓名（1 到 40 个字），签字和盖章记录会用到它')
+    if (email && !EMAIL_RE.test(email)) throw new HttpError(400, '邮箱格式不对')
+    if (password.length < 8 || password.length > 200 || !/[a-zA-Z]/.test(password) || !/\d/.test(password)) throw new HttpError(400, '密码至少 8 位，需要同时包含字母和数字')
+    if (password.toLowerCase().includes(login)) throw new HttpError(400, '密码不能包含用户名')
+    const acct = await store.createAccount({ id: rid('u'), login, name, email, password_hash: await hashPassword(password) })
+    if (!acct) throw new HttpError(409, '这个用户名或邮箱已经注册过了')
+    log('account created', { uid: acct.id })
+    return { token: await startSession(acct.id, acct.name), user: { id: acct.id, name: acct.name, login } }
+  })
+
+  on('POST', '/v1/auth/login', async (ctx) => {
+    const body = (await ctx.body()) ?? {}
+    const login = String(body.login ?? '').trim().toLowerCase()
+    const password = String(body.password ?? '')
+    const keys = ['l:' + login, 'ip:' + clientIp(ctx.req)]
+    if (throttled(keys)) throw new HttpError(429, '尝试次数太多，请 15 分钟后再试')
+    const acct = login ? await store.getAccountByLogin(login) : null
+    if (!acct || !(await checkPassword(password, acct.password_hash))) {
+      noteFailure(keys)
+      throw new HttpError(401, '用户名或密码不对')
+    }
+    failures.delete('l:' + login)
+    return { token: await startSession(acct.id, acct.name), user: { id: acct.id, name: acct.name, login: acct.login } }
+  })
+
+  on('POST', '/v1/auth/logout', async (ctx) => {
+    const u = await user(ctx)
+    if (u.sid) {
+      await store.revokeAuthSession(u.sid)
+      authCache.set(u.sid, { ok: false, until: Date.now() + 3600_000 })
+    }
+    return { ok: true }
+  })
+
+  on('POST', '/v1/me/password', async (ctx) => {
+    const u = await user(ctx)
+    const body = (await ctx.body()) ?? {}
+    const acct = await store.getAccount(u.uid)
+    if (!acct?.password_hash || !(await checkPassword(String(body.old ?? ''), acct.password_hash))) throw new HttpError(403, '原密码不对')
+    const pw = String(body.password ?? '')
+    if (pw.length < 8 || !/[a-zA-Z]/.test(pw) || !/\d/.test(pw)) throw new HttpError(400, '新密码至少 8 位，需要同时包含字母和数字')
+    await store.setPassword(u.uid, await hashPassword(pw))
+    return { ok: true }
+  })
+
   on('POST', '/v1/dev/login', async (ctx) => {
+    if (!cfg.devLogin) throw new HttpError(404, 'not found')
     const name = String((await ctx.body())?.name ?? '').trim()
     if (!name || name.length > 40) throw new HttpError(400, '名字需要 1 到 40 个字符')
     const u = await store.upsertUser(name)
     return { token: sign({ typ: 'user', uid: u.id, name: u.name, exp: Date.now() + 30 * 86400_000 }), user: u }
   })
 
-  on('GET', '/v1/me', async (ctx) => await user(ctx))
+  on('GET', '/v1/me', async (ctx) => {
+    const u = await user(ctx)
+    const a = await store.getAccount(u.uid)
+    return { id: u.uid, name: a?.name ?? u.name, login: a?.login ?? null, email: a?.email ?? null, face_enrolled: !!a?.face_embedding, face_enrolled_at: a?.face_enrolled_at ?? null }
+  })
 
   // ---- projects
   on('GET', '/v1/projects', async (ctx) => {
-    await user(ctx)
-    return { projects: await store.listProjects() }
+    const u = await user(ctx)
+    return { projects: await store.listProjects(u.uid) }
   })
 
   on('POST', '/v1/projects', async (ctx) => {
@@ -489,6 +631,7 @@ export function createApp(store: Store, cfg: AppConfig) {
     const t = TEMPLATES[template]
     const title = cleanName(String(body.title ?? '')) || t.project
     const project = await store.createProject({ id: rid('p'), title, owner_id: u.uid })
+    await store.addMember({ project_id: project.id, user_id: u.uid, role: 'owner', added_by: u.uid })
     const document = await createWorkspace(project, await readTemplate(template, t.doc ?? title), u.uid, null, title)
     return { project: await store.getProject(project.id), document }
   })
@@ -500,34 +643,75 @@ export function createApp(store: Store, cfg: AppConfig) {
     const files = await filesFromUpload(filename, bytes)
     const title = cleanName(ctx.query.get('title') ?? '') || titleFrom(filename)
     const project = await store.createProject({ id: rid('p'), title, owner_id: u.uid })
+    await store.addMember({ project_id: project.id, user_id: u.uid, role: 'owner', added_by: u.uid })
     const document = await createWorkspace(project, files, u.uid, { name: filename, bytes }, title)
     return { project: await store.getProject(project.id), document, warnings: files.warnings }
   })
 
   on('GET', '/v1/projects/:projectId', async (ctx) => {
-    await user(ctx)
+    const u = await user(ctx)
     const project = await projectOr404(ctx.params.projectId)
-    return { project, documents: await store.listDocuments(project.id) }
+    const role = await projectAccess(u, project.id, 'view')
+    return { project, role, documents: await store.listDocuments(project.id) }
+  })
+
+  on('GET', '/v1/projects/:projectId/members', async (ctx) => {
+    const u = await user(ctx)
+    await projectAccess(u, ctx.params.projectId, 'view')
+    return { members: await store.listMembers(ctx.params.projectId) }
+  })
+
+  on('POST', '/v1/projects/:projectId/members', async (ctx) => {
+    const u = await user(ctx)
+    await projectAccess(u, ctx.params.projectId, 'own')
+    const body = (await ctx.body()) ?? {}
+    const role = String(body.role ?? 'editor') as Role
+    if (!ROLES.includes(role)) throw new HttpError(400, '角色不对')
+    const who = await store.getAccountByLogin(String(body.login ?? '').trim().toLowerCase())
+    if (!who) throw new HttpError(404, '没有这个用户：请对方先注册，再用用户名或邮箱添加')
+    if (who.id === u.uid && role !== 'owner') throw new HttpError(400, '不能降低自己的权限')
+    const before = await store.getRole(ctx.params.projectId, who.id)
+    await store.addMember({ project_id: ctx.params.projectId, user_id: who.id, role, added_by: u.uid })
+    if (before && before !== role) await closeSessionsOf(ctx.params.projectId, who.id)
+    return { members: await store.listMembers(ctx.params.projectId) }
+  })
+
+  /** Close a member's open editing sessions, so a removed or downgraded member reconnects with the new rights. */
+  async function closeSessionsOf(projectId: string, uid: string) {
+    for (const d of await store.listDocuments(projectId)) {
+      const ids = (await store.listSessions(d.id)).filter((x) => x.kind === 'human' && x.user_id === uid && !x.revoked_at).map((x) => x.id)
+      if (ids.length) await revoke(await rooms.get(d.id), ids)
+    }
+  }
+
+  on('POST', '/v1/projects/:projectId/members/remove', async (ctx) => {
+    const u = await user(ctx)
+    await projectAccess(u, ctx.params.projectId, 'own')
+    const uid = String((await ctx.body())?.user_id ?? '')
+    if (uid === u.uid) throw new HttpError(400, '不能把自己移出项目')
+    await store.removeMember(ctx.params.projectId, uid)
+    await closeSessionsOf(ctx.params.projectId, uid)
+    return { members: await store.listMembers(ctx.params.projectId) }
   })
 
   // ---- documents (LaTeX workspaces)
   on('GET', '/v1/docs/:docId', async (ctx) => {
-    await userOrWorker(ctx)
-    const document = await docOr404(ctx.params.docId)
+    const { doc: document, role } = await onDoc(ctx, ctx.params.docId, 'view', { worker: true })
     const room = await rooms.get(document.id)
     const main = document.state === 'ready' ? mainFile(room.doc) : null
-    return { document, project: await store.getProject(document.project_id), status: room.status(), main: main && { id: main.id, path: main.path } }
+    return { document, role, project: await store.getProject(document.project_id), status: room.status(), main: main && { id: main.id, path: main.path } }
   })
 
   on('POST', '/v1/docs/:docId/sessions', async (ctx) => {
-    const u = await user(ctx)
+    const { u, role } = await onDoc(ctx, ctx.params.docId, 'view')
     const { doc } = await readyRoom(ctx.params.docId)
-    const s = await newSession(doc.id, 'human', u.uid)
-    return { session_id: s.id, auth: roomAuth(s.id), document_id: doc.id, room_path: '/v1/rooms' }
+    const readonly = !NEED.edit.includes(role)
+    const s = await store.createSession({ id: rid('s'), doc_id: doc.id, kind: 'human', user_id: u!.uid, task_id: null, op_id: null, readonly })
+    return { session_id: s.id, auth: roomAuth(s.id), document_id: doc.id, room_path: '/v1/rooms', readonly, role }
   })
 
   on('GET', '/v1/docs/:docId/files', async (ctx) => {
-    await userOrWorker(ctx)
+    await onDoc(ctx, ctx.params.docId, 'view', { worker: true })
     const { room } = await readyRoom(ctx.params.docId)
     const withContent = ctx.query.get('content') === '1'
     const withRuns = ctx.query.get('runs') === '1'
@@ -546,7 +730,7 @@ export function createApp(store: Store, cfg: AppConfig) {
   })
 
   on('GET', '/v1/docs/:docId/files/:fileId/raw', async (ctx): Promise<BytesReply | FileReply> => {
-    await user(ctx, true)
+    await onDoc(ctx, ctx.params.docId, 'view', { query: true })
     const { room } = await readyRoom(ctx.params.docId)
     const e = fileById(room.doc, ctx.params.fileId)
     if (!e) throw new HttpError(404, '文件不存在')
@@ -558,7 +742,7 @@ export function createApp(store: Store, cfg: AppConfig) {
 
   /** Upload a file into the workspace (images, .bib, ...). Text files become editable text. */
   on('POST', '/v1/docs/:docId/files', async (ctx) => {
-    const u = await user(ctx)
+    const u = (await onDoc(ctx, ctx.params.docId, 'edit')).u!
     const { room } = await readyRoom(ctx.params.docId)
     const p = normalizePath(ctx.query.get('path') ?? '')
     if (!p) throw new HttpError(400, '文件路径不合法')
@@ -584,7 +768,7 @@ export function createApp(store: Store, cfg: AppConfig) {
   })
 
   on('POST', '/v1/docs/:docId/settings', async (ctx) => {
-    const u = await user(ctx)
+    const u = (await onDoc(ctx, ctx.params.docId, 'edit')).u!
     const { room } = await readyRoom(ctx.params.docId)
     const body = (await ctx.body()) ?? {}
     const compiler = body.compiler as Compiler | undefined
@@ -599,13 +783,13 @@ export function createApp(store: Store, cfg: AppConfig) {
   })
 
   on('GET', '/v1/docs/:docId/outline', async (ctx) => {
-    await userOrWorker(ctx)
+    await onDoc(ctx, ctx.params.docId, 'view', { worker: true })
     const { room } = await readyRoom(ctx.params.docId)
     return { revision: room.seq, outline: outline(room.doc) }
   })
 
   on('GET', '/v1/docs/:docId/actors', async (ctx) => {
-    await userOrWorker(ctx)
+    await onDoc(ctx, ctx.params.docId, 'view', { worker: true })
     const { room, doc } = await readyRoom(ctx.params.docId)
     const chars = charsByClient(room.doc)
     const actors = (await store.listActors(doc.id)).map((a) => ({ ...a, chars: chars.get(a.client_id) ?? 0 }))
@@ -613,41 +797,37 @@ export function createApp(store: Store, cfg: AppConfig) {
   })
 
   on('GET', '/v1/docs/:docId/history', async (ctx) => {
-    await user(ctx)
-    const doc = await docOr404(ctx.params.docId)
+    const { doc } = await onDoc(ctx, ctx.params.docId, 'view')
     return { history: await store.history(doc.id) }
   })
 
   on('GET', '/v1/docs/:docId/activity', async (ctx) => {
-    await userOrWorker(ctx)
+    await onDoc(ctx, ctx.params.docId, 'view', { worker: true })
     const { room } = await readyRoom(ctx.params.docId)
     return { files: room.activity() }
   })
 
   // ---- compile and exports
   on('POST', '/v1/docs/:docId/compile', async (ctx) => {
-    await user(ctx)
+    await onDoc(ctx, ctx.params.docId, 'view')
     const { doc, room } = await readyRoom(ctx.params.docId)
     const res = await tex.compile(doc.id, snapshot(room.doc), blobs)
     return { compile: compileView(doc.id, res), revision: room.seq }
   })
 
   on('GET', '/v1/docs/:docId/compile', async (ctx) => {
-    await user(ctx)
-    const doc = await docOr404(ctx.params.docId)
+    const { doc } = await onDoc(ctx, ctx.params.docId, 'view')
     return { compile: compileView(doc.id, tex.lastResult(doc.id)) }
   })
 
   on('GET', '/v1/docs/:docId/compile/log', async (ctx): Promise<BytesReply> => {
-    await user(ctx, true)
-    const doc = await docOr404(ctx.params.docId)
+    const { doc } = await onDoc(ctx, ctx.params.docId, 'view', { query: true })
     const r = tex.lastResult(doc.id)
     return { __bytes: { data: Buffer.from(r?.log ?? ''), name: 'output.log', type: 'text/plain; charset=utf-8', inline: true } }
   })
 
   on('GET', '/v1/docs/:docId/pdf/:hash', async (ctx): Promise<FileReply> => {
-    await user(ctx, true)
-    const doc = await docOr404(ctx.params.docId)
+    const { doc } = await onDoc(ctx, ctx.params.docId, 'view', { query: true })
     const r = tex.lastResult(doc.id)
     const want = path.join(cfg.dataDir, 'pdf', doc.id, ctx.params.hash.replace(/[^0-9a-z]/gi, '') + '.pdf')
     const file = r?.pdf === want || existsSync(want) ? want : null
@@ -656,7 +836,7 @@ export function createApp(store: Store, cfg: AppConfig) {
   })
 
   on('GET', '/v1/docs/:docId/export/pdf', async (ctx): Promise<FileReply> => {
-    await user(ctx, true)
+    await onDoc(ctx, ctx.params.docId, 'view', { query: true })
     const { doc, room } = await readyRoom(ctx.params.docId)
     const r = await tex.compile(doc.id, snapshot(room.doc), blobs)
     if (!r.pdf) throw new HttpError(422, '编译没有生成 PDF：' + (r.issues.find((i) => i.level === 'error')?.message ?? ''))
@@ -664,7 +844,7 @@ export function createApp(store: Store, cfg: AppConfig) {
   })
 
   on('GET', '/v1/docs/:docId/export/docx', async (ctx): Promise<FileReply> => {
-    await user(ctx, true)
+    await onDoc(ctx, ctx.params.docId, 'view', { query: true })
     const { doc, room } = await readyRoom(ctx.params.docId)
     return withLock('docx:' + doc.id, async () => {
       const ref = await sourceFile(doc)
@@ -678,7 +858,7 @@ export function createApp(store: Store, cfg: AppConfig) {
   })
 
   on('GET', '/v1/docs/:docId/export/zip', async (ctx): Promise<BytesReply> => {
-    await user(ctx, true)
+    await onDoc(ctx, ctx.params.docId, 'view', { query: true })
     const { doc, room } = await readyRoom(ctx.params.docId)
     const snap = snapshot(room.doc)
     const files: Record<string, Uint8Array> = {}
@@ -688,8 +868,7 @@ export function createApp(store: Store, cfg: AppConfig) {
   })
 
   on('GET', '/v1/docs/:docId/source', async (ctx): Promise<FileReply> => {
-    await user(ctx, true)
-    const doc = await docOr404(ctx.params.docId)
+    const { doc } = await onDoc(ctx, ctx.params.docId, 'view', { query: true })
     const f = await sourceFile(doc)
     if (!f || !doc.source_name) throw new HttpError(404, '这个项目没有导入原件')
     const ext = path.extname(doc.source_name)
@@ -698,7 +877,7 @@ export function createApp(store: Store, cfg: AppConfig) {
 
   // ---- tasks
   on('GET', '/v1/docs/:docId/tasks', async (ctx) => {
-    await user(ctx)
+    await onDoc(ctx, ctx.params.docId, 'view')
     return { tasks: await store.listTasks(ctx.params.docId) }
   })
 
@@ -718,7 +897,7 @@ export function createApp(store: Store, cfg: AppConfig) {
   }
 
   on('POST', '/v1/docs/:docId/tasks', async (ctx) => {
-    const u = await user(ctx)
+    const u = (await onDoc(ctx, ctx.params.docId, 'edit')).u!
     const { doc } = await readyRoom(ctx.params.docId)
     const body = (await ctx.body()) ?? {}
     const kind = String(body.kind ?? 'replace_term')
@@ -726,24 +905,115 @@ export function createApp(store: Store, cfg: AppConfig) {
     return { task: await createReplaceTask(doc.id, u.uid, String(body.find ?? ''), String(body.replace ?? '')) }
   })
 
-  // ---- signatures: spots found in the source, signing writes the image in as the signer
+  // ---- faces: enrol once, then every signature, seal and withdrawal needs a fresh match
+  const evidenceDir = path.join(cfg.dataDir, 'evidence')
+  const sha256 = (b: Buffer | string) => createHash('sha256').update(b).digest('hex')
+  function photoBytes(dataUrl: unknown): { img: Buffer; ext: string } {
+    const m = /^data:image\/(jpeg|png);base64,([A-Za-z0-9+/=]+)$/.exec(String(dataUrl ?? ''))
+    if (!m) throw new HttpError(400, '需要一张摄像头拍的照片（JPEG 或 PNG）')
+    const img = Buffer.from(m[2], 'base64')
+    const jpeg = img[0] === 0xff && img[1] === 0xd8
+    const png = img.length > 8 && img.readUInt32BE(0) === 0x89504e47
+    if (img.length < 1000 || img.length > 6 * 1024 * 1024 || !(jpeg || png)) throw new HttpError(400, '照片无效或太大（最大 6 MB）')
+    return { img, ext: jpeg ? '.jpg' : '.png' }
+  }
+  async function verifyFace(uid: string, photo: unknown) {
+    if (!cfg.face) throw new HttpError(503, '人脸核验服务没有配置，暂时不能签字盖章')
+    const acct = await store.getAccount(uid)
+    if (!acct?.face_embedding?.length) throw new HttpError(412, '请先登记本人人脸（右上角头像 → 人脸登记）：签字、盖章都需要刷脸确认本人')
+    const { img, ext } = photoBytes(photo)
+    const c = checkPhoto(await cfg.face.analyze(img))
+    if (!c.ok) throw new HttpError(422, c.reason!)
+    const score = Math.round(cosine(c.analysis.embedding!, acct.face_embedding) * 1000) / 1000
+    if (score < MATCH_THRESHOLD) {
+      log('face mismatch', { uid, score })
+      throw new HttpError(403, `人脸与登记的本人不一致（相似度 ${score.toFixed(2)}，需要 ${MATCH_THRESHOLD} 以上），不能签署`)
+    }
+    return { acct, score, img, ext, sha: sha256(img) }
+  }
+
+  on('POST', '/v1/me/face', async (ctx) => {
+    const u = await user(ctx)
+    const body = (await ctx.body()) ?? {}
+    if (body.consent !== true) throw new HttpError(400, '登记人脸需要你明确同意')
+    if (!cfg.face) throw new HttpError(503, '人脸核验服务没有配置')
+    const { img, ext } = photoBytes(body.photo)
+    const c = checkPhoto(await cfg.face.analyze(img))
+    if (!c.ok) throw new HttpError(422, c.reason!)
+    const dir = path.join(evidenceDir, 'faces', u.uid)
+    await mkdir(dir, { recursive: true })
+    const file = path.join(dir, rid('f') + ext)
+    await writeFile(file, img)
+    await store.setFace(u.uid, { embedding: c.analysis.embedding!, photo: file })
+    log('face enrolled', { uid: u.uid })
+    const a = await store.getAccount(u.uid)
+    return { face_enrolled: true, face_enrolled_at: a?.face_enrolled_at ?? new Date().toISOString() }
+  })
+
+  on('GET', '/v1/me/face/photo', async (ctx): Promise<FileReply> => {
+    const u = await user(ctx, true)
+    const a = await store.getAccount(u.uid)
+    if (!a?.face_photo) throw new HttpError(404, '还没有登记人脸')
+    return { __file: { path: a.face_photo, name: 'face' + path.extname(a.face_photo), type: a.face_photo.endsWith('.png') ? 'image/png' : 'image/jpeg', inline: true } }
+  })
+
+  // ---- signing evidence: an append-only, hash-chained log per document
+  const EVIDENCE_FIELDS = ['id', 'doc_id', 'event', 'ref_id', 'user_id', 'user_name', 'user_login', 'spot_id', 'label', 'kind', 'path', 'sha256', 'photo_sha256', 'face_score', 'doc_sha256', 'revision', 'signed_at', 'ip', 'user_agent', 'prev_hash'] as const
+  const recordHash = (r: Record<string, unknown>) => sha256(JSON.stringify(EVIDENCE_FIELDS.map((k) => r[k] ?? null)))
+  const genesis = (docId: string) => 'genesis:' + docId
+  function verifyChain(docId: string, rows: SignatureRow[]) {
+    let prev = genesis(docId)
+    for (let i = 0; i < rows.length; i++) {
+      if (rows[i].prev_hash !== prev || recordHash(rows[i] as any) !== rows[i].record_hash) return { ok: false, length: rows.length, broken_at: i, broken_id: rows[i].id }
+      prev = rows[i].record_hash
+    }
+    return { ok: true, length: rows.length, head: prev }
+  }
+  const chainLocks = new Map<string, Promise<unknown>>()
+  function appendEvidence(docId: string, ev: Omit<SignatureRow, 'prev_hash' | 'record_hash' | 'created_at' | 'removed_at'>) {
+    const run = async () => {
+      const rows = await store.listSignatures(docId)
+      const prev_hash = rows.length ? rows[rows.length - 1].record_hash : genesis(docId)
+      const full = { ...ev, prev_hash }
+      return store.addSignature({ ...full, record_hash: recordHash(full as any) })
+    }
+    const next = (chainLocks.get(docId) ?? Promise.resolve()).then(run, run)
+    chainLocks.set(docId, next.catch(() => {}))
+    return next
+  }
+  const docSha = (room: Room) => sha256(JSON.stringify(snapshot(room.doc)))
+  const TZ = process.env.INKTRACE_TZ || 'Asia/Shanghai'
+  function stamp(d: Date) {
+    const parts = Object.fromEntries(
+      new Intl.DateTimeFormat('en-CA', { timeZone: TZ, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false, timeZoneName: 'shortOffset' })
+        .formatToParts(d)
+        .map((p) => [p.type, p.value]),
+    )
+    return `${parts.year}-${parts.month}-${parts.day} ${parts.hour === '24' ? '00' : parts.hour}:${parts.minute}:${parts.second} ${parts.timeZoneName.replace('GMT', 'UTC')}`
+  }
+  const publicRecord = ({ photo_path: _p, ...r }: SignatureRow) => ({ ...r, has_photo: !!_p, signed_at_local: stamp(new Date(r.signed_at || r.created_at)) })
+
   async function signatureView(docId: string, room: Room) {
     const records = await store.listSignatures(docId)
+    const active = records.filter((r) => r.event === 'sign' && !r.removed_at)
     const spots = findSignSpots(room.doc).map((s) => {
-      const rec = s.image ? [...records].reverse().find((r) => r.path === s.image && !r.removed_at) : null
-      return { ...s, signer: rec ? { name: rec.user_name, user_id: rec.user_id, at: rec.created_at, id: rec.id } : null }
+      const rec = s.image ? [...active].reverse().find((r) => r.path === s.image) : null
+      return {
+        ...s,
+        signer: rec ? { name: rec.user_name, login: rec.user_login, user_id: rec.user_id, at: rec.signed_at, at_local: stamp(new Date(rec.signed_at)), id: rec.id, face_score: rec.face_score } : null,
+      }
     })
-    return { spots, records }
+    return { spots, records: records.map(publicRecord), chain: verifyChain(docId, records), tz: TZ }
   }
 
   on('GET', '/v1/docs/:docId/signatures', async (ctx) => {
-    await user(ctx)
+    await onDoc(ctx, ctx.params.docId, 'view')
     const { doc, room } = await readyRoom(ctx.params.docId)
     return await signatureView(doc.id, room)
   })
 
   on('POST', '/v1/docs/:docId/sign', async (ctx) => {
-    const u = await user(ctx)
+    const u = (await onDoc(ctx, ctx.params.docId, 'sign')).u!
     const { doc, room } = await readyRoom(ctx.params.docId)
     const body = (await ctx.body()) ?? {}
     const m = /^data:image\/png;base64,([A-Za-z0-9+/=]+)$/.exec(String(body.image ?? ''))
@@ -755,9 +1025,13 @@ export function createApp(store: Store, cfg: AppConfig) {
     if (!spot) throw new HttpError(404, '没有找到这个签字位置，文档可能刚被修改，请刷新后再试')
     if (spot.signed) throw new HttpError(409, '这里已经签过了')
     if (spot.kind === 'date') throw new HttpError(400, '日期会在签字时自动填写')
+    // the person, not the session, signs: a fresh face match against the enrolled face
+    const face = await verifyFace(u.uid, body.photo)
     const blob = await blobs.put(png)
     const sigId = rid('g')
-    const path = `signatures/${sigId}.png`
+    const path_ = `signatures/${sigId}.png`
+    const signedAt = new Date()
+    const caption = latexEscape(`${face.acct.name} ${stamp(signedAt)} #${sigId.slice(1, 9)}`)
     let dated = false
     await writeOnce(room, 'human', u.uid, null, (d) => {
       const spots = findSignSpots(d)
@@ -768,12 +1042,12 @@ export function createApp(store: Store, cfg: AppConfig) {
       const date = spots.find((s) => s.fileId === cur.fileId && s.kind === 'date' && s.labelStart > cur.labelStart && s.line - cur.line <= 3)
       if (date) {
         text.delete(date.blankStart, date.blankEnd - date.blankStart)
-        text.insert(date.blankStart, signDate(new Date(), hasCJK(text.toString())))
+        text.insert(date.blankStart, signDate(signedAt, hasCJK(text.toString()), TZ))
         dated = true
       }
       text.delete(cur.blankStart, cur.blankEnd - cur.blankStart)
-      text.insert(cur.blankStart, cur.kind === 'seal' ? `\\InkSeal{${path}}` : `\\InkSigned{${path}}`)
-      createBlobFile(d, path, { sha256: blob.sha256, bytes: blob.bytes, mime: 'image/png' })
+      text.insert(cur.blankStart, cur.kind === 'seal' ? `\\InkStamp{${path_}}{${caption}}` : `\\InkSign{${path_}}{${caption}}`)
+      createBlobFile(d, path_, { sha256: blob.sha256, bytes: blob.bytes, mime: 'image/png' })
       const main = mainFile(d)?.text
       if (main) {
         const src = main.toString()
@@ -782,37 +1056,92 @@ export function createApp(store: Store, cfg: AppConfig) {
         if (missing.length && at >= 0) main.insert(at, missing.join('\n') + '\n')
       }
     })
-    await store.addSignature({ id: sigId, doc_id: doc.id, user_id: u.uid, spot_id: spotId, label: spot.label, kind: spot.kind, path, sha256: blob.sha256, revision: room.seq })
+    const dir = path.join(evidenceDir, 'signings', doc.id)
+    await mkdir(dir, { recursive: true })
+    const photoPath = path.join(dir, sigId + face.ext)
+    await writeFile(photoPath, face.img)
+    await appendEvidence(doc.id, {
+      id: sigId, doc_id: doc.id, event: 'sign', ref_id: null, user_id: u.uid, user_name: face.acct.name, user_login: face.acct.login,
+      spot_id: spotId, label: spot.label, kind: spot.kind, path: path_, sha256: blob.sha256, photo_sha256: face.sha, photo_path: photoPath,
+      face_score: face.score, doc_sha256: docSha(room), revision: room.seq, signed_at: signedAt.toISOString(),
+      ip: clientIp(ctx.req), user_agent: String(ctx.req.headers['user-agent'] ?? '').slice(0, 300),
+    })
+    log('signed', { docId: doc.id, sigId, uid: u.uid, kind: spot.kind, score: face.score })
     await store.touchProject(doc.project_id)
     return { ...(await signatureView(doc.id, room)), signed: spotId, dated }
   })
 
   on('POST', '/v1/docs/:docId/unsign', async (ctx) => {
-    const u = await user(ctx)
+    const { u: who, role } = await onDoc(ctx, ctx.params.docId, 'sign')
+    const u = who!
     const { doc, room } = await readyRoom(ctx.params.docId)
-    const spotId = String((await ctx.body())?.spot_id ?? '')
+    const body = (await ctx.body()) ?? {}
+    const spotId = String(body.spot_id ?? '')
     const spot = findSignSpots(room.doc).find((s) => s.id === spotId)
     if (!spot?.signed) throw new HttpError(404, '这个位置没有签名')
+    const rec = [...(await store.listSignatures(doc.id))].reverse().find((r) => r.event === 'sign' && !r.removed_at && r.path === spot.image)
+    if (rec && rec.user_id !== u.uid && role !== 'owner') throw new HttpError(403, `只能撤销自己的签名；这是 ${rec.user_name ?? '别人'} 签的，需要本人或项目所有者撤销`)
+    const face = await verifyFace(u.uid, body.photo)
     await writeOnce(room, 'human', u.uid, null, (d) => {
       const cur = findSignSpots(d).find((s) => s.id === spotId)
       if (!cur?.signed) throw new HttpError(409, '这个位置刚被修改，请刷新后再试')
       const text = fileById(d, cur.fileId)!.text!
+      // the date this signature filled in goes back to a blank as well (the next date line within 3 lines)
+      const src = text.toString()
+      const lineEnd = (from: number, n: number) => {
+        let i = from
+        for (let k = 0; k < n && i >= 0; k++) i = src.indexOf('\n', i + 1)
+        return i < 0 ? src.length : i
+      }
+      const after = src.slice(cur.blankEnd, lineEnd(cur.blankEnd, 4))
+      const dm = /(?:日期|date)[^：:\n]{0,8}[：:][ \t]*(\d{4}年\d{1,2}月\d{1,2}日|\d{4}-\d{2}-\d{2})/i.exec(after)
+      if (dm) {
+        const at = cur.blankEnd + dm.index + dm[0].length - dm[1].length
+        text.delete(at, dm[1].length)
+        text.insert(at, '\\underline{\\hspace{4cm}}')
+      }
       text.delete(cur.blankStart, cur.blankEnd - cur.blankStart)
       text.insert(cur.blankStart, '\\underline{\\hspace{4cm}}')
     })
-    for (const r of await store.listSignatures(doc.id)) if (r.path === spot.image && !r.removed_at) await store.markSignatureRemoved(r.id)
+    const evId = rid('g')
+    const dir = path.join(evidenceDir, 'signings', doc.id)
+    await mkdir(dir, { recursive: true })
+    const photoPath = path.join(dir, evId + face.ext)
+    await writeFile(photoPath, face.img)
+    await appendEvidence(doc.id, {
+      id: evId, doc_id: doc.id, event: 'revoke', ref_id: rec?.id ?? null, user_id: u.uid, user_name: face.acct.name, user_login: face.acct.login,
+      spot_id: spotId, label: spot.label, kind: spot.kind, path: spot.image ?? '', sha256: rec?.sha256 ?? '', photo_sha256: face.sha, photo_path: photoPath,
+      face_score: face.score, doc_sha256: docSha(room), revision: room.seq, signed_at: new Date().toISOString(),
+      ip: clientIp(ctx.req), user_agent: String(ctx.req.headers['user-agent'] ?? '').slice(0, 300),
+    })
+    if (rec) await store.markSignatureRemoved(rec.id)
     return await signatureView(doc.id, room)
+  })
+
+  on('GET', '/v1/docs/:docId/evidence', async (ctx) => {
+    const { doc } = await onDoc(ctx, ctx.params.docId, 'view', { query: true })
+    const records = await store.listSignatures(doc.id)
+    const project = await store.getProject(doc.project_id)
+    return { document: { id: doc.id, title: doc.title, project: project?.title ?? null }, generated_at: new Date().toISOString(), tz: TZ, chain: verifyChain(doc.id, records), records: records.map(publicRecord), hash_fields: EVIDENCE_FIELDS }
+  })
+
+  on('GET', '/v1/docs/:docId/evidence/:sigId/photo', async (ctx): Promise<FileReply> => {
+    const { u, role } = await onDoc(ctx, ctx.params.docId, 'view', { query: true })
+    const rec = (await store.listSignatures(ctx.params.docId)).find((r) => r.id === ctx.params.sigId)
+    if (!rec?.photo_path) throw new HttpError(404, '没有这张核验照片')
+    // biometric evidence: only the person in it and the project owner
+    if (rec.user_id !== u!.uid && role !== 'owner') throw new HttpError(403, '核验照片只有本人和项目所有者可以查看')
+    return { __file: { path: rec.photo_path, name: rec.id + path.extname(rec.photo_path), type: rec.photo_path.endsWith('.png') ? 'image/png' : 'image/jpeg', inline: true } }
   })
 
   // ---- agent conversation (shared by everyone in the project)
   on('GET', '/v1/docs/:docId/chat', async (ctx) => {
-    await user(ctx)
-    const doc = await docOr404(ctx.params.docId)
+    const { doc } = await onDoc(ctx, ctx.params.docId, 'view')
     return { messages: await store.listChat(doc.id) }
   })
 
   on('POST', '/v1/docs/:docId/chat', async (ctx) => {
-    const u = await user(ctx)
+    const u = (await onDoc(ctx, ctx.params.docId, 'edit')).u!
     const { doc } = await readyRoom(ctx.params.docId)
     const text = String((await ctx.body())?.text ?? '').trim()
     if (!text || text.length > 2000) throw new HttpError(400, '消息需要 1 到 2000 个字符')
@@ -849,6 +1178,8 @@ export function createApp(store: Store, cfg: AppConfig) {
             t.id,
           )
         }
+      } else if (intent.kind === 'sign') {
+        reply = await say('签字和盖章不能由 agent 代办：必须由本人在“签署”里刷脸确认后亲自签。我做的每一处修改也都记在指派我的人名下。')
       } else {
         reply = await say(
           '我现在还没有接入语言模型，能做的是：在整个项目里查找替换（逐处修改，可以随时停止或撤回）。可以这样说：\n· 把“方法”替换为“分析框架”\n· agent → 智能体\n· 停止\n· 撤回',
@@ -861,13 +1192,14 @@ export function createApp(store: Store, cfg: AppConfig) {
   })
 
   on('POST', '/v1/tasks/:taskId/stop', async (ctx) => {
-    await user(ctx)
-    return { task: await stopTask(await taskOr404(ctx.params.taskId)) }
+    const t = await taskOr404(ctx.params.taskId)
+    await onDoc(ctx, t.doc_id, 'edit')
+    return { task: await stopTask(t) }
   })
 
   on('POST', '/v1/tasks/:taskId/revert', async (ctx) => {
-    const u = await user(ctx)
     const id = ctx.params.taskId
+    const u = (await onDoc(ctx, (await taskOr404(id)).doc_id, 'edit')).u!
     return withLock('task:' + id, async () => {
       let t = await taskOr404(id)
       if (t.reverted_at) return { task: t, report: t.revert_report, already: true }
@@ -880,13 +1212,15 @@ export function createApp(store: Store, cfg: AppConfig) {
   })
 
   on('GET', '/v1/docs/:docId/receipts', async (ctx) => {
-    await userOrWorker(ctx)
+    await onDoc(ctx, ctx.params.docId, 'view', { worker: true })
     return { receipts: await store.listReceipts(ctx.params.docId, ctx.query.get('task') ?? undefined) }
   })
 
   on('POST', '/v1/ops/:opId/revert', async (ctx) => {
-    const u = await user(ctx)
     const opId = decodeURIComponent(ctx.params.opId)
+    const rc = await store.getReceipt(opId)
+    if (!rc) throw new HttpError(404, '没有找到这项已应用的修改')
+    const u = (await onDoc(ctx, rc.doc_id, 'edit')).u!
     return withLock('op:' + opId, async () => {
       const r = await store.getReceipt(opId)
       if (!r || r.status !== 'applied' || !r.session_id) throw new HttpError(404, '没有找到这项已应用的修改')
@@ -1142,6 +1476,10 @@ export function createApp(store: Store, cfg: AppConfig) {
     tex,
     blobs,
     sign,
+    setFace(f: FaceVerifier | null) {
+      cfg.face = f
+    },
+    hasFace: () => !!cfg.face,
     async close() {
       for (const c of wss.clients) c.terminate()
       await new Promise<void>((r) => server.close(() => r()))

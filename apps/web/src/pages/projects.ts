@@ -1,4 +1,5 @@
 import { api, auth, uploadFile, withToken, ApiError } from '../api'
+import { accountButton } from '../account'
 import { ago, esc, icon, initials, modal, toast, toggleMenu, userColor } from '../ui'
 
 interface Project {
@@ -8,11 +9,13 @@ interface Project {
   owner_name: string | null
   documents: number
   main_doc_id: string | null
+  role: 'owner' | 'editor' | 'signer' | 'viewer' | null
   updated_at: string
   created_at: string
 }
 
 type Filter = 'all' | 'mine' | 'shared'
+export const ROLE_LABEL: Record<string, string> = { owner: '所有者', editor: '编辑', signer: '签署人', viewer: '查看' }
 
 export async function renderProjects(app: HTMLElement, go: (path: string) => void) {
   const me = auth.user!
@@ -40,7 +43,7 @@ export async function renderProjects(app: HTMLElement, go: (path: string) => voi
         <button data-filter="shared">${icon('users')}与我共享</button>
       </nav>
       <div class="spacer"></div>
-      <div class="me"><span class="avatar" style="--c:${userColor(me.id)};border-color:var(--top)">${esc(initials(me.name))}</span><strong>${esc(me.name)}</strong><span class="spacer" style="flex:1"></span><button class="btn ghost sm" id="logout" title="退出" style="color:var(--top-mute)">${icon('logout')}</button></div>
+      <div class="me" id="me"></div>
     </aside>
     <main class="dash-main">
       <div class="dash-head">
@@ -48,7 +51,7 @@ export async function renderProjects(app: HTMLElement, go: (path: string) => voi
         <label class="search"><span class="sr">搜索项目</span>${icon('search')}<input class="field" id="q" placeholder="搜索项目…"></label>
       </div>
       <div class="table-wrap"><table class="projects">
-        <thead><tr><th>标题</th><th>所有者</th><th>最近修改</th><th>文档</th><th style="text-align:right">操作</th></tr></thead>
+        <thead><tr><th>标题</th><th>所有者</th><th>我的角色</th><th>最近修改</th><th style="text-align:right">操作</th></tr></thead>
         <tbody id="rows"><tr><td colspan="5" class="muted">加载中…</td></tr></tbody>
       </table></div>
       <input type="file" id="file" accept=".docx,.zip,.tex,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/zip" hidden>
@@ -58,8 +61,8 @@ export async function renderProjects(app: HTMLElement, go: (path: string) => voi
   const rows = app.querySelector<HTMLElement>('#rows')!
   const render = () => {
     const visible = projects.filter((p) => {
-      if (filter === 'mine' && p.owner_id !== me.id) return false
-      if (filter === 'shared' && p.owner_id === me.id) return false
+      if (filter === 'mine' && p.role !== 'owner') return false
+      if (filter === 'shared' && p.role === 'owner') return false
       return !query || p.title.toLowerCase().includes(query.toLowerCase())
     })
     app.querySelector('#title')!.textContent = { all: '所有项目', mine: '我创建的', shared: '与我共享' }[filter]
@@ -76,8 +79,8 @@ export async function renderProjects(app: HTMLElement, go: (path: string) => voi
         return `<tr>
           <td><a class="title" href="/project/${esc(p.id)}" data-go="/project/${esc(p.id)}">${esc(p.title)}</a></td>
           <td>${esc(owner)}</td>
+          <td><span class="chip role-${esc(p.role ?? '')}">${esc(ROLE_LABEL[p.role ?? ''] ?? '—')}</span></td>
           <td class="muted" title="${esc(new Date(p.updated_at).toLocaleString())}">${esc(ago(p.updated_at))}</td>
-          <td class="muted num">${p.documents}</td>
           <td><div class="row-actions">
             ${doc ? `<a class="btn ghost sm" href="${esc(withToken(`/v1/docs/${doc}/export/pdf`))}" download title="下载 PDF">PDF</a>
             <a class="btn ghost sm" href="${esc(withToken(`/v1/docs/${doc}/export/docx`))}" download title="下载 Word（由 LaTeX 转换）">DOCX</a>
@@ -195,10 +198,7 @@ export async function renderProjects(app: HTMLElement, go: (path: string) => voi
     e.stopPropagation()
     toggleMenu(app.querySelector<HTMLElement>('#new-menu')!)
   })
-  app.querySelector('#logout')!.addEventListener('click', () => {
-    auth.clear()
-    go('/')
-  })
+  accountButton(app.querySelector<HTMLElement>('#me')!, go)
   app.querySelector<HTMLInputElement>('#q')!.addEventListener('input', (e) => {
     query = (e.target as HTMLInputElement).value
     render()

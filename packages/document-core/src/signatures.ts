@@ -4,8 +4,9 @@
  * A spot is a label that names a signature ("甲方（盖章）：", "法定代表人
  * （签字）：", "Signature:") followed by a blank: underscores, \underline
  * {\hspace{..}}, \rule, \hrulefill, or nothing at the end of the line.
- * Signing replaces the blank with \InkSigned{<image>} (a seal: \InkSeal{<image>},
- * stamped over the line); a date blank right
+ * Signing replaces the blank with \InkSign{<image>}{<caption>} (a seal:
+ * \InkStamp{..}{..}, stamped over the line). The caption prints who signed,
+ * when, and the evidence record id under the mark; a date blank right
  * after a signature is filled with the signing date.
  */
 import type * as Y from 'yjs'
@@ -42,7 +43,7 @@ const LABEL = new RegExp(
 )
 // one blank piece; a blank is one or more pieces
 const PIECE =
-  /^(?:[ \t~]+|\\quad|\\qquad|\\hfill|\\hrulefill|\\dotfill|\\hspace\*?\{[^{}]*\}|\\(?:underline|uline|ul)\{(?:[^{}]|\{[^{}]*\})*\}|\\rule(?:\[[^\]]*\])?\{[^{}]*\}\{[^{}]*\}|\\makebox(?:\[[^\]]*\]){0,2}\{[^{}]*\}|\\_|_+|＿+|\\Ink(?:Signed|Seal)\{[^{}]*\})/
+  /^(?:[ \t~]+|\\quad|\\qquad|\\hfill|\\hrulefill|\\dotfill|\\hspace\*?\{[^{}]*\}|\\(?:underline|uline|ul)\{(?:[^{}]|\{[^{}]*\})*\}|\\rule(?:\[[^\]]*\])?\{[^{}]*\}\{[^{}]*\}|\\makebox(?:\[[^\]]*\]){0,2}\{[^{}]*\}|\\_|_+|＿+|\\Ink(?:Signed|Seal|Sign|Stamp)\{[^{}]*\}(?:\{[^{}]*\})?)/
 
 export const SIGNED_MACRO = '\\InkSigned'
 
@@ -59,7 +60,7 @@ function blankAfter(text: string, at: number): number {
 }
 
 function hasBlankMark(s: string): boolean {
-  return /_|＿|\\(?:underline|uline|ul|rule|hrulefill|dotfill|makebox|InkSigned|InkSeal)\b|\\hspace/.test(s)
+  return /_|＿|\\(?:underline|uline|ul|rule|hrulefill|dotfill|makebox|InkSigned|InkSeal|InkSign|InkStamp)\b|\\hspace/.test(s)
 }
 
 export function findSignSpots(doc: Y.Doc): SignSpot[] {
@@ -107,7 +108,7 @@ export function findSignSpots(doc: Y.Doc): SignSpot[] {
       const label = src.slice(labelStart, labelEnd).replace(/[：:]\s*$/, '').trim()
       const n = (seen.get(label) ?? 0) + 1
       seen.set(label, n)
-      const img = /\\Ink(?:Signed|Seal)\{([^{}]*)\}/.exec(src.slice(blankStart, blankEnd))
+      const img = /\\Ink(?:Signed|Seal|Sign|Stamp)\{([^{}]*)\}/.exec(src.slice(blankStart, blankEnd))
       out.push({
         id: `${e.id}:${label}:${n}`,
         fileId: e.id,
@@ -129,9 +130,19 @@ export function findSignSpots(doc: Y.Doc): SignSpot[] {
   return out
 }
 
-/** Preamble lines that make \InkSigned and \InkSeal work in any document; each is added only if missing. */
+/** Preamble lines that make the signing macros work in any document; each is added only if missing. */
 export const SIGN_PREAMBLE: Array<{ test: RegExp; line: string }> = [
   { test: /\\usepackage(?:\[[^\]]*\])?\{[^}]*\bgraphicx\b/, line: '\\usepackage{graphicx}% InkTrace: signatures and seals' },
+  { test: /\\usepackage(?:\[[^\]]*\])?\{[^}]*\bx?color\b/, line: '\\usepackage{xcolor}' },
+  {
+    test: /\\(?:provide|new|renew)command\{?\\InkSign\b/,
+    // the signature, and under it who signed, when (to the second) and the evidence record id
+    line: '\\providecommand{\\InkSign}[2]{\\begin{tabular}[b]{@{}l@{}}\\includegraphics[height=2.4em]{#1}\\\\[-0.45em]{\\fontsize{5.5pt}{6pt}\\selectfont\\color{gray}#2}\\end{tabular}}',
+  },
+  {
+    test: /\\(?:provide|new|renew)command\{?\\InkStamp\b/,
+    line: '\\providecommand{\\InkStamp}[2]{\\makebox[3.4cm][l]{\\smash{\\raisebox{-0.5\\height}{\\begin{tabular}{@{}c@{}}\\includegraphics[height=3cm]{#1}\\\\[-0.5em]{\\fontsize{5.5pt}{6pt}\\selectfont\\color{gray}#2}\\end{tabular}}}}}',
+  },
   { test: /\\(?:provide|new|renew)command\{?\\InkSigned\b/, line: '\\providecommand{\\InkSigned}[1]{\\raisebox{-0.3\\height}{\\includegraphics[height=2.4em]{#1}}}' },
   {
     test: /\\(?:provide|new|renew)command\{?\\InkSeal\b/,
@@ -140,7 +151,8 @@ export const SIGN_PREAMBLE: Array<{ test: RegExp; line: string }> = [
   },
 ]
 
-/** Date text for a signing date, in the document's language. */
-export function signDate(d: Date, cjk: boolean): string {
-  return cjk ? `${d.getFullYear()}年${d.getMonth() + 1}月${d.getDate()}日` : d.toISOString().slice(0, 10)
+/** Date text for a signing date, in the document's language and the signing time zone. */
+export function signDate(d: Date, cjk: boolean, timeZone = 'UTC'): string {
+  const p = Object.fromEntries(new Intl.DateTimeFormat('en-CA', { timeZone, year: 'numeric', month: 'numeric', day: 'numeric' }).formatToParts(d).map((x) => [x.type, x.value]))
+  return cjk ? `${p.year}年${p.month}月${p.day}日` : `${p.year}-${String(p.month).padStart(2, '0')}-${String(p.day).padStart(2, '0')}`
 }
