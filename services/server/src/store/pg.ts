@@ -1,50 +1,82 @@
-/** PostgreSQL store. Schema is created idempotently on start (M0; real migrations later). */
+/** PostgreSQL store. Schema v2 is created idempotently on start (real migrations later). */
 import { randomUUID } from 'node:crypto'
 import pg from 'pg'
 import type { Receipt } from '@inktrace/document-core'
-import type { Actor, ActorView, DocRow, DocState, Session, Store, StoredReceipt, Task, UpdateRow, User } from './types'
+import type {
+  ActorRow,
+  ActorView,
+  DocumentRow,
+  HistoryItem,
+  LoadedDoc,
+  ProjectListItem,
+  ProjectRow,
+  SessionRow,
+  Store,
+  StoredReceipt,
+  Task,
+  UpdateRow,
+  User,
+} from './types'
 
 const SCHEMA = `
+create table if not exists schema_info (version int not null);
 create table if not exists users (
   id text primary key,
   name text not null unique,
   created_at timestamptz not null default now()
 );
-create table if not exists documents (
+create table if not exists projects (
   id text primary key,
   title text not null,
+  owner_id text references users(id),
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+create table if not exists documents (
+  id text primary key,
+  project_id text not null references projects(id),
+  title text not null,
+  state text not null check (state in ('initializing','ready','failed')),
+  source_name text,
+  source_sha256 text,
+  source_bytes int,
   created_by text references users(id),
-  created_at timestamptz not null default now()
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
 );
-create table if not exists actors (
-  client_id bigint primary key,
-  doc_id text not null references documents(id),
-  kind text not null check (kind in ('system','human','agent','revert')),
-  user_id text references users(id),
-  session_id text,
-  task_id text,
-  created_at timestamptz not null default now()
-);
-create index if not exists actors_doc_idx on actors(doc_id);
+create index if not exists documents_project_idx on documents(project_id);
 create table if not exists sessions (
   id text primary key,
   doc_id text not null references documents(id),
-  user_id text not null references users(id),
-  client_id bigint not null references actors(client_id),
+  kind text not null check (kind in ('human','agent','system','revert')),
+  user_id text references users(id),
+  task_id text,
+  op_id text,
+  revoked_at timestamptz,
   created_at timestamptz not null default now()
+);
+create index if not exists sessions_doc_idx on sessions(doc_id);
+create index if not exists sessions_task_idx on sessions(task_id) where task_id is not null;
+create table if not exists actors (
+  doc_id text not null references documents(id),
+  client_id bigint not null,
+  session_id text not null references sessions(id),
+  kind text not null,
+  user_id text references users(id),
+  task_id text,
+  created_at timestamptz not null default now(),
+  primary key (doc_id, client_id)
 );
 create table if not exists doc_updates (
   doc_id text not null references documents(id),
   seq bigint not null,
+  session_id text,
   actor_client bigint not null,
-  op_id text,
-  task_id text,
   update bytea not null,
   created_at timestamptz not null default now(),
   primary key (doc_id, seq)
 );
-create index if not exists doc_updates_actor_idx on doc_updates(doc_id, actor_client);
-create index if not exists doc_updates_op_idx on doc_updates(op_id) where op_id is not null;
+create index if not exists doc_updates_session_idx on doc_updates(doc_id, session_id);
 create table if not exists doc_snapshots (
   doc_id text not null references documents(id),
   seq bigint not null,
@@ -60,7 +92,6 @@ create table if not exists tasks (
   params jsonb not null,
   status text not null,
   epoch int not null default 1,
-  actor_client bigint not null,
   created_by text references users(id),
   progress jsonb not null default '{}'::jsonb,
   report jsonb,
@@ -84,17 +115,10 @@ create index if not exists receipts_doc_task_idx on receipts(doc_id, task_id);
 `
 
 const iso = (v: unknown) => (v instanceof Date ? v.toISOString() : (v as string | null))
-
-function toTask(r: any): Task {
-  return {
-    ...r,
-    epoch: Number(r.epoch),
-    actor_client: Number(r.actor_client),
-    reverted_at: iso(r.reverted_at),
-    created_at: iso(r.created_at)!,
-    updated_at: iso(r.updated_at)!,
-  }
-}
+const toTask = (r: any): Task => ({ ...r, epoch: Number(r.epoch), reverted_at: iso(r.reverted_at), created_at: iso(r.created_at)!, updated_at: iso(r.updated_at)! })
+const toDoc = (r: any): DocumentRow => ({ ...r, source_bytes: r.source_bytes === null ? null : Number(r.source_bytes), created_at: iso(r.created_at)!, updated_at: iso(r.updated_at)! })
+const toSession = (r: any): SessionRow => ({ ...r, revoked_at: iso(r.revoked_at), created_at: iso(r.created_at)! })
+const toProject = (r: any): ProjectRow => ({ ...r, created_at: iso(r.created_at)!, updated_at: iso(r.updated_at)! })
 
 export class PgStore implements Store {
   pool: pg.Pool
@@ -102,6 +126,9 @@ export class PgStore implements Store {
     this.pool = new pg.Pool({ connectionString: url, max: 10 })
   }
   async init() {
+    // Schema v1 (M0) used different tables; a dev database from M0 must be reset.
+    const old = await this.pool.query(`select 1 from information_schema.columns where table_name = 'tasks' and column_name = 'actor_client'`)
+    if (old.rowCount) throw new Error('database has the M0 schema; reset it (scripts/run.sh down --db && docker volume rm inktrace_inktrace-pg)')
     await this.pool.query(SCHEMA)
   }
   async close() {
@@ -120,74 +147,77 @@ export class PgStore implements Store {
     return r.rows[0] ?? null
   }
 
-  async createDoc(d: { id: string; title: string; created_by: string | null }): Promise<DocRow> {
-    const r = await this.pool.query(
-      `insert into documents(id, title, created_by) values ($1,$2,$3) returning id, title, created_by, created_at`,
-      [d.id, d.title, d.created_by],
-    )
-    return { ...r.rows[0], created_at: iso(r.rows[0].created_at) }
+  async createProject(p: { id: string; title: string; owner_id: string | null }) {
+    const r = await this.pool.query(`insert into projects(id, title, owner_id) values ($1,$2,$3) returning *`, [p.id, p.title, p.owner_id])
+    return toProject(r.rows[0])
   }
-  async getDoc(id: string) {
-    const r = await this.pool.query(`select id, title, created_by, created_at from documents where id = $1`, [id])
-    return r.rows[0] ? { ...r.rows[0], created_at: iso(r.rows[0].created_at) } : null
+  async getProject(id: string) {
+    const r = await this.pool.query(`select * from projects where id = $1`, [id])
+    return r.rows[0] ? toProject(r.rows[0]) : null
   }
-  async listDocs() {
-    const r = await this.pool.query(`select id, title, created_by, created_at from documents order by created_at desc limit 200`)
-    return r.rows.map((x) => ({ ...x, created_at: iso(x.created_at) }))
+  async listProjects(): Promise<ProjectListItem[]> {
+    const r = await this.pool.query(`
+      select p.*, u.name as owner_name,
+             (select count(*) from documents d where d.project_id = p.id)::int as documents,
+             (select d.id from documents d where d.project_id = p.id order by d.created_at limit 1) as main_doc_id
+        from projects p left join users u on u.id = p.owner_id
+       order by p.updated_at desc limit 500`)
+    return r.rows.map((x) => ({ ...toProject(x), owner_name: x.owner_name, documents: Number(x.documents), main_doc_id: x.main_doc_id }))
   }
-
-  async loadDocState(docId: string): Promise<DocState> {
-    const s = await this.pool.query(`select seq, state from doc_snapshots where doc_id = $1 order by seq desc limit 1`, [docId])
-    const snapSeq = s.rows[0] ? Number(s.rows[0].seq) : 0
-    const u = await this.pool.query(
-      `select seq, actor_client, op_id, task_id, update from doc_updates where doc_id = $1 and seq > $2 order by seq`,
-      [docId, snapSeq],
-    )
-    const updates: UpdateRow[] = u.rows.map((x) => ({
-      seq: Number(x.seq),
-      update: new Uint8Array(x.update),
-      actor: Number(x.actor_client),
-      op_id: x.op_id,
-      task_id: x.task_id,
-    }))
-    return {
-      snapshot: s.rows[0] ? new Uint8Array(s.rows[0].state) : null,
-      snapshotSeq: snapSeq,
-      updates,
-      lastSeq: updates.length ? updates[updates.length - 1].seq : snapSeq,
-    }
-  }
-  async appendUpdate(docId: string, row: UpdateRow) {
-    await this.pool.query(
-      `insert into doc_updates(doc_id, seq, actor_client, op_id, task_id, update) values ($1,$2,$3,$4,$5,$6)`,
-      [docId, row.seq, row.actor, row.op_id, row.task_id, Buffer.from(row.update)],
-    )
-  }
-  async updatesByActor(docId: string, actor: number) {
-    const r = await this.pool.query(`select update from doc_updates where doc_id = $1 and actor_client = $2 order by seq`, [docId, actor])
-    return r.rows.map((x) => new Uint8Array(x.update))
-  }
-  async updatesByOp(opId: string) {
-    const r = await this.pool.query(`select update from doc_updates where op_id = $1 order by seq`, [opId])
-    return r.rows.map((x) => new Uint8Array(x.update))
-  }
-  async saveSnapshot(docId: string, seq: number, state: Uint8Array) {
-    await this.pool.query(
-      `insert into doc_snapshots(doc_id, seq, state) values ($1,$2,$3) on conflict do nothing`,
-      [docId, seq, Buffer.from(state)],
-    )
+  async touchProject(id: string) {
+    await this.pool.query(`update projects set updated_at = now() where id = $1`, [id])
   }
 
-  async createActor(a: Actor) {
+  async createDocument(d: Omit<DocumentRow, 'created_at' | 'updated_at'>) {
     const r = await this.pool.query(
-      `insert into actors(client_id, doc_id, kind, user_id, session_id, task_id) values ($1,$2,$3,$4,$5,$6) on conflict do nothing`,
-      [a.client_id, a.doc_id, a.kind, a.user_id, a.session_id, a.task_id],
+      `insert into documents(id, project_id, title, state, source_name, source_sha256, source_bytes, created_by)
+       values ($1,$2,$3,$4,$5,$6,$7,$8) returning *`,
+      [d.id, d.project_id, d.title, d.state, d.source_name, d.source_sha256, d.source_bytes, d.created_by],
+    )
+    return toDoc(r.rows[0])
+  }
+  async getDocument(id: string) {
+    const r = await this.pool.query(`select * from documents where id = $1`, [id])
+    return r.rows[0] ? toDoc(r.rows[0]) : null
+  }
+  async listDocuments(projectId: string) {
+    const r = await this.pool.query(`select * from documents where project_id = $1 order by created_at`, [projectId])
+    return r.rows.map(toDoc)
+  }
+  async setDocumentState(id: string, state: DocumentRow['state']) {
+    await this.pool.query(`update documents set state = $2, updated_at = now() where id = $1`, [id, state])
+  }
+
+  async createSession(s: Omit<SessionRow, 'created_at' | 'revoked_at'>) {
+    const r = await this.pool.query(
+      `insert into sessions(id, doc_id, kind, user_id, task_id, op_id) values ($1,$2,$3,$4,$5,$6) returning *`,
+      [s.id, s.doc_id, s.kind, s.user_id, s.task_id, s.op_id],
+    )
+    return toSession(r.rows[0])
+  }
+  async getSession(id: string) {
+    const r = await this.pool.query(`select * from sessions where id = $1`, [id])
+    return r.rows[0] ? toSession(r.rows[0]) : null
+  }
+  async listSessions(docId: string) {
+    const r = await this.pool.query(`select * from sessions where doc_id = $1`, [docId])
+    return r.rows.map(toSession)
+  }
+  async revokeSessions(ids: string[]) {
+    if (!ids.length) return
+    await this.pool.query(`update sessions set revoked_at = coalesce(revoked_at, now()) where id = any($1)`, [ids])
+  }
+
+  async bindActor(a: ActorRow) {
+    const r = await this.pool.query(
+      `insert into actors(doc_id, client_id, session_id, kind, user_id, task_id) values ($1,$2,$3,$4,$5,$6) on conflict do nothing`,
+      [a.doc_id, a.client_id, a.session_id, a.kind, a.user_id, a.task_id],
     )
     return r.rowCount === 1
   }
   async listActors(docId: string): Promise<ActorView[]> {
     const r = await this.pool.query(
-      `select a.client_id, a.doc_id, a.kind, a.user_id, a.session_id, a.task_id, u.name as user_name, t.title as task_title
+      `select a.client_id, a.doc_id, a.session_id, a.kind, a.user_id, a.task_id, u.name as user_name, t.title as task_title
          from actors a left join users u on u.id = a.user_id left join tasks t on t.id = a.task_id
         where a.doc_id = $1`,
       [docId],
@@ -195,19 +225,68 @@ export class PgStore implements Store {
     return r.rows.map((x) => ({ ...x, client_id: Number(x.client_id) }))
   }
 
-  async createSession(s: Session) {
-    await this.pool.query(`insert into sessions(id, doc_id, user_id, client_id) values ($1,$2,$3,$4)`, [s.id, s.doc_id, s.user_id, s.client_id])
+  async loadDoc(docId: string): Promise<LoadedDoc> {
+    const s = await this.pool.query(`select seq, state from doc_snapshots where doc_id = $1 order by seq desc limit 1`, [docId])
+    const snapSeq = s.rows[0] ? Number(s.rows[0].seq) : 0
+    const u = await this.pool.query(
+      `select seq, session_id, actor_client, update from doc_updates where doc_id = $1 and seq > $2 order by seq`,
+      [docId, snapSeq],
+    )
+    const updates: UpdateRow[] = u.rows.map((x) => ({
+      seq: Number(x.seq),
+      session_id: x.session_id,
+      actor_client: Number(x.actor_client),
+      update: new Uint8Array(x.update),
+    }))
+    const last = await this.pool.query(`select coalesce(max(seq), 0) as m from doc_updates where doc_id = $1`, [docId])
+    return {
+      snapshot: s.rows[0] ? new Uint8Array(s.rows[0].state) : null,
+      snapshotSeq: snapSeq,
+      updates,
+      lastSeq: Math.max(Number(last.rows[0].m), snapSeq),
+    }
   }
-  async getSession(id: string) {
-    const r = await this.pool.query(`select id, doc_id, user_id, client_id from sessions where id = $1`, [id])
-    return r.rows[0] ? { ...r.rows[0], client_id: Number(r.rows[0].client_id) } : null
+  async appendUpdate(docId: string, row: UpdateRow) {
+    await this.pool.query(
+      `insert into doc_updates(doc_id, seq, session_id, actor_client, update) values ($1,$2,$3,$4,$5)`,
+      [docId, row.seq, row.session_id, row.actor_client, Buffer.from(row.update)],
+    )
+  }
+  async updatesBySessions(docId: string, sessionIds: string[]) {
+    if (!sessionIds.length) return []
+    const r = await this.pool.query(`select update from doc_updates where doc_id = $1 and session_id = any($2) order by seq`, [docId, sessionIds])
+    return r.rows.map((x) => new Uint8Array(x.update))
+  }
+  async saveSnapshot(docId: string, seq: number, state: Uint8Array) {
+    await this.pool.query(`insert into doc_snapshots(doc_id, seq, state) values ($1,$2,$3) on conflict do nothing`, [docId, seq, Buffer.from(state)])
+  }
+  async history(docId: string, limit = 200): Promise<HistoryItem[]> {
+    const r = await this.pool.query(
+      `select u.session_id, coalesce(s.kind, 'maintenance') as kind, us.name as user_name, s.task_id, t.title as task_title, s.op_id,
+              min(u.seq) as first_seq, max(u.seq) as last_seq, count(*)::int as updates, min(u.created_at) as first_at, max(u.created_at) as last_at
+         from doc_updates u
+         left join sessions s on s.id = u.session_id
+         left join users us on us.id = s.user_id
+         left join tasks t on t.id = s.task_id
+        where u.doc_id = $1
+        group by u.session_id, s.kind, us.name, s.task_id, t.title, s.op_id
+        order by max(u.seq) desc
+        limit $2`,
+      [docId, limit],
+    )
+    return r.rows.map((x) => ({
+      ...x,
+      first_seq: Number(x.first_seq),
+      last_seq: Number(x.last_seq),
+      first_at: iso(x.first_at)!,
+      last_at: iso(x.last_at)!,
+    }))
   }
 
-  async createTask(t: Parameters<Store['createTask']>[0]) {
+  async createTask(t: Pick<Task, 'id' | 'doc_id' | 'kind' | 'title' | 'params' | 'status' | 'epoch' | 'created_by'>) {
     const r = await this.pool.query(
-      `insert into tasks(id, doc_id, kind, title, params, status, epoch, actor_client, created_by)
-       values ($1,$2,$3,$4,$5,$6,$7,$8,$9) returning *`,
-      [t.id, t.doc_id, t.kind, t.title, JSON.stringify(t.params), t.status, t.epoch, t.actor_client, t.created_by],
+      `insert into tasks(id, doc_id, kind, title, params, status, epoch, created_by) values ($1,$2,$3,$4,$5,$6,$7,$8) returning *`,
+      [t.id, t.doc_id, t.kind, t.title, JSON.stringify(t.params), t.status, t.epoch, t.created_by],
     )
     return toTask(r.rows[0])
   }
@@ -234,7 +313,7 @@ export class PgStore implements Store {
       )
       return r.rows[0] ? toTask(r.rows[0]) : null
     } catch (e: any) {
-      if (e && e.code === '23505') return null // another worker won the per-document slot
+      if (e && e.code === '23505') return null
       throw e
     }
   }

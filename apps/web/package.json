@@ -10,14 +10,7 @@
   },
   "dependencies": {
     "@inktrace/document-core": "0.0.1",
-    "prosemirror-commands": "^1.6.2",
-    "prosemirror-keymap": "^1.2.2",
-    "prosemirror-model": "^1.24.1",
-    "prosemirror-state": "^1.4.3",
-    "prosemirror-view": "^1.37.1",
-    "y-prosemirror": "^1.2.15",
-    "y-protocols": "^1.0.6",
-    "y-websocket": "^2.1.0",
+    "superdoc": "2.36.0",
     "yjs": "^13.6.20"
   },
   "devDependencies": {

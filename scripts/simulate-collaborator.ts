@@ -1,56 +1,51 @@
 /**
- * Play a second author for demos and manual tests: log in, join the room like
- * a browser does, and type text right after the first occurrence of a phrase.
+ * Play a second author for demos and manual tests: log in, join the room as a
+ * SuperDoc session (like a browser editor), and type text at an offset inside
+ * the first paragraph that contains a phrase.
  *
- *   node --import tsx scripts/simulate-collaborator.ts <docId> <name> <after> <insert> [stay-seconds]
+ *   node --import tsx scripts/simulate-collaborator.ts <docId> <name> <phrase> <insert> [offset-in-phrase]
+ *
+ * Example: type "统一" inside the agent's "分析框架" (after "分析"):
+ *   node --import tsx scripts/simulate-collaborator.ts d_xxx 作者B 分析框架 统一 2
  */
 import { existsSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
-import WebSocket from 'ws'
-import * as Y from 'yjs'
-import { WebsocketProvider } from 'y-websocket'
-import { findBlock, listBlocks } from '@inktrace/document-core'
+import { superdocRuntime } from '../services/agent-worker/src/worker'
 
 const envFile = fileURLToPath(new URL('../.env', import.meta.url))
 if (existsSync(envFile)) process.loadEnvFile(envFile)
 
-const [docId, name, after, insert, stayArg] = process.argv.slice(2)
-if (!docId || !name || !after || !insert) {
-  console.error('usage: simulate-collaborator.ts <docId> <name> <after> <insert> [stay-seconds]')
+const [docId, name, phrase, insert, offArg] = process.argv.slice(2)
+if (!docId || !name || !phrase || !insert) {
+  console.error('usage: simulate-collaborator.ts <docId> <name> <phrase> <insert> [offset-in-phrase]')
   process.exit(2)
 }
 const server = process.env.INKTRACE_SERVER_URL ?? 'http://127.0.0.1:8787'
-const post = async (path: string, body: unknown, token?: string) => {
+const call = async (path: string, body?: unknown, token?: string) => {
   const r = await fetch(server + path, {
-    method: 'POST',
+    method: body === undefined ? 'GET' : 'POST',
     headers: { 'content-type': 'application/json', ...(token ? { authorization: 'Bearer ' + token } : {}) },
-    body: JSON.stringify(body),
+    body: body === undefined ? undefined : JSON.stringify(body),
   })
   const j = await r.json()
   if (!r.ok) throw new Error(`${path}: ${j.error}`)
   return j
 }
 
-const { token, user } = await post('/v1/dev/login', { name })
-const session = await post(`/v1/docs/${docId}/sessions`, {}, token)
-const doc = new Y.Doc()
-doc.clientID = session.client_id
-const provider = new WebsocketProvider(server.replace(/^http/, 'ws') + '/v1/rooms', docId, doc, {
-  WebSocketPolyfill: WebSocket as any,
-  params: { session: session.session_id, token },
-  disableBc: true,
-})
-provider.awareness.setLocalStateField('user', { name, color: 'hsl(205 70% 40%)', id: user.id })
-await new Promise<void>((resolve) => provider.on('sync', (ok: boolean) => ok && resolve()))
-
-const block = listBlocks(doc).find((b) => b.text.includes(after))
+const { token } = await call('/v1/dev/login', { name })
+const { blocks } = await call(`/v1/docs/${docId}/blocks`, undefined, token)
+const block = blocks.find((b: { text: string }) => b.text.includes(phrase))
 if (!block) {
-  console.error(`no block contains "${after}"`)
+  console.error(`no paragraph contains "${phrase}"`)
   process.exit(1)
 }
-const xt = findBlock(doc, block.id)!.el.toArray()[0] as Y.XmlText
-xt.insert(block.text.indexOf(after) + after.length, insert)
-console.log(JSON.stringify({ msg: 'typed', name, block: block.id, after, insert, client_id: session.client_id }))
-await new Promise((r) => setTimeout(r, 1000 * Number(stayArg ?? 3)))
-provider.destroy()
-process.exit(0)
+const at = block.text.indexOf(phrase) + Number(offArg ?? phrase.length)
+const session = await call(`/v1/docs/${docId}/sessions`, {}, token)
+const runtime = superdocRuntime(server.replace(/^http/, 'ws') + '/v1/rooms', { name, email: 'collaborator@inktrace.local' })
+const doc = await runtime.open(docId, { session_id: session.session_id, auth: session.auth })
+const res = await doc.replace({ blockId: block.id, start: at, end: at }, insert, await doc.revision())
+console.log(JSON.stringify({ msg: res.ok ? 'typed' : 'failed', name, block: block.id, at, insert, ...(res.ok ? {} : res) }))
+await new Promise((r) => setTimeout(r, 800))
+await doc.close()
+await runtime.dispose()
+process.exit(res.ok ? 0 : 1)

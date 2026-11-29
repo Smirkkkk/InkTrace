@@ -6,3 +6,4 @@ logs/
 *.log
 .npm-cache/
 .DS_Store
+data/

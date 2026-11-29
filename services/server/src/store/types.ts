@@ -1,38 +1,63 @@
 import type { Receipt } from '@inktrace/document-core'
 
-export type ActorKind = 'system' | 'human' | 'agent' | 'revert'
+export type SessionKind = 'human' | 'agent' | 'system' | 'revert'
+export type DocState = 'initializing' | 'ready' | 'failed'
 
 export interface User {
   id: string
   name: string
 }
 
-export interface DocRow {
+export interface ProjectRow {
   id: string
   title: string
+  owner_id: string | null
+  created_at: string
+  updated_at: string
+}
+
+export interface ProjectListItem extends ProjectRow {
+  owner_name: string | null
+  documents: number
+  main_doc_id: string | null
+}
+
+export interface DocumentRow {
+  id: string
+  project_id: string
+  title: string
+  state: DocState
+  source_name: string | null
+  source_sha256: string | null
+  source_bytes: number | null
   created_by: string | null
+  created_at: string
+  updated_at: string
+}
+
+export interface SessionRow {
+  id: string
+  doc_id: string
+  kind: SessionKind
+  user_id: string | null
+  task_id: string | null
+  op_id: string | null
+  revoked_at: string | null
   created_at: string
 }
 
-export interface Actor {
+export interface ActorRow {
   client_id: number
   doc_id: string
-  kind: ActorKind
+  session_id: string
+  kind: SessionKind
   user_id: string | null
-  session_id: string | null
   task_id: string | null
 }
 
-export interface ActorView extends Actor {
+export interface ActorView extends ActorRow {
   user_name: string | null
   task_title: string | null
-}
-
-export interface Session {
-  id: string
-  doc_id: string
-  user_id: string
-  client_id: number
 }
 
 export type TaskStatus = 'queued' | 'running' | 'completed' | 'partial' | 'cancelled' | 'failed'
@@ -45,7 +70,6 @@ export interface Task {
   params: Record<string, unknown>
   status: TaskStatus
   epoch: number
-  actor_client: number
   created_by: string | null
   progress: Record<string, unknown>
   report: Record<string, unknown> | null
@@ -57,17 +81,30 @@ export interface Task {
 
 export interface UpdateRow {
   seq: number
+  session_id: string | null
+  actor_client: number
   update: Uint8Array
-  actor: number
-  op_id: string | null
-  task_id: string | null
 }
 
-export interface DocState {
+export interface LoadedDoc {
   snapshot: Uint8Array | null
   snapshotSeq: number
   updates: UpdateRow[]
   lastSeq: number
+}
+
+export interface HistoryItem {
+  session_id: string | null
+  kind: SessionKind | 'maintenance'
+  user_name: string | null
+  task_id: string | null
+  task_title: string | null
+  op_id: string | null
+  first_seq: number
+  last_seq: number
+  updates: number
+  first_at: string
+  last_at: string
 }
 
 export interface StoredReceipt extends Receipt {
@@ -81,24 +118,32 @@ export interface Store {
   upsertUser(name: string): Promise<User>
   getUser(id: string): Promise<User | null>
 
-  createDoc(doc: { id: string; title: string; created_by: string | null }): Promise<DocRow>
-  getDoc(id: string): Promise<DocRow | null>
-  listDocs(): Promise<DocRow[]>
+  createProject(p: { id: string; title: string; owner_id: string | null }): Promise<ProjectRow>
+  getProject(id: string): Promise<ProjectRow | null>
+  listProjects(): Promise<ProjectListItem[]>
+  touchProject(id: string): Promise<void>
 
-  loadDocState(docId: string): Promise<DocState>
-  appendUpdate(docId: string, row: UpdateRow): Promise<void>
-  updatesByActor(docId: string, actor: number): Promise<Uint8Array[]>
-  updatesByOp(opId: string): Promise<Uint8Array[]>
-  saveSnapshot(docId: string, seq: number, state: Uint8Array): Promise<void>
+  createDocument(d: Omit<DocumentRow, 'created_at' | 'updated_at'>): Promise<DocumentRow>
+  getDocument(id: string): Promise<DocumentRow | null>
+  listDocuments(projectId: string): Promise<DocumentRow[]>
+  setDocumentState(id: string, state: DocState): Promise<void>
 
-  /** Inserts an actor; returns false when the client id is already taken. */
-  createActor(a: Actor): Promise<boolean>
+  createSession(s: Omit<SessionRow, 'created_at' | 'revoked_at'>): Promise<SessionRow>
+  getSession(id: string): Promise<SessionRow | null>
+  listSessions(docId: string): Promise<SessionRow[]>
+  revokeSessions(ids: string[]): Promise<void>
+
+  /** Bind a client id to a session; false if the id is already bound in this document. */
+  bindActor(a: ActorRow): Promise<boolean>
   listActors(docId: string): Promise<ActorView[]>
 
-  createSession(s: Session): Promise<void>
-  getSession(id: string): Promise<Session | null>
+  loadDoc(docId: string): Promise<LoadedDoc>
+  appendUpdate(docId: string, row: UpdateRow): Promise<void>
+  updatesBySessions(docId: string, sessionIds: string[]): Promise<Uint8Array[]>
+  saveSnapshot(docId: string, seq: number, state: Uint8Array): Promise<void>
+  history(docId: string, limit?: number): Promise<HistoryItem[]>
 
-  createTask(t: Omit<Task, 'created_at' | 'updated_at' | 'progress' | 'report' | 'revert_report' | 'reverted_at'>): Promise<Task>
+  createTask(t: Pick<Task, 'id' | 'doc_id' | 'kind' | 'title' | 'params' | 'status' | 'epoch' | 'created_by'>): Promise<Task>
   getTask(id: string): Promise<Task | null>
   listTasks(docId: string): Promise<Task[]>
   /** Oldest queued task whose document has no running task; marks it running. */

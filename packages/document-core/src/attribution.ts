@@ -1,13 +1,12 @@
 /**
  * Character-level attribution derived from Yjs item ids.
  *
- * Every inserted character carries (clientID, clock). The server assigns one
- * clientID per human session and per agent task, so "who wrote this" is a
- * walk over the visible items of a block. No separate trace store is needed
- * for inserts; deletions are attributed through the update log.
+ * Every inserted character carries (clientID, clock). The room binds each
+ * clientID to the authenticated session that first wrote with it, so "who
+ * wrote this" is a walk over the visible items of a block's Y.Text.
  */
 import * as Y from 'yjs'
-import { OBJECT_CHAR } from './model'
+import { OBJECT_CHAR, blockIdOf, blockTextType, storyBlocks } from './model'
 
 export interface Run {
   text: string
@@ -16,23 +15,24 @@ export interface Run {
   end: number
 }
 
-interface ItemLike {
+export interface ItemLike {
   id: { client: number; clock: number }
   deleted: boolean
   countable: boolean
   length: number
   right: ItemLike | null
-  content: { str?: string }
+  content: any
 }
 
 export function firstItem(type: Y.AbstractType<any>): ItemLike | null {
   return ((type as any)._start as ItemLike | null) ?? null
 }
 
-export function textRuns(xt: Y.XmlText, base = 0): Run[] {
+export function textRuns(t: Y.Text | null, base = 0): Run[] {
   const runs: Run[] = []
+  if (!t) return runs
   let pos = base
-  for (let it = firstItem(xt); it; it = it.right) {
+  for (let it = firstItem(t); it; it = it.right) {
     if (it.deleted || !it.countable) continue
     const len = it.length
     const text = typeof it.content.str === 'string' ? it.content.str : OBJECT_CHAR.repeat(len)
@@ -48,22 +48,8 @@ export function textRuns(xt: Y.XmlText, base = 0): Run[] {
   return runs
 }
 
-/** Runs for a whole block, offsets relative to the block's text. */
-export function blockRuns(el: Y.XmlElement): Run[] {
-  const runs: Run[] = []
-  let base = 0
-  for (const child of el.toArray()) {
-    if (child instanceof Y.XmlText) {
-      const r = textRuns(child, base)
-      runs.push(...r)
-      base += child.length
-    } else {
-      const item = (child as any)._item as ItemLike | null
-      runs.push({ text: OBJECT_CHAR, client: item ? item.id.client : 0, start: base, end: base + 1 })
-      base += 1
-    }
-  }
-  return runs
+export function blockRuns(block: Y.Map<any>): Run[] {
+  return textRuns(blockTextType(block))
 }
 
 export interface Contribution {
@@ -82,20 +68,30 @@ export function contributors(runs: Run[], start: number, end: number): Contribut
   return [...by.entries()].map(([client, chars]) => ({ client, chars })).sort((x, y) => y.chars - x.chars)
 }
 
-/** Every visible character id in the document's fragment, as "client:clock". */
-export function visibleCharIds(doc: Y.Doc, fragmentName = 'prosemirror'): Set<string> {
+/** Every visible character id in the main story, as "client:clock". */
+export function visibleCharIds(doc: Y.Doc): Set<string> {
   const ids = new Set<string>()
-  const walk = (type: Y.AbstractType<any>) => {
-    for (let it = firstItem(type); it; it = it.right) {
-      if (it.deleted || !it.countable) continue
-      const c: any = it.content
-      if (typeof c.str === 'string') {
-        for (let k = 0; k < it.length; k++) ids.add(it.id.client + ':' + (it.id.clock + k))
-      } else if (c.type) {
-        walk(c.type)
-      }
+  for (const b of storyBlocks(doc)) {
+    for (let it = firstItem(blockTextType(b) as any); it; it = it.right) {
+      if (it.deleted || !it.countable || typeof it.content.str !== 'string') continue
+      for (let k = 0; k < it.length; k++) ids.add(it.id.client + ':' + (it.id.clock + k))
     }
   }
-  walk(doc.getXmlFragment(fragmentName))
   return ids
+}
+
+/** Visible characters per client across the main story. */
+export function charsByClient(doc: Y.Doc): Map<number, number> {
+  const out = new Map<number, number>()
+  for (const b of storyBlocks(doc)) for (const r of blockRuns(b)) out.set(r.client, (out.get(r.client) ?? 0) + (r.end - r.start))
+  return out
+}
+
+export interface BlockAttribution {
+  id: string
+  runs: Run[]
+}
+
+export function attributeBlocks(doc: Y.Doc): BlockAttribution[] {
+  return storyBlocks(doc).map((b) => ({ id: blockIdOf(b), runs: blockRuns(b) }))
 }

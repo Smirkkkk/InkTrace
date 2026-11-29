@@ -1,13 +1,17 @@
 /**
- * Room node: the single authority for one document (spec v0.4, 可水平扩展的服务端拓扑).
+ * Room node: the single write authority for one document (spec v0.4).
  *
- * - speaks the y-websocket sync/awareness protocol to browsers;
- * - accepts an update only if every new struct uses the clientID the server
- *   assigned to that connection;
- * - appends every accepted update to the update log with its actor;
- * - executes agent operations synchronously (precondition check + write in
- *   one transaction), so nothing can interleave between check and write;
- * - holds the task epochs that act as the stop barrier.
+ * Every writer is a SuperDoc runtime (browser editor, or the SDK in the
+ * server / agent worker) connected over the y-websocket protocol with a
+ * server-issued session. The room:
+ *   - binds each Yjs client id to the session that first writes with it, and
+ *     refuses that id from anyone else (SuperDoc upkeep ids >= 2^32 are shared);
+ *   - refuses every write from a revoked session (stop barrier, single-use
+ *     operation sessions) and closes its connections;
+ *   - admits only the importing session while the room is initializing;
+ *   - appends every accepted update to the log with its session, which is
+ *     the boundary for attribution and for bounded revert;
+ *   - remembers which blocks people are typing in, so agents step around them.
  */
 import * as Y from 'yjs'
 import * as syncProtocol from 'y-protocols/sync'
@@ -15,20 +19,8 @@ import * as awarenessProtocol from 'y-protocols/awareness'
 import * as encoding from 'lib0/encoding'
 import * as decoding from 'lib0/decoding'
 import type { WebSocket } from 'ws'
-import {
-  applyReplace,
-  blockId,
-  checkReplace,
-  checkUpdateAuthor,
-  getFragment,
-  insertedRanges,
-  revertChangeSet,
-  type ChangeSet,
-  type OpRequest,
-  type Receipt,
-  type RevertReport,
-} from '@inktrace/document-core'
-import type { Store, TaskStatus } from './store/types'
+import { blockIdOf, checkUpdateBinding, enclosingBlock, isMaintenanceClient, updateClients } from '@inktrace/document-core'
+import type { DocState, SessionRow, Store } from './store/types'
 
 const MSG_SYNC = 0
 const MSG_AWARENESS = 1
@@ -36,27 +28,19 @@ export const LOAD_ORIGIN = Symbol('load')
 
 export interface ConnState {
   ws: WebSocket
-  sessionId: string
-  userId: string
-  clientId: number
+  session: SessionRow
   awarenessIds: Set<number>
 }
 
-export type Origin =
-  | { kind: 'session'; conn: ConnState; actor: number }
-  | { kind: 'actor'; actor: number; opId?: string | null; taskId?: string | null }
+interface SessionOrigin {
+  kind: 'session'
+  conn: ConnState
+}
 
 export interface RoomOptions {
   store: Store
   log: (msg: string, extra?: Record<string, unknown>) => void
-  activeEditMs: number
   snapshotEvery: number
-}
-
-export interface RoomTask {
-  epoch: number
-  status: TaskStatus
-  actor: number
 }
 
 function send(ws: WebSocket, msg: Uint8Array) {
@@ -69,28 +53,23 @@ function encode(fn: (e: encoding.Encoder) => void): Uint8Array {
   return encoding.toUint8Array(e)
 }
 
-function topBlock(t: any, frag: Y.XmlFragment): Y.XmlElement | null {
-  let cur = t
-  while (cur && cur._item && cur._item.parent !== frag) cur = cur._item.parent
-  return cur && cur._item && cur._item.parent === frag && cur instanceof Y.XmlElement ? cur : null
-}
-
-/** Receipt reasons that are worth retrying with the same op_id. */
-const TRANSIENT = new Set(['active_editing', 'persistence_unhealthy'])
-
 export class Room {
   readonly doc = new Y.Doc({ gc: false })
   readonly awareness: awarenessProtocol.Awareness
   readonly conns = new Map<WebSocket, ConnState>()
-  readonly lastHumanEdit = new Map<string, { at: number; actor: number }>()
-  readonly tasks = new Map<string, RoomTask>()
-  readonly receipts = new Map<string, Receipt>()
+  /** client id -> owning session id */
+  readonly owners = new Map<number, string>()
+  readonly revoked = new Set<string>()
+  readonly lastHumanEdit = new Map<string, { at: number; session: string }>()
+  readonly sessionUpdates = new Map<string, number>()
+  state: DocState = 'ready'
   seq = 0
   persistedSeq = 0
   healthy = true
+  lastEditAt = 0
   private chain: Promise<void> = Promise.resolve()
   private sinceSnapshot = 0
-  private capture: Uint8Array[] | null = null
+  private waiters: Array<{ session: string; resolve: (ok: boolean) => void }> = []
 
   private constructor(
     readonly docId: string,
@@ -100,15 +79,23 @@ export class Room {
     this.awareness.setLocalState(null)
     this.doc.on('update', this.onUpdate)
     this.awareness.on('update', this.onAwareness)
-    getFragment(this.doc).observeDeep(this.onDeep)
   }
 
   static async open(docId: string, opts: RoomOptions): Promise<Room> {
     const room = new Room(docId, opts)
-    const st = await opts.store.loadDocState(docId)
-    if (st.snapshot) Y.applyUpdate(room.doc, st.snapshot, LOAD_ORIGIN)
-    for (const u of st.updates) Y.applyUpdate(room.doc, u.update, LOAD_ORIGIN)
-    room.seq = room.persistedSeq = st.lastSeq
+    const [loaded, actors, sessions, row] = await Promise.all([
+      opts.store.loadDoc(docId),
+      opts.store.listActors(docId),
+      opts.store.listSessions(docId),
+      opts.store.getDocument(docId),
+    ])
+    room.state = row?.state ?? 'ready'
+    for (const a of actors) room.owners.set(a.client_id, a.session_id)
+    for (const s of sessions) if (s.revoked_at) room.revoked.add(s.id)
+    if (loaded.snapshot) Y.applyUpdate(room.doc, loaded.snapshot, LOAD_ORIGIN)
+    for (const u of loaded.updates) Y.applyUpdate(room.doc, u.update, LOAD_ORIGIN)
+    room.seq = room.persistedSeq = loaded.lastSeq
+    room.doc.getMap('content').observeDeep(room.onDeep)
     return room
   }
 
@@ -123,47 +110,53 @@ export class Room {
     return this.chain
   }
 
+  private enqueue(job: () => Promise<void>) {
+    this.chain = this.chain.then(job).catch((err) => {
+      this.healthy = false
+      this.opts.log('room persistence failed; writes paused', { docId: this.docId, err: String(err) })
+    })
+  }
+
   // ------------------------------------------------------------ updates
   private onUpdate = (update: Uint8Array, origin: unknown) => {
     if (origin === LOAD_ORIGIN) return
-    const o = origin as Origin | null
-    if (this.capture) this.capture.push(update)
-    const seq = ++this.seq
-    const row = {
-      seq,
-      update,
-      actor: o?.actor ?? 0,
-      op_id: o?.kind === 'actor' ? o.opId ?? null : null,
-      task_id: o?.kind === 'actor' ? o.taskId ?? null : null,
+    const o = origin as SessionOrigin | null
+    const session = o?.kind === 'session' ? o.conn.session : null
+    let actor = 0
+    try {
+      const clients = updateClients(update)
+      actor = clients.find((c) => !isMaintenanceClient(c)) ?? clients[0] ?? 0
+    } catch {
+      /* a malformed update would not have been applied */
     }
-    this.chain = this.chain.then(async () => {
+    const seq = ++this.seq
+    this.lastEditAt = Date.now()
+    const row = { seq, session_id: session?.id ?? null, actor_client: actor, update }
+    this.enqueue(async () => {
       if (!this.healthy) return
-      try {
-        await this.opts.store.appendUpdate(this.docId, row)
-        this.persistedSeq = seq
-        if (++this.sinceSnapshot >= this.opts.snapshotEvery) {
-          this.sinceSnapshot = 0
-          await this.opts.store.saveSnapshot(this.docId, seq, Y.encodeStateAsUpdate(this.doc))
-        }
-      } catch (err) {
-        // A gap in the log: stop accepting agent writes until repaired.
-        this.healthy = false
-        this.opts.log('update log write failed; agent writes paused', { docId: this.docId, seq, err: String(err) })
+      await this.opts.store.appendUpdate(this.docId, row)
+      this.persistedSeq = seq
+      if (++this.sinceSnapshot >= this.opts.snapshotEvery) {
+        this.sinceSnapshot = 0
+        await this.opts.store.saveSnapshot(this.docId, seq, Y.encodeStateAsUpdate(this.doc))
       }
     })
+    if (session) {
+      this.sessionUpdates.set(session.id, (this.sessionUpdates.get(session.id) ?? 0) + 1)
+      this.waiters = this.waiters.filter((w) => {
+        if (w.session !== session.id) return true
+        w.resolve(true)
+        return false
+      })
+    }
     const msg = encode((e) => {
       encoding.writeVarUint(e, MSG_SYNC)
       syncProtocol.writeUpdate(e, update)
     })
-    for (const st of this.conns.values()) {
-      if (!(o?.kind === 'session' && o.conn === st)) send(st.ws, msg)
-    }
+    for (const st of this.conns.values()) if (!(o && o.conn === st)) send(st.ws, msg)
   }
 
-  private onAwareness = (
-    { added, updated, removed }: { added: number[]; updated: number[]; removed: number[] },
-    origin: unknown,
-  ) => {
+  private onAwareness = ({ added, updated, removed }: { added: number[]; updated: number[]; removed: number[] }, origin: unknown) => {
     const changed = added.concat(updated, removed)
     if (origin && typeof origin === 'object' && 'awarenessIds' in origin) {
       const st = origin as ConnState
@@ -177,18 +170,13 @@ export class Room {
     for (const st of this.conns.values()) send(st.ws, msg)
   }
 
-  /** Remember which blocks people are typing in, so the agent can step around them. */
   private onDeep = (events: Array<Y.YEvent<any>>, tr: Y.Transaction) => {
-    const o = tr.origin as Origin | null
-    if (!o || (o as any).kind !== 'session') return
-    const frag = getFragment(this.doc)
+    const o = tr.origin as SessionOrigin | null
+    if (!o || o.kind !== 'session' || o.conn.session.kind !== 'human') return
     const at = Date.now()
     for (const ev of events) {
-      const el = topBlock(ev.target, frag)
-      if (el) {
-        const id = blockId(el)
-        if (id) this.lastHumanEdit.set(id, { at, actor: o.actor })
-      }
+      const block = enclosingBlock(ev.target)
+      if (block) this.lastHumanEdit.set(blockIdOf(block), { at, session: o.conn.session.id })
     }
   }
 
@@ -199,33 +187,29 @@ export class Room {
       try {
         this.onMessage(st, new Uint8Array(data.buffer, data.byteOffset, data.byteLength))
       } catch (err) {
-        this.opts.log('bad message', { docId: this.docId, session: st.sessionId, err: String(err) })
+        this.opts.log('bad message', { docId: this.docId, session: st.session.id, err: String(err) })
         st.ws.close(4400, 'bad message')
       }
     })
     st.ws.on('close', () => this.removeConn(st))
-    send(
-      st.ws,
-      encode((e) => {
-        encoding.writeVarUint(e, MSG_SYNC)
-        syncProtocol.writeSyncStep1(e, this.doc)
-      }),
-    )
+    send(st.ws, encode((e) => { encoding.writeVarUint(e, MSG_SYNC); syncProtocol.writeSyncStep1(e, this.doc) }))
     const states = this.awareness.getStates()
     if (states.size) {
-      send(
-        st.ws,
-        encode((e) => {
-          encoding.writeVarUint(e, MSG_AWARENESS)
-          encoding.writeVarUint8Array(e, awarenessProtocol.encodeAwarenessUpdate(this.awareness, [...states.keys()]))
-        }),
-      )
+      send(st.ws, encode((e) => {
+        encoding.writeVarUint(e, MSG_AWARENESS)
+        encoding.writeVarUint8Array(e, awarenessProtocol.encodeAwarenessUpdate(this.awareness, [...states.keys()]))
+      }))
     }
   }
 
   private removeConn(st: ConnState) {
     if (!this.conns.delete(st.ws)) return
     if (st.awarenessIds.size) awarenessProtocol.removeAwarenessStates(this.awareness, [...st.awarenessIds], null)
+  }
+
+  private reject(st: ConnState, code: number, reason: string, extra: Record<string, unknown> = {}) {
+    this.opts.log('write refused', { docId: this.docId, session: st.session.id, kind: st.session.kind, reason, ...extra })
+    st.ws.close(code, reason)
   }
 
   private onMessage(st: ConnState, msg: Uint8Array) {
@@ -235,100 +219,76 @@ export class Room {
       const syncType = decoding.readVarUint(dec)
       if (syncType === syncProtocol.messageYjsSyncStep1) {
         const sv = decoding.readVarUint8Array(dec)
-        send(
-          st.ws,
-          encode((e) => {
-            encoding.writeVarUint(e, MSG_SYNC)
-            syncProtocol.writeSyncStep2(e, this.doc, sv)
-          }),
-        )
-      } else if (syncType === syncProtocol.messageYjsSyncStep2 || syncType === syncProtocol.messageYjsUpdate) {
-        const update = decoding.readVarUint8Array(dec)
-        const check = checkUpdateAuthor(update, new Set([st.clientId]))
-        if (!check.ok) {
-          this.opts.log('rejected update with foreign client id', { docId: this.docId, session: st.sessionId, foreign: check.foreign })
-          st.ws.close(4403, 'foreign client id')
-          return
-        }
-        Y.applyUpdate(this.doc, update, { kind: 'session', conn: st, actor: st.clientId } satisfies Origin)
+        send(st.ws, encode((e) => { encoding.writeVarUint(e, MSG_SYNC); syncProtocol.writeSyncStep2(e, this.doc, sv) }))
+        return
       }
+      if (syncType !== syncProtocol.messageYjsSyncStep2 && syncType !== syncProtocol.messageYjsUpdate) return
+      const update = decoding.readVarUint8Array(dec)
+      // every write is checked, including writes sent during the initial sync
+      if (this.revoked.has(st.session.id)) return this.reject(st, 4403, 'session revoked')
+      if (!this.healthy) return this.reject(st, 4503, 'room paused')
+      if (this.state !== 'ready' && st.session.kind !== 'system') return this.reject(st, 4423, 'room initializing')
+      const d = checkUpdateBinding(
+        update,
+        st.session.id,
+        (c) => this.owners.get(c) ?? null,
+        (c) => {
+          const o = this.owners.get(c)
+          return !!o && this.revoked.has(o)
+        },
+      )
+      if (!d.ok) return this.reject(st, 4403, d.reason, { clients: d.clients })
+      for (const c of d.bind) {
+        this.owners.set(c, st.session.id)
+        const s = st.session
+        this.enqueue(async () => {
+          const ok = await this.opts.store.bindActor({ client_id: c, doc_id: this.docId, session_id: s.id, kind: s.kind, user_id: s.user_id, task_id: s.task_id })
+          if (!ok) this.opts.log('client id already bound in store', { docId: this.docId, client: c })
+        })
+      }
+      Y.applyUpdate(this.doc, update, { kind: 'session', conn: st } satisfies SessionOrigin)
     } else if (type === MSG_AWARENESS) {
       awarenessProtocol.applyAwarenessUpdate(this.awareness, decoding.readVarUint8Array(dec), st)
     }
   }
 
-  // ------------------------------------------------------------ server-authored writes
-  transactAs<T>(actor: number, origin: Origin, fn: () => T): T {
-    const prev = this.doc.clientID
-    this.doc.clientID = actor
-    try {
-      let out!: T
-      this.doc.transact(() => {
-        out = fn()
-      }, origin)
-      return out
-    } finally {
-      this.doc.clientID = prev
-    }
+  // ------------------------------------------------------------ control
+  revokeSessions(ids: string[]) {
+    for (const id of ids) this.revoked.add(id)
+    for (const st of this.conns.values()) if (ids.includes(st.session.id)) st.ws.close(4403, 'session revoked')
+    this.waiters = this.waiters.filter((w) => {
+      if (!ids.includes(w.session)) return true
+      w.resolve((this.sessionUpdates.get(w.session) ?? 0) > 0)
+      return false
+    })
   }
 
-  /**
-   * The controlled write entry point. Synchronous on purpose: the room is the
-   * serial executor, so check-then-write cannot race with other updates.
-   */
-  applyOp(req: OpRequest): Receipt {
-    const prior = this.receipts.get(req.op_id)
-    if (prior) return prior
-    const base = { op_id: req.op_id, doc_id: this.docId, task_id: req.task_id, at: new Date().toISOString() }
-    const done = (r: Receipt): Receipt => {
-      if (!(r.reason && TRANSIENT.has(r.reason))) this.receipts.set(r.op_id, r)
-      return r
-    }
-    if (!this.healthy) return done({ ...base, status: 'denied', reason: 'persistence_unhealthy' })
-    const task = this.tasks.get(req.task_id)
-    if (!task) return done({ ...base, status: 'denied', reason: 'unknown_task' })
-    if (req.task_epoch !== task.epoch) return done({ ...base, status: 'denied', reason: 'stale_epoch' })
-    if (task.status !== 'running') return done({ ...base, status: 'denied', reason: 'task_not_running' })
-    const op = req.op
-    if (!op || op.kind !== 'replace_text') return done({ ...base, status: 'unsupported', reason: 'unknown_op_kind' })
-    const pre = checkReplace(this.doc, op)
-    if (!pre.ok) return done({ ...base, status: 'conflict', reason: pre.reason, block_id: op.block_id })
-    const recent = this.lastHumanEdit.get(op.block_id)
-    const age = recent ? Date.now() - recent.at : Infinity
-    if (age < this.opts.activeEditMs) {
-      return done({ ...base, status: 'conflict', reason: 'active_editing', block_id: op.block_id, retry_after_ms: this.opts.activeEditMs - age })
-    }
-    if (op.length === 0 && !op.text) return done({ ...base, status: 'no_op', block_id: op.block_id })
-    let captured: Uint8Array[] = []
-    this.capture = []
-    try {
-      this.transactAs(task.actor, { kind: 'actor', actor: task.actor, opId: req.op_id, taskId: req.task_id }, () =>
-        applyReplace(pre.el, pre.xt, op),
-      )
-    } catch (err) {
-      return done({ ...base, status: 'failed', reason: String(err), block_id: op.block_id })
-    } finally {
-      captured = this.capture ?? []
-      this.capture = null
-    }
-    const inserted = captured.flatMap((u) => insertedRanges(u))
-    return done({ ...base, status: 'applied', block_id: op.block_id, revision: this.seq, inserted })
+  /** Resolves true once the session has written at least one update. */
+  waitForSessionWrite(session: string, timeoutMs: number): Promise<boolean> {
+    if ((this.sessionUpdates.get(session) ?? 0) > 0) return Promise.resolve(true)
+    return new Promise((resolve) => {
+      const w = { session, resolve }
+      this.waiters.push(w)
+      setTimeout(() => {
+        if (this.waiters.includes(w)) {
+          this.waiters = this.waiters.filter((x) => x !== w)
+          resolve(false)
+        }
+      }, timeoutMs)
+    })
   }
 
-  /** Synchronously stop a task: later operations with the old epoch are refused. */
-  stopTask(taskId: string, fallback: RoomTask): RoomTask {
-    const cur = this.tasks.get(taskId) ?? fallback
-    const next: RoomTask = { ...cur, epoch: cur.epoch + 1, status: 'cancelled' }
-    this.tasks.set(taskId, next)
-    return next
-  }
-
-  revert(cs: ChangeSet, actor: number, taskId: string | null): RevertReport {
-    return revertChangeSet(this.doc, cs, { actorClient: actor, origin: { kind: 'actor', actor, taskId } satisfies Origin })
+  activity(windowMs = 60_000): Record<string, number> {
+    const now = Date.now()
+    const out: Record<string, number> = {}
+    for (const [id, e] of this.lastHumanEdit) if (now - e.at < windowMs) out[id] = now - e.at
+    return out
   }
 
   status() {
-    return { seq: this.seq, persisted_seq: this.persistedSeq, healthy: this.healthy, connections: this.conns.size }
+    const people = new Set<string>()
+    for (const st of this.conns.values()) if (st.session.kind === 'human' && st.session.user_id) people.add(st.session.user_id)
+    return { seq: this.seq, persisted_seq: this.persistedSeq, healthy: this.healthy, state: this.state, connections: this.conns.size, people: people.size }
   }
 }
 

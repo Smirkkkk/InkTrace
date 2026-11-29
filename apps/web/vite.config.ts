@@ -2,7 +2,8 @@ import { defineConfig } from 'vite'
 
 export default defineConfig({
   resolve: {
-    dedupe: ['yjs', 'y-protocols', 'lib0', 'prosemirror-model', 'prosemirror-state', 'prosemirror-view'],
+    // SuperDoc refuses to open a room if two copies of Yjs are loaded
+    dedupe: ['yjs', 'y-protocols', 'lib0'],
   },
   server: {
     host: '127.0.0.1',
@@ -13,6 +14,7 @@ export default defineConfig({
   },
   build: {
     target: 'es2022',
-    sourcemap: true,
+    sourcemap: false,
+    chunkSizeWarningLimit: 8000,
   },
 })

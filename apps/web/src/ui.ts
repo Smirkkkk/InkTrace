@@ -1,0 +1,116 @@
+/** Small DOM helpers, icons, toasts and modals (no framework). */
+
+export const esc = (s: unknown) =>
+  String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]!)
+
+const ICONS: Record<string, string> = {
+  plus: '<path d="M12 5v14M5 12h14"/>',
+  home: '<path d="M3 11l9-7 9 7"/><path d="M5 10v10h14V10"/>',
+  file: '<path d="M14 3H6a1 1 0 0 0-1 1v16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V8z"/><path d="M14 3v5h5"/>',
+  upload: '<path d="M12 16V4M7 9l5-5 5 5"/><path d="M5 20h14"/>',
+  download: '<path d="M12 4v12M7 11l5 5 5-5"/><path d="M5 20h14"/>',
+  share: '<circle cx="6" cy="12" r="2.5"/><circle cx="18" cy="6" r="2.5"/><circle cx="18" cy="18" r="2.5"/><path d="M8.2 10.9l7.6-3.8M8.2 13.1l7.6 3.8"/>',
+  history: '<path d="M3 12a9 9 0 1 0 3-6.7"/><path d="M3 4v4h4"/><path d="M12 8v4l3 2"/>',
+  users: '<circle cx="9" cy="8" r="3.5"/><path d="M2.5 20a6.5 6.5 0 0 1 13 0"/><circle cx="17" cy="9" r="2.5"/><path d="M16 14.2a5 5 0 0 1 5.5 5.8"/>',
+  spark: '<path d="M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8z"/><path d="M19 15l.8 2.2L22 18l-2.2.8L19 21l-.8-2.2L16 18l2.2-.8z"/>',
+  source: '<path d="M4 6h16M4 12h10M4 18h7"/><path d="M17 15l3 3-3 3"/>',
+  stop: '<rect x="6" y="6" width="12" height="12" rx="1.5"/>',
+  undo: '<path d="M9 14L4 9l5-5"/><path d="M4 9h11a5 5 0 0 1 0 10h-3"/>',
+  locate: '<circle cx="12" cy="12" r="3"/><path d="M12 2v4M12 18v4M2 12h4M18 12h4"/>',
+  search: '<circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/>',
+  folder: '<path d="M3 7a1 1 0 0 1 1-1h5l2 2h9a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1z"/>',
+  user: '<circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/>',
+  logout: '<path d="M15 4h4v16h-4"/><path d="M10 8l-4 4 4 4M6 12h10"/>',
+  x: '<path d="M6 6l12 12M18 6L6 18"/>',
+  chevron: '<path d="M6 9l6 6 6-6"/>',
+  sidebar: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/>',
+  panel: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M15 4v16"/>',
+  check: '<path d="M5 12l5 5L20 7"/>',
+  alert: '<path d="M12 9v4M12 17h.01"/><path d="M10.3 3.9L2.4 18a2 2 0 0 0 1.7 3h15.8a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/>',
+  sample: '<path d="M4 5h16v14H4z"/><path d="M8 9h8M8 13h8M8 17h5"/>',
+}
+
+export const icon = (name: string) => `<svg class="i" viewBox="0 0 24 24" aria-hidden="true">${ICONS[name] ?? ''}</svg>`
+
+export function hueOf(s: string) {
+  let h = 0
+  for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) >>> 0
+  return h % 360
+}
+export const userColor = (id: string) => `hsl(${(hueOf(id) + 200) % 360} 58% 42%)`
+export const AGENT_COLOR = '#c8102e'
+export const REVERT_COLOR = '#4f6b5d'
+
+export function initials(name: string) {
+  const s = String(name || '?').trim()
+  return /^[\x00-\x7f]/.test(s) ? s.slice(0, 2).toUpperCase() : s.slice(-2)
+}
+
+export function ago(iso: string | number) {
+  const t = typeof iso === 'number' ? iso : Date.parse(iso)
+  const s = Math.max(0, Math.round((Date.now() - t) / 1000))
+  if (s < 45) return '刚刚'
+  const m = Math.round(s / 60)
+  if (m < 60) return `${m} 分钟前`
+  const h = Math.round(m / 60)
+  if (h < 24) return `${h} 小时前`
+  const d = Math.round(h / 24)
+  if (d < 30) return `${d} 天前`
+  return new Date(t).toLocaleDateString()
+}
+
+let toastRoot: HTMLElement | null = null
+export function toast(message: string, kind: 'info' | 'err' = 'info', ms = 4200) {
+  if (!toastRoot) {
+    toastRoot = document.createElement('div')
+    toastRoot.className = 'toasts'
+    toastRoot.setAttribute('role', 'status')
+    document.body.appendChild(toastRoot)
+  }
+  const el = document.createElement('div')
+  el.className = 'toast' + (kind === 'err' ? ' err' : '')
+  el.textContent = message
+  toastRoot.appendChild(el)
+  setTimeout(() => el.remove(), ms)
+}
+
+export function modal(title: string, bodyHtml: string, footerHtml = ''): { root: HTMLElement; close: () => void } {
+  const scrim = document.createElement('div')
+  scrim.className = 'scrim'
+  scrim.innerHTML = `<div class="modal" role="dialog" aria-modal="true" aria-label="${esc(title)}">
+    <header><h3>${esc(title)}</h3><button class="btn ghost sm" data-close aria-label="关闭">${icon('x')}</button></header>
+    <div class="body">${bodyHtml}</div>${footerHtml ? `<footer>${footerHtml}</footer>` : ''}</div>`
+  const close = () => {
+    scrim.remove()
+    document.removeEventListener('keydown', onKey)
+  }
+  const onKey = (e: KeyboardEvent) => e.key === 'Escape' && close()
+  document.addEventListener('keydown', onKey)
+  scrim.addEventListener('click', (e) => {
+    if (e.target === scrim || (e.target as HTMLElement).closest('[data-close]')) close()
+  })
+  document.body.appendChild(scrim)
+  return { root: scrim, close }
+}
+
+/** Close any open dropdown menus when clicking elsewhere. */
+export function closeMenusOnOutsideClick() {
+  document.addEventListener('click', (e) => {
+    for (const m of document.querySelectorAll<HTMLElement>('.menu[data-open]')) {
+      if (!m.parentElement?.contains(e.target as Node)) {
+        m.removeAttribute('data-open')
+        m.hidden = true
+      }
+    }
+  })
+}
+
+export function toggleMenu(menu: HTMLElement) {
+  const open = menu.hidden
+  for (const m of document.querySelectorAll<HTMLElement>('.menu[data-open]')) {
+    m.hidden = true
+    m.removeAttribute('data-open')
+  }
+  menu.hidden = !open
+  if (open) menu.setAttribute('data-open', '')
+}

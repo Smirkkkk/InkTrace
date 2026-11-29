@@ -1,55 +1,68 @@
 /**
- * The shared document model for M0: a ProseMirror-compatible Y.XmlFragment
- * (the layout y-prosemirror uses) whose top-level children are blocks
- * (`paragraph`, `heading`) carrying a stable `id` attribute and one Y.XmlText.
+ * Read-only view of a SuperDoc v2 room (the "typed" content model).
  *
- * SuperDoc also binds ProseMirror to Yjs, so the same block/text walk applies
- * once its schema mapping is verified (see docs/spec v0.4, M0).
+ * Layout verified against superdoc 2.36 / @superdoc/sdk 2.33 (see docs/notes/superdoc-room.md):
+ *
+ *   content: Y.Map
+ *     "<docId>::story::main:word_document.xml": Y.Map
+ *        blocks: Y.Array<Y.Map>       one map per paragraph (table-cell paragraphs included)
+ *          blockId: "00000003"         stable node id (also the Document API nodeId)
+ *          blockKind: "paragraph"
+ *          styleRef: "Heading1"
+ *          text: Y.Text                visible text; run formatting as format attributes
+ *        order: Y.Map<blockId, index>
+ *     "<docId>::styles::word_styles.xml": Y.Map  records.styles.<styleId>.name
+ *
+ * All writes go through the SuperDoc runtime (browser editor or SDK) so its
+ * own invariants stay intact; InkTrace only reads this structure.
  */
 import * as Y from 'yjs'
 
-export const FRAGMENT = 'prosemirror'
 export const OBJECT_CHAR = '￼'
 
 export interface BlockInfo {
   id: string
-  type: string
+  kind: string
+  style: string | null
   index: number
   text: string
   hash: string
-  level?: number
 }
 
-export interface SeedBlock {
+export interface OutlineItem {
   id: string
-  type?: 'paragraph' | 'heading'
-  level?: number
+  level: number
   text: string
 }
 
-export function getFragment(doc: Y.Doc): Y.XmlFragment {
-  return doc.getXmlFragment(FRAGMENT)
+function contentMap(doc: Y.Doc): Y.Map<any> {
+  return doc.getMap('content')
 }
 
-/** Plain text of a Y.XmlText; embeds count as one object character. */
-export function textOf(xt: Y.XmlText): string {
-  let s = ''
-  for (const d of xt.toDelta() as Array<{ insert: unknown }>) {
-    s += typeof d.insert === 'string' ? d.insert : OBJECT_CHAR
+export function mainStory(doc: Y.Doc): Y.Map<any> | null {
+  for (const [key, value] of contentMap(doc)) {
+    if (key.includes('::story::main:') && value instanceof Y.Map) return value
   }
-  return s
+  return null
 }
 
-export function blockText(el: Y.XmlElement): string {
-  let s = ''
-  for (const child of el.toArray()) {
-    if (child instanceof Y.XmlText) s += textOf(child)
-    else s += OBJECT_CHAR
-  }
-  return s
+export function storyBlocks(doc: Y.Doc): Y.Map<any>[] {
+  const story = mainStory(doc)
+  const blocks = story?.get('blocks')
+  if (!(blocks instanceof Y.Array)) return []
+  return blocks.toArray().filter((b): b is Y.Map<any> => b instanceof Y.Map)
 }
 
-/** 53-bit string hash (cyrb53) plus length; used as a content precondition. */
+export function blockTextType(block: Y.Map<any>): Y.Text | null {
+  const t = block.get('text')
+  return t instanceof Y.Text ? t : null
+}
+
+export function blockIdOf(block: Y.Map<any>): string {
+  return String(block.get('blockId') ?? '')
+}
+
+/** 53-bit string hash (cyrb53) plus length; a content precondition and change detector. */
 export function textHash(str: string): string {
   let h1 = 0xdeadbeef
   let h2 = 0x41c6ce57
@@ -66,72 +79,74 @@ export function textHash(str: string): string {
   return n.toString(16).padStart(14, '0') + ':' + str.length
 }
 
-export function blockId(el: Y.XmlElement): string | null {
-  const id = el.getAttribute('id')
-  return typeof id === 'string' && id ? id : null
+export function textOf(t: Y.Text | null): string {
+  if (!t) return ''
+  let s = ''
+  for (const d of t.toDelta() as Array<{ insert: unknown }>) s += typeof d.insert === 'string' ? d.insert : OBJECT_CHAR
+  return s
 }
 
 export function listBlocks(doc: Y.Doc): BlockInfo[] {
-  const out: BlockInfo[] = []
-  getFragment(doc)
-    .toArray()
-    .forEach((el, index) => {
-      if (!(el instanceof Y.XmlElement)) return
-      const id = blockId(el)
-      if (!id) return
-      const text = blockText(el)
-      const level = el.getAttribute('level') as unknown
-      out.push({
-        id,
-        type: el.nodeName,
-        index,
-        text,
-        hash: textHash(text),
-        ...(typeof level === 'number' ? { level } : {}),
-      })
-    })
-  return out
-}
-
-export function findBlock(doc: Y.Doc, id: string): { el: Y.XmlElement; index: number } | null {
-  const arr = getFragment(doc).toArray()
-  for (let i = 0; i < arr.length; i++) {
-    const el = arr[i]
-    if (el instanceof Y.XmlElement && blockId(el) === id) return { el, index: i }
-  }
-  return null
-}
-
-/** The block's text node, created on demand (must run inside a transaction to create). */
-export function blockTextNode(el: Y.XmlElement, create = false): Y.XmlText | null {
-  for (const child of el.toArray()) if (child instanceof Y.XmlText) return child
-  if (!create) return null
-  const xt = new Y.XmlText()
-  el.insert(0, [xt])
-  return xt
-}
-
-export function makeBlock(b: SeedBlock): Y.XmlElement {
-  const el = new Y.XmlElement(b.type ?? 'paragraph')
-  el.setAttribute('id', b.id)
-  if (b.type === 'heading') el.setAttribute('level', (b.level ?? 2) as unknown as string)
-  const xt = new Y.XmlText()
-  if (b.text) xt.insert(0, b.text)
-  el.insert(0, [xt])
-  return el
-}
-
-export function seedBlocks(doc: Y.Doc, blocks: SeedBlock[]): void {
-  const frag = getFragment(doc)
-  doc.transact(() => {
-    frag.insert(frag.length, blocks.map(makeBlock))
+  return storyBlocks(doc).map((b, index) => {
+    const text = textOf(blockTextType(b))
+    const style = b.get('styleRef')
+    return {
+      id: blockIdOf(b),
+      kind: String(b.get('blockKind') ?? 'paragraph'),
+      style: typeof style === 'string' ? style : null,
+      index,
+      text,
+      hash: textHash(text),
+    }
   })
 }
 
-let idCounter = 0
-/** Short random block id (not security relevant). */
-export function newBlockId(): string {
-  idCounter = (idCounter + 1) % 1296
-  const rnd = Math.floor(Math.random() * 2 ** 40).toString(36)
-  return 'b' + rnd + idCounter.toString(36)
+export function findBlock(doc: Y.Doc, id: string): { block: Y.Map<any>; index: number } | null {
+  const all = storyBlocks(doc)
+  for (let i = 0; i < all.length; i++) if (blockIdOf(all[i]) === id) return { block: all[i], index: i }
+  return null
+}
+
+/** styleId -> display name, from the styles shard ("heading 1", "Title", ...). */
+export function styleNames(doc: Y.Doc): Map<string, string> {
+  const out = new Map<string, string>()
+  for (const [key, value] of contentMap(doc)) {
+    if (!key.includes('::styles::') || !(value instanceof Y.Map)) continue
+    const styles = value.get('records')?.get?.('styles')
+    if (!(styles instanceof Y.Map)) continue
+    for (const [id, rec] of styles) {
+      const name = rec instanceof Y.Map ? rec.get('name') : null
+      if (typeof name === 'string') out.set(id, name)
+    }
+  }
+  return out
+}
+
+/** Heading level from a style: Title -> 0, "heading N" -> N; null for body text. */
+export function headingLevel(styleId: string | null, names: Map<string, string>): number | null {
+  if (!styleId) return null
+  const name = (names.get(styleId) ?? styleId).toLowerCase().replace(/\s+/g, ' ')
+  if (name === 'title' || name === '标题') return 0
+  const m = /^(?:heading|标题) ?(\d)$/.exec(name)
+  return m ? Number(m[1]) : null
+}
+
+export function outline(doc: Y.Doc): OutlineItem[] {
+  const names = styleNames(doc)
+  const out: OutlineItem[] = []
+  for (const b of listBlocks(doc)) {
+    const level = headingLevel(b.style, names)
+    if (level !== null && b.text.trim()) out.push({ id: b.id, level, text: b.text.trim() })
+  }
+  return out
+}
+
+/** The block (paragraph map) that contains a Yjs type, if any. */
+export function enclosingBlock(type: unknown): Y.Map<any> | null {
+  let cur: any = type
+  for (let guard = 0; cur && guard < 64; guard++) {
+    if (cur instanceof Y.Map && cur.get('blockId') !== undefined && cur.get('blockKind') !== undefined) return cur
+    cur = cur._item ? cur._item.parent : null
+  }
+  return null
 }

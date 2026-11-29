@@ -10,6 +10,7 @@
     "start": "tsx src/index.ts"
   },
   "dependencies": {
-    "@inktrace/document-core": "0.0.1"
+    "@inktrace/document-core": "0.0.1",
+    "@superdoc/sdk": "2.33.0"
   }
 }

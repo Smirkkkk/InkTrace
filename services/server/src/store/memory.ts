@@ -1,17 +1,32 @@
 /** In-memory store with the same semantics as PgStore; used by tests. */
 import { randomUUID } from 'node:crypto'
 import type { Receipt } from '@inktrace/document-core'
-import type { Actor, ActorView, DocRow, DocState, Session, Store, StoredReceipt, Task, UpdateRow, User } from './types'
+import type {
+  ActorRow,
+  ActorView,
+  DocumentRow,
+  HistoryItem,
+  LoadedDoc,
+  ProjectListItem,
+  ProjectRow,
+  SessionRow,
+  Store,
+  StoredReceipt,
+  Task,
+  UpdateRow,
+  User,
+} from './types'
 
 const now = () => new Date().toISOString()
 
 export class MemoryStore implements Store {
   users = new Map<string, User>()
-  docs = new Map<string, DocRow>()
-  updates = new Map<string, UpdateRow[]>()
+  projects = new Map<string, ProjectRow>()
+  documents = new Map<string, DocumentRow>()
+  sessions = new Map<string, SessionRow>()
+  actors = new Map<string, ActorRow>() // `${doc}:${client}`
+  updates = new Map<string, Array<UpdateRow & { at: string }>>()
   snapshots = new Map<string, { seq: number; state: Uint8Array }>()
-  actors = new Map<number, Actor>()
-  sessions = new Map<string, Session>()
   tasks = new Map<string, Task>()
   receipts = new Map<string, StoredReceipt>()
 
@@ -28,49 +43,68 @@ export class MemoryStore implements Store {
     return this.users.get(id) ?? null
   }
 
-  async createDoc(d: { id: string; title: string; created_by: string | null }) {
-    const row = { ...d, created_at: now() }
-    this.docs.set(d.id, row)
-    return row
+  async createProject(p: { id: string; title: string; owner_id: string | null }) {
+    const row = { ...p, created_at: now(), updated_at: now() }
+    this.projects.set(p.id, row)
+    return { ...row }
   }
-  async getDoc(id: string) {
-    return this.docs.get(id) ?? null
+  async getProject(id: string) {
+    const p = this.projects.get(id)
+    return p ? { ...p } : null
   }
-  async listDocs() {
-    return [...this.docs.values()].sort((a, b) => b.created_at.localeCompare(a.created_at))
+  async listProjects(): Promise<ProjectListItem[]> {
+    return [...this.projects.values()]
+      .map((p) => {
+        const docs = [...this.documents.values()].filter((d) => d.project_id === p.id).sort((a, b) => a.created_at.localeCompare(b.created_at))
+        return { ...p, owner_name: p.owner_id ? this.users.get(p.owner_id)?.name ?? null : null, documents: docs.length, main_doc_id: docs[0]?.id ?? null }
+      })
+      .sort((a, b) => b.updated_at.localeCompare(a.updated_at))
+  }
+  async touchProject(id: string) {
+    const p = this.projects.get(id)
+    if (p) p.updated_at = now()
   }
 
-  async loadDocState(docId: string): Promise<DocState> {
-    const snap = this.snapshots.get(docId) ?? null
-    const all = this.updates.get(docId) ?? []
-    const after = all.filter((u) => u.seq > (snap?.seq ?? 0))
-    return {
-      snapshot: snap?.state ?? null,
-      snapshotSeq: snap?.seq ?? 0,
-      updates: after,
-      lastSeq: all.length ? all[all.length - 1].seq : snap?.seq ?? 0,
+  async createDocument(d: Omit<DocumentRow, 'created_at' | 'updated_at'>) {
+    const row = { ...d, created_at: now(), updated_at: now() }
+    this.documents.set(d.id, row)
+    return { ...row }
+  }
+  async getDocument(id: string) {
+    const d = this.documents.get(id)
+    return d ? { ...d } : null
+  }
+  async listDocuments(projectId: string) {
+    return [...this.documents.values()].filter((d) => d.project_id === projectId).sort((a, b) => a.created_at.localeCompare(b.created_at))
+  }
+  async setDocumentState(id: string, state: DocumentRow['state']) {
+    const d = this.documents.get(id)
+    if (d) Object.assign(d, { state, updated_at: now() })
+  }
+
+  async createSession(s: Omit<SessionRow, 'created_at' | 'revoked_at'>) {
+    const row = { ...s, revoked_at: null, created_at: now() }
+    this.sessions.set(s.id, row)
+    return { ...row }
+  }
+  async getSession(id: string) {
+    const s = this.sessions.get(id)
+    return s ? { ...s } : null
+  }
+  async listSessions(docId: string) {
+    return [...this.sessions.values()].filter((s) => s.doc_id === docId).map((s) => ({ ...s }))
+  }
+  async revokeSessions(ids: string[]) {
+    for (const id of ids) {
+      const s = this.sessions.get(id)
+      if (s && !s.revoked_at) s.revoked_at = now()
     }
   }
-  async appendUpdate(docId: string, row: UpdateRow) {
-    let list = this.updates.get(docId)
-    if (!list) this.updates.set(docId, (list = []))
-    list.push(row)
-  }
-  async updatesByActor(docId: string, actor: number) {
-    return (this.updates.get(docId) ?? []).filter((u) => u.actor === actor).map((u) => u.update)
-  }
-  async updatesByOp(opId: string) {
-    const out: Uint8Array[] = []
-    for (const list of this.updates.values()) for (const u of list) if (u.op_id === opId) out.push(u.update)
-    return out
-  }
-  async saveSnapshot(docId: string, seq: number, state: Uint8Array) {
-    this.snapshots.set(docId, { seq, state })
-  }
 
-  async createActor(a: Actor) {
-    if (this.actors.has(a.client_id)) return false
-    this.actors.set(a.client_id, a)
+  async bindActor(a: ActorRow) {
+    const key = `${a.doc_id}:${a.client_id}`
+    if (this.actors.has(key)) return false
+    this.actors.set(key, { ...a })
     return true
   }
   async listActors(docId: string): Promise<ActorView[]> {
@@ -83,14 +117,58 @@ export class MemoryStore implements Store {
       }))
   }
 
-  async createSession(s: Session) {
-    this.sessions.set(s.id, s)
+  async loadDoc(docId: string): Promise<LoadedDoc> {
+    const snap = this.snapshots.get(docId) ?? null
+    const all = this.updates.get(docId) ?? []
+    return {
+      snapshot: snap?.state ?? null,
+      snapshotSeq: snap?.seq ?? 0,
+      updates: all.filter((u) => u.seq > (snap?.seq ?? 0)),
+      lastSeq: all.length ? all[all.length - 1].seq : snap?.seq ?? 0,
+    }
   }
-  async getSession(id: string) {
-    return this.sessions.get(id) ?? null
+  async appendUpdate(docId: string, row: UpdateRow) {
+    let list = this.updates.get(docId)
+    if (!list) this.updates.set(docId, (list = []))
+    list.push({ ...row, at: now() })
+  }
+  async updatesBySessions(docId: string, sessionIds: string[]) {
+    const set = new Set(sessionIds)
+    return (this.updates.get(docId) ?? []).filter((u) => u.session_id && set.has(u.session_id)).map((u) => u.update)
+  }
+  async saveSnapshot(docId: string, seq: number, state: Uint8Array) {
+    this.snapshots.set(docId, { seq, state })
+  }
+  async history(docId: string, limit = 200): Promise<HistoryItem[]> {
+    const groups = new Map<string, HistoryItem>()
+    for (const u of this.updates.get(docId) ?? []) {
+      const key = u.session_id ?? 'maintenance'
+      const s = u.session_id ? this.sessions.get(u.session_id) : null
+      let g = groups.get(key)
+      if (!g) {
+        g = {
+          session_id: u.session_id,
+          kind: s?.kind ?? 'maintenance',
+          user_name: s?.user_id ? this.users.get(s.user_id)?.name ?? null : null,
+          task_id: s?.task_id ?? null,
+          task_title: s?.task_id ? this.tasks.get(s.task_id)?.title ?? null : null,
+          op_id: s?.op_id ?? null,
+          first_seq: u.seq,
+          last_seq: u.seq,
+          updates: 0,
+          first_at: u.at,
+          last_at: u.at,
+        }
+        groups.set(key, g)
+      }
+      g.updates++
+      g.last_seq = u.seq
+      g.last_at = u.at
+    }
+    return [...groups.values()].sort((a, b) => b.last_seq - a.last_seq).slice(0, limit)
   }
 
-  async createTask(t: Parameters<Store['createTask']>[0]) {
+  async createTask(t: Pick<Task, 'id' | 'doc_id' | 'kind' | 'title' | 'params' | 'status' | 'epoch' | 'created_by'>) {
     const row: Task = { ...t, progress: {}, report: null, revert_report: null, reverted_at: null, created_at: now(), updated_at: now() }
     this.tasks.set(t.id, row)
     return { ...row }
@@ -100,7 +178,10 @@ export class MemoryStore implements Store {
     return t ? { ...t } : null
   }
   async listTasks(docId: string) {
-    return [...this.tasks.values()].filter((t) => t.doc_id === docId).sort((a, b) => b.created_at.localeCompare(a.created_at)).map((t) => ({ ...t }))
+    return [...this.tasks.values()]
+      .filter((t) => t.doc_id === docId)
+      .sort((a, b) => b.created_at.localeCompare(a.created_at))
+      .map((t) => ({ ...t }))
   }
   async claimTask() {
     const running = new Set([...this.tasks.values()].filter((t) => t.status === 'running').map((t) => t.doc_id))
@@ -120,13 +201,14 @@ export class MemoryStore implements Store {
   }
 
   async getReceipt(opId: string) {
-    return this.receipts.get(opId) ?? null
+    const r = this.receipts.get(opId)
+    return r ? { ...r } : null
   }
   async saveReceipt(r: Receipt) {
     if (!this.receipts.has(r.op_id)) this.receipts.set(r.op_id, { ...r, reverted_at: null })
   }
   async listReceipts(docId: string, taskId?: string) {
-    return [...this.receipts.values()].filter((r) => r.doc_id === docId && (!taskId || r.task_id === taskId))
+    return [...this.receipts.values()].filter((r) => r.doc_id === docId && (!taskId || r.task_id === taskId)).map((r) => ({ ...r }))
   }
   async markReceiptReverted(opId: string) {
     const r = this.receipts.get(opId)
