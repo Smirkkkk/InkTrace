@@ -55,6 +55,18 @@ An agent task gets a fresh session. Every operation it performs is checked again
 
 The tests replay hundreds of random interleavings of agent and human edits and check that a revert never removes a human's character.
 
+## The agent and its model
+
+The agent worker claims one task at a time. Find and replace needs no model. Any other request becomes an `edit` task: the worker puts the request, the selected passage or the compile message, and as many project files as fit into one prompt, and asks the model for JSON: a short reply and a list of edits, each an exact `find` → `replace` in one file. Models come from `packages/models`: a signed-in Claude Code or Codex run with no tools, or Ollama or an OpenAI-compatible server. Edits that don't match the text, or fall outside a selection, are dropped.
+
+## Review
+
+In review mode the worker writes nothing. It hands the edits to the server, which finds each `find` in the live text (exactly, or allowing different spacing) and splits it into pieces with a word-level diff (`Intl.Segmenter`, so Chinese and Japanese split into words). Each piece is stored as a **proposal** with Yjs relative positions for its start and end, so it follows other people's typing. A proposal is **stale** when the text between its anchors no longer reads as the original.
+
+- **Accept** is one server-side write under a fresh session of the agent task, with a receipt, exactly like a direct agent write; the proposal records who accepted it. So authorship, the PDF hover, stop and revert work the same for reviewed and direct edits.
+- **Reject with a comment** starts a `revise` task: the model sees its old proposal, the comment and the paragraph as it is now, and proposes again. The new proposal replaces pending ones it overlaps.
+- **Stop** and **Revert** discard proposals that were not decided.
+
 ## Compiling
 
 The server writes the project to a build folder and runs `latexmk` inside **bubblewrap**:
@@ -67,7 +79,7 @@ The server writes the project to a build folder and runs `latexmk` inside **bubb
 - **The folder:** InkTrace counts which folder the main file's `\input`, `\documentclass`, `\bibliography` and graphics paths resolve from (the project root, or the main file's own folder), runs there, and searches the other one too.
 - **Fonts and caches.** LuaTeX reads a shared font index from the TeX tree, built by `scripts/setup-tex.sh`, and writes its per-run cache into the job folder.
 
-Results are cached by the content of the project, and one document compiles at a time.
+Results are cached by the content of the project, and one document compiles at a time. Each PDF keeps its SyncTeX file next to it, so a point on a page leads back to a file and line: the server runs `synctex edit` in the same sandbox and maps the path back into the project.
 
 Word import runs pandoc with a custom template and a Lua filter. The document's language is read from its script and from Word's `w:lang` tags, and the LaTeX setup matches it (see [Languages](user-guide.md#languages)). Word export uses the original `.docx` as the style reference when there is one.
 

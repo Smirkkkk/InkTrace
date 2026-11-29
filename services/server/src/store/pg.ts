@@ -2,7 +2,7 @@
 import { randomUUID } from 'node:crypto'
 import pg from 'pg'
 import type { Receipt } from '@inktrace/document-core'
-import type { Invite, 
+import type { Invite, NewProposal, Proposal, ProposalStatus, 
   ActorRow,
   ActorView,
   DocumentRow,
@@ -201,6 +201,30 @@ create table if not exists project_invites (
   uses integer not null default 0
 );
 create index if not exists project_invites_project_idx on project_invites(project_id);
+alter table documents add column if not exists agent_model text;
+alter table documents add column if not exists agent_effort text;
+create table if not exists proposals (
+  seq bigserial,
+  id text primary key,
+  doc_id text not null references documents(id),
+  task_id text not null references tasks(id),
+  group_id text not null,
+  file_id text not null,
+  path text not null,
+  start_rel text not null,
+  end_rel text not null,
+  before text not null,
+  after text not null,
+  why text,
+  status text not null default 'pending' check (status in ('pending','accepted','rejected','superseded','discarded')),
+  comment text,
+  decided_by text references users(id),
+  decided_at timestamptz,
+  revises text,
+  op_id text,
+  created_at timestamptz not null default now()
+);
+create index if not exists proposals_doc_idx on proposals(doc_id, status);
 `
 
 const iso = (v: unknown) => (v instanceof Date ? v.toISOString() : (v as string | null))
@@ -208,6 +232,7 @@ const toTask = (r: any): Task => ({ ...r, epoch: Number(r.epoch), reverted_at: i
 const toDoc = (r: any): DocumentRow => ({ ...r, source_bytes: r.source_bytes === null ? null : Number(r.source_bytes), created_at: iso(r.created_at)!, updated_at: iso(r.updated_at)! })
 const toSession = (r: any): SessionRow => ({ ...r, revoked_at: iso(r.revoked_at), created_at: iso(r.created_at)! })
 const toProject = (r: any): ProjectRow => ({ ...r, created_at: iso(r.created_at)!, updated_at: iso(r.updated_at)!, deleted_at: iso(r.deleted_at ?? null) })
+const toProposal = ({ seq: _seq, ...r }: any): Proposal => ({ ...r, decided_by_name: r.decided_by_name ?? null, decided_at: iso(r.decided_at), created_at: iso(r.created_at)! })
 const toInvite = (r: any): Invite => ({
   id: r.id, project_id: r.project_id, role: r.role, created_by: r.created_by, created_by_name: r.created_by_name ?? null,
   created_at: iso(r.created_at)!, expires_at: iso(r.expires_at)!, revoked_at: iso(r.revoked_at), uses: Number(r.uses),
@@ -378,6 +403,9 @@ export class PgStore implements Store {
   }
   async setDocumentState(id: string, state: DocumentRow['state']) {
     await this.pool.query(`update documents set state = $2, updated_at = now() where id = $1`, [id, state])
+  }
+  async setDocumentAgent(id: string, model: string | null, effort: string | null) {
+    await this.pool.query(`update documents set agent_model = $2, agent_effort = $3 where id = $1`, [id, model, effort])
   }
 
   async createSession(s: Omit<SessionRow, 'created_at' | 'revoked_at'>) {
@@ -570,5 +598,40 @@ export class PgStore implements Store {
       [docId, limit],
     )
     return r.rows.map(({ seq: _seq, ...x }) => ({ ...x, created_at: iso(x.created_at)! }) as ChatMessage)
+  }
+
+  private proposalQuery = `select p.*, u.name as decided_by_name from proposals p left join users u on u.id = p.decided_by`
+  async addProposals(rows: NewProposal[]) {
+    const out: Proposal[] = []
+    for (const r of rows) {
+      await this.pool.query(
+        `insert into proposals(id, doc_id, task_id, group_id, file_id, path, start_rel, end_rel, before, after, why, revises) values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`,
+        [r.id, r.doc_id, r.task_id, r.group_id, r.file_id, r.path, r.start_rel, r.end_rel, r.before, r.after, r.why, r.revises],
+      )
+      out.push((await this.getProposal(r.id))!)
+    }
+    return out
+  }
+  async getProposal(id: string) {
+    const r = await this.pool.query(`${this.proposalQuery} where p.id = $1`, [id])
+    return r.rows[0] ? toProposal(r.rows[0]) : null
+  }
+  async listProposals(docId: string, opts: { taskId?: string; status?: ProposalStatus[] } = {}) {
+    const r = await this.pool.query(
+      `${this.proposalQuery} where p.doc_id = $1 and ($2::text is null or p.task_id = $2) and ($3::text[] is null or p.status = any($3)) order by p.seq`,
+      [docId, opts.taskId ?? null, opts.status ?? null],
+    )
+    return r.rows.map(toProposal)
+  }
+  async decideProposal(id: string, patch: { status: ProposalStatus; decided_by?: string | null; comment?: string | null; op_id?: string | null }) {
+    await this.pool.query(
+      `update proposals set status = $2, decided_at = now(),
+         decided_by = case when $3 then $4 else decided_by end,
+         comment = case when $5 then $6 else comment end,
+         op_id = case when $7 then $8 else op_id end
+       where id = $1`,
+      [id, patch.status, patch.decided_by !== undefined, patch.decided_by ?? null, patch.comment !== undefined, patch.comment ?? null, patch.op_id !== undefined, patch.op_id ?? null],
+    )
+    return this.getProposal(id)
   }
 }

@@ -35,7 +35,9 @@ The workspace has three columns. Each side column can be hidden.
 - **Middle:** the LaTeX source, with the **Agent chat** under it. The view switch at the top shows **Source**, **Split** or **PDF**.
 - **Right:** **Signing**, **Attribution**, **History** and **Members**.
 
-Edits save as you type, and everyone sees everyone's cursor. Two seconds after you stop typing, the project compiles. Errors and warnings are listed under **Log** with file and line; click one to jump to it. The compile status shows which engine ran (for example `lualatex-dev`).
+**From the PDF to the source.** Press and hold, double-click, or ⌘/Ctrl-click anywhere on the PDF, and the editor jumps to the line it came from (SyncTeX), in whichever file that is. This works for text, formulas and tables alike.
+
+Edits save as you type, and everyone sees everyone's cursor. Two seconds after you stop typing, the project compiles. Errors and warnings are listed under **Log** with file and line; click one to jump to it. Errors always show. Warnings are folded into one line per package (for example `tagpdf · 38`), and repeats that differ only in a line number appear once with a count; open a group, or **Expand all**, to read them. The compile status shows which engine ran (for example `lualatex-dev`).
 
 **Download** gives you the PDF, Word (converted from LaTeX), the LaTeX source as a `.zip`, or the imported original.
 
@@ -43,18 +45,31 @@ Edits save as you type, and everyone sees everyone's cursor. Two seconds after y
 
 The agent lives in the chat under the editor. The whole project shares one conversation, so everyone sees what was asked and by whom.
 
-Today the agent does **find and replace across the project**. Type what you want in any interface language, for example:
+Tell it what you want in your own words, in any interface language:
 
-- `method → framework`
-- `Replace “method” with “framework”`
-- `把“方法”替换为“分析框架”`, `「手法」を「枠組み」に置き換えて`, `Ersetze „Methode“ durch „Rahmen“`
+- `Shorten the abstract to 150 words`, `把第二节写得更正式一些`
+- **Select a passage** in the source first, and the agent changes only that passage (the chip above the input says so; click ✕ to lift the limit).
+- In the **Log**, **Hand to agent** next to an error or a warning group asks it to fix that. If it can't be fixed in the source (a package missing on the server, a harmless warning), the agent says so instead.
+- Find and replace still works without a model: `method → framework`, `Replace “method” with “framework”`. Commands, comments and arguments like `\label{…}` and `\cite{…}` are never touched.
 
-The agent changes one occurrence at a time, and you can watch it in the source and the PDF. It skips a paragraph while someone is typing in it and comes back later. It never touches LaTeX commands, comments, or arguments such as `\label{…}`, `\cite{…}` and `\input{…}`.
+**Which model.** The chip above the input shows the model and where the text goes: **text goes to Anthropic** for Claude Code, **to OpenAI** for Codex, **stays on the server** for a local model. Click it to switch: every model the server has is listed (for Claude Code: its own default, Opus, Sonnet, Haiku), with a reasoning-effort row. Your pick applies to your own requests and is remembered in your browser; the project owner can also **make it the project default** for everyone who hasn't picked. The agent gets no tools: it sees the files sent to it and answers with exact edits.
 
-- **Stop** halts the task at once. Changes made so far stay. Anything the agent tries after that, the server refuses.
+**Two modes**, switched above the input:
+
+- **Review** (the default). Nothing is written until a person says so. Each edit is split into pieces, word by word (Chinese and Japanese too), shown struck through and in green in the source, marked yellow on the PDF, and listed in the **Review** panel. For each piece:
+  - **✓ Accept** writes it. It is still the agent's text, recorded under the person who assigned the agent, and also marked as accepted by you.
+  - **✕ Reject** drops it.
+  - **✎ Reject with comment**: write what is wrong. The agent proposes that piece again, following your comment, and the new proposal appears in the same place.
+  - A whole edit or task can be accepted or rejected at once. In the panel, `J`/`K` move between pieces, `A` accepts, `R` rejects, `C` comments.
+  - If someone changes the original text before you decide, the piece is marked **the original text has changed** and can't be accepted; reject it, with a comment if you want the agent to try again.
+- **Edit directly**. The agent writes each edit into the source as it goes.
+
+In both modes:
+
+- **Stop** halts the task at once; the server refuses anything the agent tries afterwards, and proposals not yet reviewed are discarded.
 - **Revert** takes back the whole task, or one change from the task card. Only the agent's characters are removed, and the text it replaced comes back. If a co-author typed inside the agent's text in the meantime, their words stay and you are asked to check by hand.
 
-The agent can't sign or seal. If you ask it to, it says so.
+The agent can't sign or seal, and it is told never to touch signatures. If you ask it to, it says so.
 
 ## Who wrote what
 

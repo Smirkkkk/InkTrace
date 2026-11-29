@@ -213,6 +213,15 @@ describe('TeX toolchain (compile, DOCX import and export)', () => {
     const again = (await api(`/v1/docs/${document.id}/compile`, {})).compile
     expect(again.cached).toBe(true)
     expect(again.hash).toBe(compile.hash)
+
+    // SyncTeX: a point in the body of page 1 leads back to a file and line of the project
+    const paths = (await files(document.id)).map((f) => f.path)
+    const hit = await api(`/v1/docs/${document.id}/synctex?hash=${encodeURIComponent(compile.hash)}&page=1&x=300&y=420`)
+    expect(hit.found).toBe(true)
+    expect(paths).toContain(hit.path)
+    expect(hit.line).toBeGreaterThan(0)
+    // a page that does not exist has no source
+    expect((await api(`/v1/docs/${document.id}/synctex?hash=${encodeURIComponent(compile.hash)}&page=99&x=100&y=100`)).found).toBe(false)
   }, 180_000)
 
   it('reports LaTeX errors with file and line', async (ctx) => {

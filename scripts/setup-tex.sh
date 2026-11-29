@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
-# Add every-language support to a TeX Live install (needs write access to it):
-# language packs, and Noto fonts for the scripts TeX Live has no font for
-# (Devanagari, Thai, Hebrew; SIL Open Font License, checksums pinned), then
-# the LuaTeX font index that the sandboxed compiles read.
+# Prepare a TeX Live install for InkTrace (needs write access to it):
+# - language packs, and Noto fonts for the scripts TeX Live has no font for
+#   (Devanagari, Thai, Hebrew; SIL Open Font License, checksums pinned);
+# - the ACM class and the fonts it asks for (Libertine, Inconsolata,
+#   newtxmath on pdfLaTeX, Libertinus Math on LuaLaTeX);
+# - the LuaTeX font index that the sandboxed compiles read.
 #   scripts/setup-tex.sh /opt/texlive/2026
 set -euo pipefail
 ROOT="${1:?usage: setup-tex.sh <texlive root>}"
@@ -14,7 +16,8 @@ tlmgr install \
   collection-langeuropean collection-langenglish collection-langfrench collection-langgerman \
   collection-langitalian collection-langspanish collection-langportuguese collection-langcyrillic \
   collection-langgreek collection-langarabic collection-langother \
-  noto amiri fonts-tlwg lua-ul luacolor
+  noto amiri fonts-tlwg lua-ul luacolor \
+  acmart libertine inconsolata newtx fontaxes mweights libertinus-fonts libertinus-otf unicode-math
 
 FONTS="$ROOT/texmf-local/fonts/truetype/inktrace-noto"
 mkdir -p "$FONTS"

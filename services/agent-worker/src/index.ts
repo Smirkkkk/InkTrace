@@ -1,5 +1,7 @@
 import { existsSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
+import { createSources } from '@inktrace/models'
+import { runEdit, runReplaceReview, runRevise } from './agent'
 import { httpApi, runReplaceTerm, yjsRuntime } from './worker'
 
 const envFile = fileURLToPath(new URL('../../../.env', import.meta.url))
@@ -15,6 +17,7 @@ const stepMs = Number(process.env.INKTRACE_AGENT_STEP_MS ?? 700)
 const log = (msg: string, extra?: Record<string, unknown>) => console.log(JSON.stringify({ t: new Date().toISOString(), msg, ...extra }))
 const api = httpApi(serverUrl, token)
 const runtime = yjsRuntime(serverUrl.replace(/^http/, 'ws') + '/v1/rooms')
+const models = createSources()
 
 let stopping = false
 for (const sig of ['SIGINT', 'SIGTERM'] as const) process.on(sig, () => (stopping = true))
@@ -28,12 +31,20 @@ while (!stopping) {
       continue
     }
     log('task claimed', { task: task.id, title: task.title })
-    if (task.kind !== 'replace_term') {
+    if (!['replace_term', 'edit', 'revise'].includes(task.kind)) {
       await api.progress(task.id, { status: 'failed', report: { reason: `unsupported task kind ${task.kind}` } })
       continue
     }
     try {
-      const result = await runReplaceTerm(api, runtime, task, { stepMs, log })
+      const opts = { stepMs, log, models }
+      const result =
+        task.kind === 'edit'
+          ? await runEdit(api, runtime, task, opts)
+          : task.kind === 'revise'
+            ? await runRevise(api, runtime, task, opts)
+            : task.params.mode === 'review'
+              ? await runReplaceReview(api, task)
+              : await runReplaceTerm(api, runtime, task, { stepMs, log })
       log('task finished', { task: task.id, ...result })
     } catch (err) {
       log('task crashed', { task: task.id, err: String(err) })

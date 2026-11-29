@@ -1,0 +1,12 @@
+{
+  "name": "@inktrace/models",
+  "version": "0.0.1",
+  "private": true,
+  "type": "module",
+  "license": "AGPL-3.0-only",
+  "description": "Where the agent's model comes from: an agent command line signed in on this server (Claude Code, Codex), or a model this server runs (Ollama, or any OpenAI-compatible server).",
+  "main": "src/index.ts",
+  "exports": {
+    ".": "./src/index.ts"
+  }
+}

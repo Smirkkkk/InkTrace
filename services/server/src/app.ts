@@ -36,15 +36,19 @@ import {
   type Compiler,
   type Receipt,
   type RevertPlan,
+  locateText,
+  wordHunks,
 } from '@inktrace/document-core'
+import * as Y from 'yjs'
+import type { ModelSources } from '@inktrace/models'
 import { BlobStore, mimeOf } from './blobs'
 import { Rooms, type Room } from './room'
 import { TexToolchain, type CompileResult } from './tex'
 import { texLang } from './texlang'
-import { type Intent, parseIntent } from './intent'
+import { type Intent, asksForHelp, parseIntent } from './intent'
 import { L, LocalMsg, MsgError, render, requestLang } from './i18n'
 import { MATCH_THRESHOLD, checkPhoto, cosine, type FaceVerifier } from './face'
-import { ROLES, type SignatureRow, type DocumentRow, type ProjectRow, type Role, type SessionKind, type SessionRow, type Store, type Task, type TaskStatus } from './store/types'
+import { ROLES, type NewProposal, type Proposal, type SignatureRow, type DocumentRow, type ProjectRow, type Role, type SessionKind, type SessionRow, type Store, type Task, type TaskStatus } from './store/types'
 
 export interface AppConfig {
   secret: string
@@ -64,6 +68,8 @@ export interface AppConfig {
   devLogin?: boolean
   /** face analysis for signing; without it nobody can sign or seal */
   face?: FaceVerifier | null
+  /** where the agent's model comes from; without it the agent only finds and replaces */
+  models?: ModelSources | null
   log?: (msg: string, extra?: Record<string, unknown>) => void
 }
 
@@ -224,6 +230,7 @@ export function createApp(store: Store, cfg: AppConfig) {
   const taskChains = new Map<string, Promise<unknown>>()
   const sourcesDir = path.join(cfg.dataDir, 'sources')
   const blobs = new BlobStore(path.join(cfg.dataDir, 'blobs'))
+  const models = cfg.models ?? null
   const tex =
     cfg.tex ??
     new TexToolchain({
@@ -409,7 +416,9 @@ export function createApp(store: Store, cfg: AppConfig) {
       if (TERMINAL.includes(cur.status)) return cur
       const room = await rooms.get(cur.doc_id)
       await revoke(room, await agentSessions(cur))
-      return (await store.updateTask(cur.id, { status: 'cancelled', epoch: cur.epoch + 1 }))!
+      const stopped = (await store.updateTask(cur.id, { status: 'cancelled', epoch: cur.epoch + 1 }))!
+      await discardPending(stopped)
+      return stopped
     })
   }
   const cleanName = (s: string) => s.replace(/[\\/:*?"<>|\u0000-\u001f]/g, '').trim().slice(0, 120)
@@ -559,6 +568,185 @@ export function createApp(store: Store, cfg: AppConfig) {
       unsupported: plan.unsupported,
     }
   }
+
+  // ---------------------------------------------------------------- review
+  // In review mode the agent writes nothing: each edit becomes proposals, one
+  // per changed word run, anchored with Yjs relative positions so they follow
+  // other people's typing. A person accepts (the server then writes it as the
+  // agent's operation, with a receipt), rejects, or rejects with a comment
+  // (the agent proposes again).
+  const b64 = (u: Uint8Array) => Buffer.from(u).toString('base64')
+  const anchor = (t: Y.Text, index: number, assoc: number) => b64(Y.encodeRelativePosition(Y.createRelativePositionFromTypeIndex(t, index, assoc)))
+  const unanchor = (doc: Y.Doc, t: Y.Text, rel: string): number | null => {
+    try {
+      const abs = Y.createAbsolutePositionFromRelativePosition(Y.decodeRelativePosition(Buffer.from(rel, 'base64')), doc)
+      return abs && abs.type === t ? abs.index : null
+    } catch {
+      return null
+    }
+  }
+  /** Where a proposal's original text is now, and whether it still reads the same. */
+  function placeOf(doc: Y.Doc, p: Proposal, texts?: Map<string, string>) {
+    const t = fileById(doc, p.file_id)?.text ?? null
+    if (!t) return { start: null, end: null, stale: true, text: null, line: null }
+    const start = unanchor(doc, t, p.start_rel)
+    const end = unanchor(doc, t, p.end_rel)
+    let s = texts?.get(p.file_id)
+    if (s === undefined) {
+      s = t.toString()
+      texts?.set(p.file_id, s)
+    }
+    const ok = start !== null && end !== null && end >= start && s.slice(start, end) === p.before
+    return { start, end, stale: !ok, text: t, line: start !== null ? s.slice(0, start).split('\n').length : null }
+  }
+  const proposalView = (doc: Y.Doc, p: Proposal, texts = new Map<string, string>()) => {
+    const { start, end, stale, line } = placeOf(doc, p, texts)
+    return { ...p, start, end, stale: p.status === 'pending' ? stale : false, line }
+  }
+  const excerpt = (s: string, n: number) => {
+    const t = s.replace(/\s+/g, ' ').trim()
+    return t.length > n ? t.slice(0, n - 1) + '…' : t
+  }
+
+  /** Turn an agent's edits into proposals. Each edit is one group; each changed word run one proposal. */
+  async function addEdits(t: Task, room: Room, edits: any[], revises: string | null) {
+    const rows: NewProposal[] = []
+    const skipped: Array<{ path: string; reason: string }> = []
+    const covered: Array<{ fileId: string; start: number; end: number }> = []
+    let groups = 0
+    for (const e of edits.slice(0, 300)) {
+      const p = String(e?.path ?? '')
+      const find = String(e?.find ?? '')
+      const replace = String(e?.replace ?? '')
+      const f = (p ? fileByPath(room.doc, p) : null) ?? (e?.file_id ? fileById(room.doc, String(e.file_id)) : null)
+      if (!f?.text) {
+        skipped.push({ path: p, reason: 'file_missing' })
+        continue
+      }
+      if (!find.trim() || find === replace) {
+        skipped.push({ path: f.path, reason: 'empty' })
+        continue
+      }
+      // anchors are taken from the live text in this same synchronous step
+      const hit = locateText(f.text.toString(), find, typeof e.near === 'number' ? e.near : null)
+      if ('error' in hit) {
+        skipped.push({ path: f.path, reason: hit.error })
+        continue
+      }
+      const hunks = wordHunks(hit.match, replace)
+      if (!hunks.length) continue
+      const group = rid('g')
+      groups++
+      covered.push({ fileId: f.id, start: hit.at, end: hit.at + hit.match.length })
+      for (const h of hunks) {
+        const s = hit.at + h.start
+        const en = hit.at + h.end
+        rows.push({
+          id: rid('q'), doc_id: t.doc_id, task_id: t.id, group_id: group, file_id: f.id, path: f.path,
+          start_rel: anchor(f.text, s, s === en ? -1 : 0), end_rel: anchor(f.text, en, -1),
+          before: h.before, after: h.after, why: e.why ? String(e.why).slice(0, 600) : null, revises,
+        })
+      }
+    }
+    // a revision takes the place of the pending pieces it covers
+    if (revises && covered.length) {
+      for (const q of await store.listProposals(t.doc_id, { status: ['pending'] })) {
+        const pl = placeOf(room.doc, q)
+        if (pl.start === null || pl.end === null) continue
+        const hit = covered.some((c) => c.fileId === q.file_id && (pl.start! < c.end && pl.end! > c.start || (pl.start === pl.end && pl.start! >= c.start && pl.start! <= c.end)))
+        if (hit) await store.decideProposal(q.id, { status: 'superseded' })
+      }
+    }
+    const created = await store.addProposals(rows)
+    return { created: created.length, groups, skipped }
+  }
+
+  async function discardPending(t: Task) {
+    for (const p of await store.listProposals(t.doc_id, { taskId: t.id, status: ['pending'] })) await store.decideProposal(p.id, { status: 'discarded' })
+  }
+
+  /** Accept: write `after` in place of `before`, as the agent's operation, with a receipt; the person who accepted is recorded. */
+  async function acceptProposal(uid: string, id: string) {
+    const first = await store.getProposal(id)
+    if (!first) throw new HttpError(404, L('没有找到这处提议'))
+    return onTask('review:' + first.doc_id, async () => {
+      const p = (await store.getProposal(id))!
+      if (p.status !== 'pending') throw new HttpError(409, L('这一处已经处理过了'))
+      const t = await taskOr404(p.task_id)
+      if (t.reverted_at) throw new HttpError(409, L('整个任务已经撤回'))
+      const { room } = await readyRoom(p.doc_id)
+      const opId = 'p:' + p.id
+      const sess = await newSession(p.doc_id, 'agent', t.created_by, t.id, opId)
+      let at = 0
+      try {
+        const pl = placeOf(room.doc, p)
+        if (pl.stale || !pl.text) throw new HttpError(409, L('原文已经改了，这一处不能直接接受；可以拒绝并写意见，让 agent 按现在的文字重新提议'))
+        at = pl.start!
+        room.applyAs(sess, () => {
+          if (pl.end! > pl.start!) pl.text!.delete(pl.start!, pl.end! - pl.start!)
+          if (p.after) pl.text!.insert(pl.start!, p.after)
+        })
+        await room.flush()
+      } finally {
+        await revoke(room, [sess.id])
+      }
+      await store.saveReceipt({ op_id: opId, doc_id: p.doc_id, task_id: t.id, status: 'applied', file_id: p.file_id, path: p.path, before: p.before, after: p.after, start: at, revision: room.seq, session_id: sess.id, at: new Date().toISOString() })
+      await store.touchProject((await docOr404(p.doc_id)).project_id)
+      return (await store.decideProposal(p.id, { status: 'accepted', decided_by: uid, op_id: opId }))!
+    })
+  }
+
+  /** Reject; with a comment, the agent proposes this piece again. */
+  async function rejectProposal(u: UserCtx, id: string, comment: string | null, lang: string, pick: { choice: string; effort: string | null } | null = null) {
+    const first = await store.getProposal(id)
+    if (!first) throw new HttpError(404, L('没有找到这处提议'))
+    return onTask('review:' + first.doc_id, async () => {
+      const p = (await store.getProposal(id))!
+      if (p.status !== 'pending') throw new HttpError(409, L('这一处已经处理过了'))
+      const proposal = (await store.decideProposal(id, { status: 'rejected', decided_by: u.uid, comment }))!
+      if (!comment) return { proposal, task: null }
+      const doc = await docOr404(p.doc_id)
+      const say = (m: LocalMsg, task_id: string | null) => store.addChat({ id: rid('m'), doc_id: doc.id, role: 'agent', user_id: null, text: String(m), i18n: m.toJSON(), task_id })
+      await store.addChat({ id: rid('m'), doc_id: doc.id, role: 'user', user_id: u.uid, text: comment, task_id: null })
+      const ex = excerpt(comment, 40)
+      const orig = await store.getTask(p.task_id)
+      const same = orig?.params.source ? { choice: `${orig.params.source}${orig.params.model ? ':' + orig.params.model : ''}`, effort: (orig.params.effort as string) || null } : null
+      const task = await createModelTask(doc, u, 'revise', { proposal_id: p.id, comment, excerpt: ex, lang, mode: 'review' }, String(L('按意见重改：{0}', ex)), pick ?? same)
+      if (task) await say(L('收到你对“{0}”的意见，我按意见重新提议这一处。', excerpt(p.before || p.after, 30)), task.id)
+      else await say(L('已记下你的意见。服务器上现在没有可用的模型，agent 不能按意见重写；你可以直接改这一处。'), null)
+      return { proposal, task }
+    })
+  }
+
+  /** The model a person picked for their request (`source` or `source:model`, and an effort); refused when it is not available. */
+  async function pickOf(body: any): Promise<{ choice: string; effort: string | null } | null> {
+    const choice = typeof body?.model === 'string' && body.model.trim() ? body.model.trim() : null
+    if (!choice || !models) return null
+    const [src] = choice.split(':')
+    const s = (await models.list()).find((x) => x.id === src)
+    if (!s?.available) throw new HttpError(400, L('这个模型来源现在不可用'))
+    const effort = typeof body.effort === 'string' && body.effort ? body.effort : null
+    if (effort && !s.efforts.includes(effort)) throw new HttpError(400, L('这个模型没有这个思考强度'))
+    return { choice, effort }
+  }
+
+  /** A task for the model: the one the person picked, else the document's default, else the server's. Null when there is none. */
+  async function createModelTask(doc: DocumentRow, u: UserCtx, kind: 'edit' | 'revise', params: Record<string, unknown>, title: string, pick: { choice: string; effort: string | null } | null = null) {
+    const m = models ? await models.resolve(pick?.choice ?? doc.agent_model ?? null).catch(() => null) : null
+    if (!m) return null
+    const effort = pick ? pick.effort ?? '' : doc.agent_effort ?? ''
+    return store.createTask({
+      id: rid('t'),
+      doc_id: doc.id,
+      kind,
+      title: excerpt(title, 80),
+      params: { ...params, user_name: u.name, source: m.source.id, model: m.model, effort: m.source.efforts.includes(effort) ? effort : '', model_name: m.source.name, vendor: m.source.vendor },
+      status: 'queued',
+      epoch: 1,
+      created_by: u.uid,
+    })
+  }
+  const modelLabel = (t: Task) => `${String(t.params.model_name ?? '')}${t.params.model ? ' · ' + String(t.params.model) : ''}`
 
   const compileView = (docId: string, r: CompileResult | null, lang: string) =>
     r && {
@@ -887,9 +1075,23 @@ export function createApp(store: Store, cfg: AppConfig) {
   })
 
   on('POST', '/v1/docs/:docId/settings', async (ctx) => {
-    const u = (await onDoc(ctx, ctx.params.docId, 'edit')).u!
+    const { u: who, role, doc: docRow } = await onDoc(ctx, ctx.params.docId, 'edit')
+    const u = who!
     const { room } = await readyRoom(ctx.params.docId)
     const body = (await ctx.body()) ?? {}
+    if (body.agent_model !== undefined || body.agent_effort !== undefined) {
+      if (role !== 'owner') throw new HttpError(403, L('只有项目所有者可以选择 agent 用的模型：它决定文字发到哪里'))
+      const choice = body.agent_model === undefined ? docRow.agent_model ?? null : body.agent_model ? String(body.agent_model) : null
+      const effort = body.agent_effort === undefined ? docRow.agent_effort ?? null : body.agent_effort ? String(body.agent_effort) : null
+      if (choice) {
+        const [src] = choice.split(':')
+        const s = models ? (await models.list()).find((x) => x.id === src) : null
+        if (!s || !s.available) throw new HttpError(400, L('这个模型来源现在不可用'))
+        if (effort && !s.efforts.includes(effort)) throw new HttpError(400, L('这个模型没有这个思考强度'))
+      }
+      await store.setDocumentAgent(docRow.id, choice, effort)
+      if (body.compiler === undefined && body.main === undefined) return { agent_model: choice, agent_effort: effort }
+    }
     const compiler = body.compiler as Compiler | undefined
     if (compiler !== undefined && !COMPILERS.includes(compiler)) throw new HttpError(400, L('不支持的编译器'))
     const main = body.main as string | undefined
@@ -916,7 +1118,9 @@ export function createApp(store: Store, cfg: AppConfig) {
     const { room, doc } = await readyRoom(ctx.params.docId)
     const chars = charsByClient(room.doc)
     const title = await taskTitles(doc.id, ctx.lang)
-    const actors = (await store.listActors(doc.id)).map((a) => ({ ...a, task_title: title(a.task_id, a.task_title), chars: chars.get(a.client_id) ?? 0 }))
+    const accepted = await acceptedBy(doc.id)
+    const opOf = new Map((await store.listSessions(doc.id)).map((s) => [s.id, s.op_id]))
+    const actors = (await store.listActors(doc.id)).map((a) => ({ ...a, task_title: title(a.task_id, a.task_title), chars: chars.get(a.client_id) ?? 0, accepted_by: accepted.get(opOf.get(a.session_id) ?? '') ?? null }))
     return { actors }
   })
 
@@ -925,14 +1129,24 @@ export function createApp(store: Store, cfg: AppConfig) {
     const tasks = new Map((await store.listTasks(docId)).map((t) => [t.id, t]))
     return (taskId: string | null, stored: string | null) => {
       const t = taskId ? tasks.get(taskId) : undefined
-      return t?.kind === 'replace_term' ? render(L('把“{0}”替换为“{1}”', String(t.params.find ?? ''), String(t.params.replace ?? '')), lang) : stored
+      if (t?.kind === 'replace_term') return render(L('把“{0}”替换为“{1}”', String(t.params.find ?? ''), String(t.params.replace ?? '')), lang)
+      if (t?.kind === 'revise') return render(L('按意见重改：{0}', String(t.params.excerpt ?? '')), lang)
+      return t?.title ?? stored
     }
+  }
+  /** accepted proposals: operation id → who accepted */
+  async function acceptedBy(docId: string) {
+    return new Map((await store.listProposals(docId, { status: ['accepted'] })).map((p) => [p.op_id ?? '', p.decided_by_name ?? '']))
   }
 
   on('GET', '/v1/docs/:docId/history', async (ctx) => {
     const { doc } = await onDoc(ctx, ctx.params.docId, 'view')
     const title = await taskTitles(doc.id, ctx.lang)
-    return { history: (await store.history(doc.id)).map((h) => ({ ...h, task_title: title(h.task_id, h.task_title) })) }
+    const accepted = await acceptedBy(doc.id)
+    const rejected = (await store.listProposals(doc.id, { status: ['rejected'] })).map((p) => ({
+      id: p.id, by: p.decided_by_name, at: p.decided_at, comment: p.comment, before: p.before, after: p.after, path: p.path, task_id: p.task_id, task_title: title(p.task_id, null),
+    }))
+    return { history: (await store.history(doc.id)).map((h) => ({ ...h, task_title: title(h.task_id, h.task_title), accepted_by: h.op_id ? accepted.get(h.op_id) ?? null : null })), rejected }
   })
 
   on('GET', '/v1/docs/:docId/activity', async (ctx) => {
@@ -952,6 +1166,19 @@ export function createApp(store: Store, cfg: AppConfig) {
   on('GET', '/v1/docs/:docId/compile', async (ctx) => {
     const { doc } = await onDoc(ctx, ctx.params.docId, 'view')
     return { compile: compileView(doc.id, tex.lastResult(doc.id), ctx.lang) }
+  })
+
+  /** SyncTeX: a point on the PDF → the file and line it came from */
+  on('GET', '/v1/docs/:docId/synctex', async (ctx) => {
+    const { doc } = await onDoc(ctx, ctx.params.docId, 'view')
+    const num = (k: string) => Number(ctx.query.get(k))
+    const page = Math.floor(num('page'))
+    const x = num('x')
+    const y = num('y')
+    const hash = ctx.query.get('hash') || tex.lastResult(doc.id)?.hash || ''
+    if (!(page >= 1) || !Number.isFinite(x) || !Number.isFinite(y) || !hash) throw new HttpError(400, L('需要页码和位置'))
+    const hit = await tex.sourceAt(doc.id, hash, page, x, y)
+    return hit ? { found: true, ...hit } : { found: false }
   })
 
   on('GET', '/v1/docs/:docId/compile/log', async (ctx): Promise<BytesReply> => {
@@ -1012,10 +1239,16 @@ export function createApp(store: Store, cfg: AppConfig) {
   // ---- tasks
   on('GET', '/v1/docs/:docId/tasks', async (ctx) => {
     await onDoc(ctx, ctx.params.docId, 'view')
-    return { tasks: await store.listTasks(ctx.params.docId) }
+    const counts = new Map<string, Record<string, number>>()
+    for (const p of await store.listProposals(ctx.params.docId)) {
+      const c = counts.get(p.task_id) ?? { pending: 0, accepted: 0, rejected: 0, superseded: 0, discarded: 0 }
+      c[p.status]++
+      counts.set(p.task_id, c)
+    }
+    return { tasks: (await store.listTasks(ctx.params.docId)).map((t) => ({ ...t, review: counts.get(t.id) ?? null })) }
   })
 
-  async function createReplaceTask(docId: string, uid: string, find: string, replace: string) {
+  async function createReplaceTask(docId: string, uid: string, find: string, replace: string, mode: 'review' | 'direct' = 'direct') {
     if (!find || find.length > 200 || replace.length > 200) throw new HttpError(400, L('查找内容需要 1 到 200 个字符'))
     if (find === replace) throw new HttpError(400, L('查找和替换的内容相同'))
     return store.createTask({
@@ -1023,7 +1256,7 @@ export function createApp(store: Store, cfg: AppConfig) {
       doc_id: docId,
       kind: 'replace_term',
       title: String(L('把“{0}”替换为“{1}”', find, replace)),
-      params: { find, replace },
+      params: { find, replace, mode },
       status: 'queued',
       epoch: 1,
       created_by: uid,
@@ -1036,7 +1269,7 @@ export function createApp(store: Store, cfg: AppConfig) {
     const body = (await ctx.body()) ?? {}
     const kind = String(body.kind ?? 'replace_term')
     if (kind !== 'replace_term') throw new HttpError(400, L('暂不支持这种任务'))
-    return { task: await createReplaceTask(doc.id, u.uid, String(body.find ?? ''), String(body.replace ?? '')) }
+    return { task: await createReplaceTask(doc.id, u.uid, String(body.find ?? ''), String(body.replace ?? ''), body.mode === 'review' ? 'review' : 'direct') }
   })
 
   // ---- faces: enrol once, then every signature, seal and withdrawal needs a fresh match
@@ -1275,12 +1508,29 @@ export function createApp(store: Store, cfg: AppConfig) {
     return { messages: await store.listChat(doc.id) }
   })
 
+  /** The text a person selected when they wrote to the agent: the agent changes only that. */
+  function scopeOf(room: Room, s: any) {
+    const f = s?.file_id ? fileById(room.doc, String(s.file_id)) : null
+    if (!f?.text || typeof s.start !== 'number' || typeof s.end !== 'number') return null
+    const text = f.text.toString()
+    const start = Math.max(0, Math.min(text.length, Math.floor(s.start)))
+    const end = Math.max(start, Math.min(text.length, Math.floor(s.end)))
+    if (end === start || end - start > 30_000) return null
+    return { file_id: f.id, path: f.path, start, end, text: text.slice(start, end) }
+  }
+  /** A compile error or warning someone handed to the agent. */
+  const issueOf = (i: any) =>
+    i && typeof i.message === 'string'
+      ? { file: typeof i.file === 'string' ? i.file : null, line: Number.isFinite(i.line) ? Number(i.line) : null, level: i.level === 'error' ? 'error' : 'warning', message: i.message.slice(0, 2000), count: Number(i.count) || 1 }
+      : null
+
   on('POST', '/v1/docs/:docId/chat', async (ctx) => {
     const u = (await onDoc(ctx, ctx.params.docId, 'edit')).u!
-    const { doc } = await readyRoom(ctx.params.docId)
+    const { doc, room } = await readyRoom(ctx.params.docId)
     const body = (await ctx.body()) ?? {}
     const text = String(body.text ?? '').trim()
     if (!text || text.length > 2000) throw new HttpError(400, L('消息需要 1 到 2000 个字符'))
+    const mode: 'review' | 'direct' = body.mode === 'direct' ? 'direct' : 'review'
     const mine = await store.addChat({ id: rid('m'), doc_id: doc.id, role: 'user', user_id: u.uid, text, task_id: null })
     const say = (reply: LocalMsg, task_id: string | null = null) => store.addChat({ id: rid('m'), doc_id: doc.id, role: 'agent', user_id: null, text: String(reply), i18n: reply.toJSON(), task_id })
     const titleOf = (t: { params: Record<string, unknown> }) => L('把“{0}”替换为“{1}”', String(t.params.find ?? ''), String(t.params.replace ?? ''))
@@ -1289,8 +1539,13 @@ export function createApp(store: Store, cfg: AppConfig) {
     let reply
     try {
       if (intent.kind === 'replace_term') {
-        const t = await createReplaceTask(doc.id, u.uid, intent.find, intent.replace)
-        reply = await say(L('好的，我把源稿里的“{0}”逐处改成“{1}”。命令、注释和 \\label、\\cite 这类参数不动；有人正在输入的段落先跳过，等他们停下再改。', intent.find, intent.replace), t.id)
+        const t = await createReplaceTask(doc.id, u.uid, intent.find, intent.replace, mode)
+        reply = await say(
+          mode === 'review'
+            ? L('好的，我把源稿里每一处“{0}”标成改为“{1}”的提议，等你逐处审阅：接受、拒绝，或拒绝并写意见。命令、注释和 \\label、\\cite 这类参数不动。', intent.find, intent.replace)
+            : L('好的，我把源稿里的“{0}”逐处改成“{1}”。命令、注释和 \\label、\\cite 这类参数不动；有人正在输入的段落先跳过，等他们停下再改。', intent.find, intent.replace),
+          t.id,
+        )
       } else if (intent.kind === 'stop') {
         const running = (await store.listTasks(doc.id)).find((t) => t.status === 'running' || t.status === 'queued')
         if (!running) reply = await say(L('现在没有正在进行的任务。'))
@@ -1307,6 +1562,7 @@ export function createApp(store: Store, cfg: AppConfig) {
             const stopped = await stopTask(t)
             const report = await revertSessions(stopped.doc_id, await agentSessions(stopped), u.uid, stopped.id)
             for (const rc of await store.listReceipts(stopped.doc_id, stopped.id)) if (rc.status === 'applied') await store.markReceiptReverted(rc.op_id)
+            await discardPending(stopped)
             await store.updateTask(stopped.id, { reverted_at: new Date().toISOString(), revert_report: report })
             return report
           })
@@ -1315,6 +1571,18 @@ export function createApp(store: Store, cfg: AppConfig) {
         }
       } else if (intent.kind === 'sign') {
         reply = await say(L('签字和盖章不能由 agent 代办：必须由本人在“签署”里刷脸确认后亲自签。我做的每一处修改也都记在指派我的人名下。'))
+      } else if (models && !asksForHelp(text)) {
+        const t = await createModelTask(doc, u, 'edit', { instruction: text, mode, lang: ctx.lang, scope: scopeOf(room, body.scope), issue: issueOf(body.issue) }, text, await pickOf(body))
+        if (!t) reply = await say(L('这台服务器上现在没有可用的模型（Claude Code、Codex 或 Ollama），我只能查找替换。管理员在服务器上登录其中一个之后就能用。'))
+        else {
+          const how = mode === 'review' ? L('改动会先作为提议标在源稿里，等你逐处审阅。') : L('改动会直接写进源稿，你可以随时停止或撤回。')
+          const where = t.params.vendor ? L('相关的文字会发给 {0}。', String(t.params.vendor)) : L('模型在这台服务器上运行，文字不出服务器。')
+          reply = await say(L('好的，我请 {0} 来做。{1}{2}', modelLabel(t), how, where), t.id)
+        }
+      } else if (models) {
+        reply = await say(
+          L('你可以直接用自己的话让我改，比如：\n· 把摘要压缩到 150 词\n· 修复日志里的这条警告\n· 方法 → 分析框架（查找替换）\n先选中一段文字，就只改那一段。输入框上方的开关决定改动先给你审阅，还是直接写进源稿。随时可以说“停止”或“撤回”。'),
+        )
       } else {
         reply = await say(
           L('我现在还没有接入语言模型，能做的是：在整个项目里查找替换（逐处修改，可以随时停止或撤回）。可以这样说：\n· 把“方法”替换为“分析框架”\n· agent → 智能体\n· 停止\n· 撤回'),
@@ -1341,6 +1609,7 @@ export function createApp(store: Store, cfg: AppConfig) {
       t = await stopTask(t)
       const report = await revertSessions(t.doc_id, await agentSessions(t), u.uid, t.id)
       for (const r of await store.listReceipts(t.doc_id, t.id)) if (r.status === 'applied') await store.markReceiptReverted(r.op_id)
+      await discardPending(t)
       const task = await store.updateTask(t.id, { reverted_at: new Date().toISOString(), revert_report: report })
       return { task, report }
     })
@@ -1368,7 +1637,104 @@ export function createApp(store: Store, cfg: AppConfig) {
     })
   })
 
+  // ---- review
+  on('GET', '/v1/docs/:docId/proposals', async (ctx) => {
+    const { doc } = await onDoc(ctx, ctx.params.docId, 'view', { worker: true })
+    const { room } = await readyRoom(doc.id)
+    const since = Date.now() - 24 * 3600_000
+    const list = (await store.listProposals(doc.id)).filter((p) => p.status === 'pending' || (p.decided_at && Date.parse(p.decided_at) > since)).slice(-600)
+    const texts = new Map<string, string>()
+    return { proposals: list.map((p) => proposalView(room.doc, p, texts)) }
+  })
+
+  on('GET', '/v1/proposals/:id', async (ctx) => {
+    const p = await store.getProposal(ctx.params.id)
+    if (!p) throw new HttpError(404, L('没有找到这处提议'))
+    await onDoc(ctx, p.doc_id, 'view', { worker: true })
+    const { room } = await readyRoom(p.doc_id)
+    return { proposal: proposalView(room.doc, p) }
+  })
+
+  on('POST', '/v1/proposals/:id/accept', async (ctx) => {
+    const p = await store.getProposal(ctx.params.id)
+    if (!p) throw new HttpError(404, L('没有找到这处提议'))
+    const u = (await onDoc(ctx, p.doc_id, 'edit')).u!
+    const { room } = await readyRoom(p.doc_id)
+    return { proposal: proposalView(room.doc, await acceptProposal(u.uid, p.id)) }
+  })
+
+  on('POST', '/v1/proposals/:id/reject', async (ctx) => {
+    const p = await store.getProposal(ctx.params.id)
+    if (!p) throw new HttpError(404, L('没有找到这处提议'))
+    const u = (await onDoc(ctx, p.doc_id, 'edit')).u!
+    const body = (await ctx.body()) ?? {}
+    const comment = String(body.comment ?? '').trim().slice(0, 2000) || null
+    return rejectProposal(u, p.id, comment, ctx.lang, comment ? await pickOf(body) : null)
+  })
+
+  /** Accept or reject several at once: a sentence, a task, everything. */
+  on('POST', '/v1/docs/:docId/proposals/decide', async (ctx) => {
+    const u = (await onDoc(ctx, ctx.params.docId, 'edit')).u!
+    const body = (await ctx.body()) ?? {}
+    const action = body.action === 'accept' || body.action === 'reject' ? body.action : null
+    if (!action) throw new HttpError(400, L('不支持的操作'))
+    const ids: string[] = Array.isArray(body.ids) ? body.ids.map(String).slice(0, 1000) : []
+    const results: Array<{ id: string; ok: boolean; error?: string }> = []
+    for (const id of ids) {
+      const p = await store.getProposal(id)
+      if (!p || p.doc_id !== ctx.params.docId) {
+        results.push({ id, ok: false, error: render(L('没有找到这处提议'), ctx.lang) })
+        continue
+      }
+      try {
+        if (action === 'accept') await acceptProposal(u.uid, id)
+        else await rejectProposal(u, id, null, ctx.lang)
+        results.push({ id, ok: true })
+      } catch (err) {
+        results.push({ id, ok: false, error: err instanceof HttpError && err.msg ? render(err.msg, ctx.lang) : String((err as Error)?.message ?? err) })
+      }
+    }
+    return { results, done: results.filter((r) => r.ok).length, failed: results.filter((r) => !r.ok).length }
+  })
+
+  /** The model sources this server has, and the one this document uses. */
+  on('GET', '/v1/docs/:docId/agent', async (ctx) => {
+    const { doc, role } = await onDoc(ctx, ctx.params.docId, 'view')
+    const list = models ? await models.list(ctx.query.get('fresh') === '1') : []
+    const cur = models ? await models.resolve(doc.agent_model ?? null).catch(() => null) : null
+    return {
+      sources: list.map(({ id, kind, name, vendor, available, detail, models: ms, efforts }) => ({ id, kind, name, vendor, available, detail, models: ms, efforts })),
+      chosen: doc.agent_model ?? null,
+      effort: doc.agent_effort ?? '',
+      current: cur ? { source: cur.source.id, name: cur.source.name, vendor: cur.source.vendor, model: cur.model } : null,
+      can_change: role === 'owner',
+    }
+  })
+
   // ---- worker
+  on('POST', '/v1/tasks/:taskId/proposals', async (ctx) => {
+    worker(ctx)
+    const body = (await ctx.body()) ?? {}
+    return onTask(ctx.params.taskId, async () => {
+      const t = await taskOr404(ctx.params.taskId)
+      if (t.status !== 'running' || t.epoch !== Number(body.task_epoch)) {
+        return { denied: t.epoch !== Number(body.task_epoch) ? 'stale_epoch' : 'task_not_running' }
+      }
+      const { room } = await readyRoom(t.doc_id)
+      return addEdits(t, room, Array.isArray(body.edits) ? body.edits : [], body.revises ? String(body.revises) : null)
+    })
+  })
+
+  /** The agent's own words in the project chat (a model's reply, in the language it was asked in). */
+  on('POST', '/v1/tasks/:taskId/say', async (ctx) => {
+    worker(ctx)
+    const t = await taskOr404(ctx.params.taskId)
+    const body = (await ctx.body()) ?? {}
+    const text = String(body.text ?? '').trim().slice(0, 6000)
+    if (!text) throw new HttpError(400, L('消息需要 1 到 2000 个字符'))
+    return { message: await store.addChat({ id: rid('m'), doc_id: t.doc_id, role: 'agent', user_id: null, text, task_id: t.id }) }
+  })
+
   on('POST', '/v1/worker/claim', async (ctx) => {
     worker(ctx)
     return { task: await store.claimTask() }

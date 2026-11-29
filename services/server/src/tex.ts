@@ -312,7 +312,10 @@ export class TexToolchain {
         pdf = path.join(outDir, hash.replace(/[^0-9a-z]/gi, '') + '.pdf')
         await copyFile(pdfFile, pdf)
         pdfBytes = st.size
-        await pruneDir(outDir, 4)
+        // keep SyncTeX next to its PDF: a point on the page leads back to a file and line
+        const sync = path.join(cwd, base + '.synctex.gz')
+        if (existsSync(sync)) await copyFile(sync, pdf.replace(/\.pdf$/, '.synctex.gz'))
+        await pruneDir(outDir, 8)
       }
     } catch {
       /* no pdf */
@@ -325,6 +328,29 @@ export class TexToolchain {
     const res: CompileResult = { ok: !!pdf && !issues.some((i) => i.level === 'error'), hash, pdf, pdfBytes, log: log.slice(-200_000), issues, ms: r.ms, at, engine: program, ...(r.timedOut ? { timedOut: true } : {}) }
     this.cfg.log('compile', { docId, engine: program, ok: res.ok, ms: r.ms, issues: issues.length, pdfBytes, code: r.code })
     return res
+  }
+
+  /**
+   * Where a point of a compiled PDF comes from (SyncTeX): `page` from 1, `x`
+   * and `y` in PDF points from the top left. Null when nothing there maps to
+   * a file of the project (a class file, an empty margin).
+   */
+  async sourceAt(docId: string, hash: string, page: number, x: number, y: number): Promise<{ path: string; line: number; column: number } | null> {
+    const outDir = path.join(this.cfg.dataDir, 'pdf', docId)
+    const name = hash.replace(/[^0-9a-z]/gi, '')
+    const pdf = path.join(outDir, name + '.pdf')
+    if (!name || !existsSync(pdf) || !existsSync(path.join(outDir, name + '.synctex.gz'))) return null
+    const bin = this.cfg.texBin ? path.join(this.cfg.texBin, 'synctex') : 'synctex'
+    const r = await this.run(bin, ['edit', '-o', `${page}:${x.toFixed(2)}:${y.toFixed(2)}:${pdf}`], { jobDir: outDir, cwd: outDir, timeoutMs: 15_000 })
+    const input = /^Input:(.+)$/m.exec(r.stdout)?.[1]?.trim()
+    const line = Number(/^Line:(-?\d+)$/m.exec(r.stdout)?.[1])
+    const column = Number(/^Column:(-?\d+)$/m.exec(r.stdout)?.[1] ?? -1)
+    if (!input || !(line > 0)) return null
+    // the build folder holds the project's files under their own paths
+    const jobDir = path.join(this.cfg.dataDir, 'build', docId)
+    const rel = path.relative(jobDir, path.resolve(jobDir, input))
+    if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) return null
+    return { path: rel.split(path.sep).join('/'), line, column }
   }
 
   // ---------------------------------------------------------------- import

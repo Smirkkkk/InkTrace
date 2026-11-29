@@ -19,7 +19,7 @@ You can stop the agent at any moment and take back one of its tasks, or a single
 ## What you can do
 
 - **Write together.** LaTeX source with live cursors, compile to PDF in the browser, upload a `.zip` or `.tex`, or import Word and export back to Word.
-- **Hand work to the agent.** Ask in the chat ("method → analytical framework"); it edits the source change by change, skips paragraphs someone is typing in, and leaves commands, labels and citations alone. Stop it, or revert a task or one change.
+- **Hand work to the agent, and review every change.** Ask in your own words ("shorten the abstract to 150 words"), select a passage first, or hand it a warning from the log. It uses the model your server has: a signed-in Claude Code or Codex, or a local Ollama model. In **Review** mode each change waits, word by word, until someone accepts it, rejects it, or rejects it with a comment for the agent to try again. In **Edit directly** mode it writes straight in. Either way you can stop it, or revert a task or one change.
 - **See who wrote what.** Text is colored by author in the source and on the PDF; hover a passage in the PDF to see who wrote it and in which task.
 - **Sign contracts and bids.** Signature, seal and date blanks are found automatically. Draw, type or upload a signature. Each signature, seal or undo needs the signer's face, and the signing record is hash-chained.
 - **Share and manage projects.** Invite people with a link or by username, as owner, editor, signer or viewer. Deleted projects go to a Trash you can restore from.

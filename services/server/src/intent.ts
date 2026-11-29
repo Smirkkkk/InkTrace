@@ -66,6 +66,10 @@ const REPLACE: Rule[] = [
   { re: /^(.+?)(?:['’]?(?:y?[ıiuü]|n[ıiuü]))?\s+(.+?)\s+(?:ile|olarak)\s+değiştir/i },
 ]
 
+/** The whole message asks what the agent can do (any interface language). */
+const HELP = /^(?:help|\?|？|帮助|帮忙|說明|帮助一下|怎么用|怎麼用|你能做什么|你能做什麼|使い方|ヘルプ|도움말|도움|ayuda|aide|hilfe|aiuto|ajuda|помощь|справка|مساعدة|मदद|bantuan|trợ giúp|ช่วยเหลือ|yardım)$/i
+export const asksForHelp = (input: string) => HELP.test(input.trim()) || HELP.test(input.trim().replace(END, ''))
+
 export function parseIntent(input: string): Intent {
   const text = input.trim().replace(END, '')
   if (STOP.test(text)) return { kind: 'stop' }

@@ -42,8 +42,30 @@ export interface WorkerFile {
 
 export type Activity = Record<string, Array<{ offset: number; ago_ms: number }>>
 
+export interface ProposeResult {
+  created: number
+  groups: number
+  skipped: Array<{ path: string; reason: string }>
+}
+
+export interface EditSpec {
+  path: string
+  file_id?: string
+  find: string
+  replace: string
+  why?: string
+  /** an offset near the intended place, when `find` occurs more than once */
+  near?: number
+}
+
 export interface WorkerApi {
   claim(): Promise<WorkerTask | null>
+  /** review mode: hand edits to the server as proposals (refused once the task is stopped) */
+  propose(taskId: string, epoch: number, edits: EditSpec[], revises?: string | null): Promise<ProposeResult | { denied: string }>
+  /** a message from the agent in the project chat */
+  say(taskId: string, text: string): Promise<void>
+  /** a proposal and where it is now */
+  proposal(id: string): Promise<any>
   files(docId: string): Promise<WorkerFile[]>
   activity(docId: string): Promise<Activity>
   opSession(taskId: string, opId: string, epoch: number): Promise<Creds | { denied: string } | { receipt: Receipt }>
@@ -173,7 +195,7 @@ export async function runReplaceTerm(api: WorkerApi, runtime: DocRuntime, task: 
   return finish(api, task, left === 0 ? 'completed' : 'partial', { applied, total, remaining: left, deferred, conflicts, skipped })
 }
 
-async function finish(api: WorkerApi, task: WorkerTask, status: string, report: Record<string, unknown>) {
+export async function finish(api: WorkerApi, task: WorkerTask, status: string, report: Record<string, unknown>) {
   const res = await api.progress(task.id, { status, report, progress: { applied: report.applied, total: report.total, current_path: null } })
   return { status: res.status, report }
 }
@@ -191,6 +213,9 @@ export function httpApi(serverUrl: string, token: string): WorkerApi {
   }
   return {
     claim: async () => (await call('/v1/worker/claim', {})).task,
+    propose: async (taskId, epoch, edits, revises) => call(`/v1/tasks/${taskId}/proposals`, { task_epoch: epoch, edits, revises: revises ?? null }),
+    say: async (taskId, text) => void (await call(`/v1/tasks/${taskId}/say`, { text })),
+    proposal: async (id) => (await call(`/v1/proposals/${encodeURIComponent(id)}`)).proposal,
     files: async (docId) => (await call(`/v1/docs/${docId}/files?content=1`)).files,
     activity: async (docId) => (await call(`/v1/docs/${docId}/activity`)).files,
     opSession: async (taskId, opId, epoch) => call(`/v1/tasks/${taskId}/ops`, { op_id: opId, task_epoch: epoch }),

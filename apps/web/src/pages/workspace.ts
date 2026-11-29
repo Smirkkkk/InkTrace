@@ -30,6 +30,7 @@ import {
 } from '@inktrace/document-core'
 import { api, auth, uploadFile, withToken, wsBase, ApiError } from '../api'
 import { createEditor, type AuthorMark } from '../editor'
+import { createReview, type ProposalView } from '../review'
 import { PdfViewer, type PdfMark } from '../pdf'
 import { signatureDialog } from '../sign'
 import { captureFace } from '../camera'
@@ -56,8 +57,26 @@ interface Task {
   reverted_at: string | null
   kind?: string
   params?: Record<string, unknown>
+  review?: Record<'pending' | 'accepted' | 'rejected' | 'superseded' | 'discarded', number> | null
   created_by: string | null
   created_at: string
+}
+interface AgentSource {
+  id: string
+  kind: 'agent' | 'local'
+  name: string
+  vendor: string
+  available: boolean
+  detail: string
+  models: Array<{ id: string; name: string }>
+  efforts: string[]
+}
+interface AgentInfo {
+  sources: AgentSource[]
+  chosen: string | null
+  effort: string
+  current: { source: string; name: string; vendor: string; model: string } | null
+  can_change: boolean
 }
 interface Member {
   user_id: string
@@ -73,6 +92,8 @@ interface Actor {
   task_id: string | null
   task_title: string | null
   chars: number
+  /** for an agent's text that went through review: who accepted it */
+  accepted_by?: string | null
 }
 interface Issue {
   level: 'error' | 'warning' | 'badbox'
@@ -113,7 +134,14 @@ const IMAGE = /^image\/(png|jpeg|gif|webp|svg\+xml|bmp)$/
 
 /** Task titles are stored in the source language; show them in the reader's. */
 const taskTitle = (t: { title: string; kind?: string; params?: Record<string, unknown> }) =>
-  t.kind === 'replace_term' && t.params ? tr('把“{0}”替换为“{1}”', String(t.params.find ?? ''), String(t.params.replace ?? '')) : t.title
+  t.kind === 'replace_term' && t.params
+    ? tr('把“{0}”替换为“{1}”', String(t.params.find ?? ''), String(t.params.replace ?? ''))
+    : t.kind === 'revise' && t.params
+      ? tr('按意见重改：{0}', String(t.params.excerpt ?? ''))
+      : t.title
+/** which model a task used, and where its text went */
+const modelLabel = (p?: Record<string, unknown>) => (p?.model_name ? `${String(p.model_name)}${p.model ? ' · ' + String(p.model) : ''}` : '')
+const whereLabel = (vendor: string) => (vendor ? tr('文字发给 {0}', vendor) : tr('文字不出服务器'))
 
 const fileIcon = (p: string) => {
   const e = extOf(p)
@@ -222,6 +250,15 @@ export async function renderWorkspace(app: HTMLElement, projectId: string, docPa
             <ol class="chat-log" id="chat-log"></ol>
             <form class="chat-input" id="chat-form">
               <div class="chat-chips">${PRESETS.map(([f, r]) => `<button type="button" data-say="${esc(f)} → ${esc(r)}">${esc(f)} → ${esc(r)}</button>`).join('')}<button type="button" data-say="${tr('停止')}" data-cmd="stop">${tr('停止')}</button><button type="button" data-say="${tr('撤回')}" data-cmd="revert">${tr('撤回')}</button></div>
+              <div class="chat-bar">
+                <div class="seg sm" id="agent-mode" role="group" aria-label="${tr('agent 怎么改')}">
+                  <button type="button" data-mode="review" title="${tr('agent 的改动先标在源稿里，等你逐处接受、拒绝，或拒绝并写意见')}">${tr('审阅')}</button>
+                  <button type="button" data-mode="direct" title="${tr('agent 直接写进源稿；可以随时停止，或撤回整个任务、其中一处')}">${tr('直接改')}</button>
+                </div>
+                <div class="dd model-dd"><button type="button" class="model-chip" id="agent-model" hidden aria-haspopup="menu"></button><div class="menu model-menu" id="model-menu" role="menu" hidden></div></div>
+                <span class="grow"></span>
+                <span class="sel-chip" id="sel-chip" hidden></span>
+              </div>
               <div class="chat-box">
                 <textarea id="chat-text" rows="1" maxlength="2000" placeholder="${tr('告诉 agent 要改什么，例如：把“方法”替换为“分析框架”（Enter 发送，Shift + Enter 换行）')}"></textarea>
                 <button class="btn primary" type="submit" title="${tr('发送')}">${icon('send')}</button>
@@ -247,12 +284,14 @@ export async function renderWorkspace(app: HTMLElement, projectId: string, docPa
       </section>
       <aside class="ws-right" aria-label="${tr('面板')}">
         <div class="tabs" role="tablist">
+          <button role="tab" data-tab="review" aria-selected="false">${icon('check')}${tr('审阅')}<span class="count" id="review-count" hidden></span></button>
           <button role="tab" data-tab="sign" aria-selected="false">${icon('pen')}${tr('签署')}<span class="count" id="sign-count" hidden></span></button>
           <button role="tab" data-tab="source" aria-selected="true">${icon('source')}${tr('来源')}</button>
           <button role="tab" data-tab="history" aria-selected="false">${icon('history')}${tr('历史')}</button>
           <button role="tab" data-tab="people" aria-selected="false">${icon('users')}${tr('成员')}</button>
           <span class="grow"></span><button class="btn ghost sm tabs-hide" data-hide="right" title="${tr('隐藏右栏 ⌘/Ctrl + Alt + B')}">${icon('chevronRight')}</button>
         </div>
+        <section class="pane" data-pane="review" hidden><div id="review" class="review"></div></section>
         <section class="pane" data-pane="sign" hidden><div id="sign"></div></section>
         <section class="pane" data-pane="source"><div id="source"></div></section>
         <section class="pane" data-pane="history" hidden><div id="history"></div></section>
@@ -277,9 +316,61 @@ export async function renderWorkspace(app: HTMLElement, projectId: string, docPa
     awareness: provider.awareness,
     onCompile: () => compile(),
     onCursor: (l, c) => ($('#cursor').textContent = `${l}:${c}`),
+    onSelection: () => paintSelection(),
+    onProposal: (id, action) => {
+      if (action !== 'focus') return review.act(id, action)
+      showTab('review')
+      review.focus(id, false)
+    },
   })
   const pdf = new PdfViewer($('#pdf'))
   pdf.onZoom = (label) => ($('#zoom-label').textContent = label)
+
+  // ------------------------------------------------------------ review (the agent's proposals)
+  const review = createReview({
+    root: $('#review'),
+    ydoc,
+    docId,
+    canEdit,
+    openAt: (fileId, start, end) => openFile(fileId, start, end),
+    task: (id) => {
+      const t = tasks.find((x) => x.id === id)
+      return { title: t ? taskTitle(t) : tr('任务'), owner: nameOf(t?.created_by ?? null), model: modelLabel(t?.params) }
+    },
+    refresh: async () => {
+      agentJson = ''
+      await pollAgent()
+    },
+    changed: () => {
+      scheduleProposals(0)
+      schedulePdfMarks(0)
+    },
+    onCount: (n) => {
+      const c = $('#review-count')
+      c.hidden = !n
+      c.textContent = String(n)
+    },
+  })
+  let proposalsTimer = 0
+  const scheduleProposals = (ms = 150) => {
+    clearTimeout(proposalsTimer)
+    proposalsTimer = window.setTimeout(() => {
+      const e = currentId ? fileById(ydoc, currentId) : null
+      ed.setProposals(e?.text ? review.marksFor(e.id) : [])
+    }, ms)
+  }
+  let reviewTimer = 0
+  const scheduleReview = (ms = 400) => {
+    clearTimeout(reviewTimer)
+    reviewTimer = window.setTimeout(() => activeTab === 'review' && review.render(), ms)
+  }
+  const onReviewKeys = (e: KeyboardEvent) => {
+    if (activeTab !== 'review' || body.classList.contains('no-right')) return
+    const t = e.target as HTMLElement
+    if (t.closest('input, textarea, select, [contenteditable], .cm-editor, .modal')) return
+    if (review.onKey(e)) e.preventDefault()
+  }
+  window.addEventListener('keydown', onReviewKeys)
 
   // ------------------------------------------------------------ chrome
   // side panels: toggle from the top bar, from the panels themselves, or with ⌘B / ⌘⌥B; remembered
@@ -333,6 +424,7 @@ export async function renderWorkspace(app: HTMLElement, projectId: string, docPa
   }
   app.querySelectorAll<HTMLButtonElement>('[data-view]').forEach((b) => (b.onclick = () => setView(b.dataset.view!)))
   setView(localStorage.getItem('inktrace.view') ?? (matchMedia('(max-width: 900px)').matches ? 'editor' : 'split'))
+  const showTab = (tab: string) => app.querySelector<HTMLButtonElement>(`[data-tab="${tab}"]`)?.click()
   app.querySelectorAll<HTMLButtonElement>('[data-tab]').forEach((b) =>
     b.addEventListener('click', () => {
       activeTab = b.dataset.tab!
@@ -504,6 +596,7 @@ export async function renderWorkspace(app: HTMLElement, projectId: string, docPa
         ed.open(e.text, um, { readOnly: !canEdit, scrollTop: at === undefined ? vs?.scrollTop : undefined, anchor: at ?? vs?.anchor })
         applyDiagnostics()
         scheduleMarks(0)
+        scheduleProposals(0)
       }
       if (at !== undefined) requestAnimationFrame(() => ed.reveal(at, end))
     } else {
@@ -669,7 +762,7 @@ export async function renderWorkspace(app: HTMLElement, projectId: string, docPa
     if (!a) return client === ydoc.clientID ? 'u:' + me.id : 'unknown'
     if (a.kind === 'system') return 'orig'
     if (a.kind === 'human') return 'u:' + a.user_id
-    if (a.kind === 'agent') return 't:' + a.task_id
+    if (a.kind === 'agent') return 't:' + a.task_id + (a.accepted_by ? '|' + a.accepted_by : '')
     return 'r'
   }
   const describeKey = (key: string): { label: string; color: string; cls: string } => {
@@ -677,8 +770,10 @@ export async function renderWorkspace(app: HTMLElement, projectId: string, docPa
     if (key === 'unknown') return { label: tr('未知来源'), color: '#6e609c', cls: '' }
     if (key === 'r') return { label: tr('撤回时恢复'), color: REVERT_COLOR, cls: 'revert' }
     if (key.startsWith('t:')) {
-      const a = [...actors.values()].find((x) => 't:' + x.task_id === key)
-      return { label: `${tr('agent · {0} · 责任人 {1}', a?.task_title ?? tr('任务'), a?.user_name ?? '—')}`, color: AGENT_COLOR, cls: 'agent' }
+      const [task, acceptedBy] = key.slice(2).split('|')
+      const a = [...actors.values()].find((x) => x.task_id === task)
+      const label = tr('agent · {0} · 责任人 {1}', a?.task_title ?? tr('任务'), a?.user_name ?? '—')
+      return { label: acceptedBy ? `${label} · ${tr('{0} 审阅接受', acceptedBy)}` : label, color: AGENT_COLOR, cls: 'agent' }
     }
     const uid = key.slice(2)
     const a = [...actors.values()].find((x) => x.user_id === uid && x.kind === 'human')
@@ -748,18 +843,62 @@ export async function renderWorkspace(app: HTMLElement, projectId: string, docPa
     }
     return marks
   }
+  const PROPOSAL_COLOR = '#fee440'
+  const proposalMarks = (): PdfMark[] => {
+    const placed = review.placed().filter((x) => !x.stale && x.start !== null)
+    if (!placed.length) return []
+    const marks: PdfMark[] = []
+    const proj = projectDocument(ydoc)
+    const ptext = pdfText(pdf.pageTexts)
+    for (const x of placed) {
+      // an insertion has no original text: mark the character before it
+      const a = x.end! > x.start! ? x.start! : Math.max(0, x.start! - 1)
+      const b = x.end! > x.start! ? x.end! : x.start!
+      const pr = projectRange(proj, x.p.file_id, a, Math.max(b, a + 1))
+      if (!pr) continue
+      const hit = locate(proj.text, ptext.text, pr[0], pr[1])
+      if (!hit) continue
+      const title = `<b style="color:${PROPOSAL_COLOR}">${tr('agent 提议 · 待审')}</b><span>${x.p.before ? `<del>${esc(x.p.before)}</del> ` : ''}→ ${x.p.after ? `<ins>${esc(x.p.after)}</ins>` : tr('（删除）')}</span><span>${tr('点击去审阅')}</span>`
+      for (const sg of segments(ptext, hit[0], hit[1])) marks.push({ ...sg, color: PROPOSAL_COLOR, cls: 'prop', title, data: { kind: 'proposal', id: x.p.id } })
+    }
+    return marks
+  }
   const refreshPdfMarks = async () => {
     if (!pdf.pageTexts.length) return
-    pdf.setMarks([...(await authorMarks()), ...spotMarks()])
+    pdf.setMarks([...(await authorMarks()), ...proposalMarks(), ...spotMarks()])
   }
   const schedulePdfMarks = (ms = 500) => {
     clearTimeout(pdfMarksTimer)
     pdfMarksTimer = window.setTimeout(refreshPdfMarks, ms)
   }
-  pdf.onLoaded = () => schedulePdfMarks(0)
+  pdf.onLoaded = () => {
+    schedulePdfMarks(0)
+    if (!localStorage.getItem('inktrace.hint.synctex')) {
+      localStorage.setItem('inktrace.hint.synctex', '1')
+      toast(tr('提示：在 PDF 上按住或双击，就跳到对应的 LaTeX 源码。'), 'info', 7000)
+    }
+  }
+  pdf.onSourceRequest = async (page, x, y) => {
+    const hash = lastCompile?.hash
+    const r = await api<{ found: boolean; path?: string; line?: number }>(
+      `/v1/docs/${docId}/synctex?page=${page}&x=${x.toFixed(2)}&y=${y.toFixed(2)}${hash ? '&hash=' + encodeURIComponent(hash) : ''}`,
+    ).catch(() => null)
+    const f = r?.found && r.path ? fileByPath(ydoc, r.path) : null
+    const text = f?.text?.toString()
+    if (!f || text === undefined || !r?.line) return toast(tr('这里对不到源码（可能是页眉、页码或模板里的内容）'))
+    const lines = text.split('\n')
+    const ln = Math.min(r.line, lines.length)
+    let at = 0
+    for (let i = 0; i < ln - 1; i++) at += lines[i].length + 1
+    if (center.dataset.view === 'pdf') setView('split')
+    openFile(f.id, at, at + lines[ln - 1].length)
+  }
   pdf.onMarkClick = (m) => {
-    const d = m.data as { kind: string; fileId: string; start: number; end: number }
-    if (d?.kind === 'author') openFile(d.fileId, d.start, d.end)
+    const d = m.data as { kind: string; fileId: string; start: number; end: number; id?: string }
+    if (d?.kind === 'proposal') {
+      showTab('review')
+      review.focus(d.id!)
+    } else if (d?.kind === 'author') openFile(d.fileId, d.start, d.end)
     else onSpotClick(m)
   }
   const onSpotClick = (m: PdfMark) => {
@@ -1077,16 +1216,62 @@ export async function renderWorkspace(app: HTMLElement, projectId: string, docPa
     } else if (!c.pdf_url && !lastPdf) pdf.clear(tr('没有生成 PDF，请查看日志里的错误'))
     applyDiagnostics()
   }
+  // Warnings fold into one group per package (tagpdf, acmart …) and repeats that differ only in
+  // standalone numbers (line 17, struct 520; not the 1 in a label a1) show once with a count. Errors always stay open. Open groups survive recompiles.
+  const openGroups = new Set<string>()
+  type IssueRow = { issue: Issue; text: string; n: number; sig: string }
   const renderIssues = () => {
     const c = lastCompile
     if (!c) return
-    const list = c.issues.filter((i) => i.level !== 'badbox').slice(0, 100)
-    const badboxes = c.issues.filter((i) => i.level === 'badbox').length
-    $('#issues').innerHTML = `
-      <div class="iss-h"><strong>${c.errors ? `${tr('{0} 个错误', c.errors)}` : tr('没有错误')}</strong><span class="muted">${tr('{0} 个警告{1}', c.warnings, badboxes ? ` ${tr('· {0} 处排版溢出', badboxes)}` : '')}</span><span class="grow"></span><a href="${esc(withToken(`/v1/docs/${docId}/compile/log`))}" target="_blank" rel="noopener">${tr('完整日志')}</a></div>
-      <ol class="iss">${list
-        .map((i) => `<li class="iss-${i.level}"><span class="lv">${i.level === 'error' ? tr('错误') : tr('警告')}</span>${i.file && i.line ? `<button class="link" data-path="${esc(i.file)}" data-line="${i.line}">${esc(i.file)}:${i.line}</button>` : ''}<span class="msg">${esc(i.message)}</span></li>`)
-        .join('') || `<li class="muted">${tr('编译通过。')}</li>`}</ol>`
+    const groups = new Map<string, { label: string; level: Issue['level']; rows: IssueRow[]; total: number }>()
+    for (const i of c.issues) {
+      if (i.level === 'error') continue
+      const pkg = i.level === 'warning' ? /^\[([^\]]+)\]\s*/.exec(i.message) : null
+      const key = i.level === 'badbox' ? '~badbox' : pkg?.[1] ?? 'LaTeX'
+      let g = groups.get(key)
+      if (!g) groups.set(key, (g = { label: key === '~badbox' ? '' : key, level: i.level, rows: [], total: 0 }))
+      g.total++
+      const text = pkg ? i.message.slice(pkg[0].length) : i.message
+      const sig = i.level === 'badbox' ? String(g.total) : text.replace(/\b\d+(?:\.\d+)?\b/g, '#')
+      const same = g.rows.find((r) => r.sig === sig)
+      if (same) same.n++
+      else g.rows.push({ issue: i, text, n: 1, sig })
+    }
+    const list = [...groups.entries()].sort(([a], [b]) => Number(a === '~badbox') - Number(b === '~badbox'))
+    const folding = list.filter(([, g]) => g.total > 1).map(([k]) => k)
+    const allOpen = folding.length > 0 && folding.every((k) => openGroups.has(k))
+    const at = (i: Issue) => (i.file && i.line ? `<button class="link" data-path="${esc(i.file)}" data-line="${i.line}">${esc(i.file)}:${i.line}</button>` : '')
+    const lv = (l: Issue['level']) => `<span class="lv">${l === 'error' ? tr('错误') : l === 'badbox' ? tr('排版溢出') : tr('警告')}</span>`
+    const times = (n: number) => (n > 1 ? `<span class="x">×${n}</span>` : '')
+    const toAgent = (issue: Record<string, unknown>) =>
+      canEdit && agentInfo?.current ? `<button type="button" class="link to-agent" data-to-agent="${esc(JSON.stringify(issue))}" title="${tr('让 agent 看看怎么修')}">${icon('spark')}${tr('交给 agent')}</button>` : ''
+    const single = (i: Issue) => `<li class="iss-${i.level}">${lv(i.level)}${at(i)}<span class="msg">${esc(i.message)}</span>${i.level === 'badbox' ? '' : toAgent({ level: i.level, message: i.message, file: i.file, line: i.line })}</li>`
+    const group = (key: string, g: { label: string; level: Issue['level']; rows: IssueRow[]; total: number }) =>
+      g.total === 1
+        ? single(g.rows[0].issue)
+        : `<li class="iss-grp iss-${g.level}"><details data-g="${esc(key)}"${openGroups.has(key) ? ' open' : ''}>
+            <summary>${icon('chevronRight')}${lv(g.level)}${g.label ? `<span class="g-name">${esc(g.label)}</span>` : ''}<span class="g-n">${g.total}</span><span class="msg g-first">${esc(g.rows[0].text)}</span>${g.level === 'badbox' ? '' : toAgent({ level: g.level, message: (g.label ? `[${g.label}] ` : '') + g.rows[0].text, file: g.rows[0].issue.file, line: g.rows[0].issue.line, count: g.total })}</summary>
+            <ol class="iss">${g.rows.map((r) => `<li>${at(r.issue)}<span class="msg">${esc(r.text)}</span>${times(r.n)}</li>`).join('')}</ol>
+          </details></li>`
+    const box = $('#issues')
+    box.innerHTML = `
+      <div class="iss-h"><strong>${c.errors ? `${tr('{0} 个错误', c.errors)}` : tr('没有错误')}</strong><span class="muted">${tr('{0} 个警告{1}', c.warnings, list.some(([k]) => k === '~badbox') ? ` ${tr('· {0} 处排版溢出', groups.get('~badbox')!.total)}` : '')}</span><span class="grow"></span>${folding.length ? `<button class="link" id="iss-all">${allOpen ? tr('全部折叠') : tr('全部展开')}</button>` : ''}<a href="${esc(withToken(`/v1/docs/${docId}/compile/log`))}" target="_blank" rel="noopener">${tr('完整日志')}</a></div>
+      <ol class="iss">${c.issues.filter((i) => i.level === 'error').map(single).join('')}${list.map(([k, g]) => group(k, g)).join('') || (c.errors ? '' : `<li class="muted">${tr('编译通过。')}</li>`)}</ol>`
+    box.querySelectorAll<HTMLDetailsElement>('details[data-g]').forEach((d) =>
+      d.addEventListener('toggle', () => {
+        if (d.open) openGroups.add(d.dataset.g!)
+        else openGroups.delete(d.dataset.g!)
+        const all = box.querySelector<HTMLButtonElement>('#iss-all')
+        if (all) all.textContent = folding.every((k) => openGroups.has(k)) ? tr('全部折叠') : tr('全部展开')
+      }),
+    )
+    const all = box.querySelector<HTMLButtonElement>('#iss-all')
+    if (all)
+      all.onclick = () => {
+        const open = !folding.every((k) => openGroups.has(k))
+        for (const k of folding) open ? openGroups.add(k) : openGroups.delete(k)
+        renderIssues()
+      }
   }
   const toggleIssues = (on = $('#issues').hidden) => {
     $('#issues').hidden = !on
@@ -1175,8 +1360,24 @@ export async function renderWorkspace(app: HTMLElement, projectId: string, docPa
   const loadHistory = async () => {
     const r = await api(`/v1/docs/${docId}/history`).catch(() => null)
     if (!r) return
-    const items = r.history as any[]
+    const items = (r.history as any[]).slice()
     const firstSeq = Math.min(...items.map((h) => h.first_seq))
+    // accepted proposals: one line per person and task in a row
+    for (let i = items.length - 1; i > 0; i--) {
+      const a = items[i - 1]
+      const b = items[i]
+      if (a.accepted_by && a.accepted_by === b.accepted_by && a.task_id === b.task_id) {
+        a.accepted_n = (a.accepted_n ?? 1) + (b.accepted_n ?? 1)
+        a.first_seq = Math.min(a.first_seq, b.first_seq)
+        a.last_seq = Math.max(a.last_seq, b.last_seq)
+        a.updates += b.updates
+        if (b.last_at > a.last_at) a.last_at = b.last_at
+        items.splice(i, 1)
+      }
+    }
+    const newestFirst = items.length > 1 && items[0].last_at > items[items.length - 1].last_at
+    for (const x of (r.rejected ?? []) as any[]) items.push({ kind: 'rejected', ...x, last_at: x.at, first_seq: 0, last_seq: 0, updates: 0 })
+    items.sort((a, b) => (newestFirst ? (a.last_at < b.last_at ? 1 : -1) : a.last_at < b.last_at ? -1 : 1))
     $('#history').innerHTML = items.length
       ? `<ol class="timeline">${items
           .map((h) => {
@@ -1184,7 +1385,12 @@ export async function renderWorkspace(app: HTMLElement, projectId: string, docPa
             let color = '#9a8cc4'
             if (h.kind === 'system') label = h.first_seq === firstSeq ? (doc.source_name ? `${tr('导入 {0}', doc.source_name)}` : tr('创建项目')) : tr('系统写入')
             else if (h.kind === 'human') (label = `${tr('{0} 编辑', h.user_name ?? tr('某位成员'))}`), (color = userColor(String(h.user_name)))
+            else if (h.kind === 'agent' && h.accepted_by) (label = `${tr('{0} 接受了 agent 的 {1} 处提议 · {2}', h.accepted_by, h.accepted_n ?? 1, h.task_title ?? tr('任务'))}`), (color = AGENT_COLOR)
             else if (h.kind === 'agent') (label = `${tr('{0} 指派 agent · {1}', h.user_name ?? tr('某位成员'), h.task_title ?? tr('任务'))}`), (color = AGENT_COLOR)
+            else if (h.kind === 'rejected') {
+              const said = h.comment ? ` <span class="muted">“${esc(h.comment)}”</span>` : ''
+              return `<li style="--c:#8c7fc0"><div class="tl-t">${esc(tr('{0} 拒绝了 agent 的提议 · {1}', h.by ?? tr('某位成员'), h.task_title ?? tr('任务')))}</div><div class="tl-m">${esc(ago(h.at))} · ${h.before ? `<del>${esc(h.before)}</del>` : ''}${h.after ? `<ins>${esc(h.after)}</ins>` : ''}${said}</div></li>`
+            }
             else if (h.kind === 'revert') (label = `${tr('{0} 撤回 · {1}', h.user_name ?? '', h.task_title ?? '')}`), (color = REVERT_COLOR)
             else label = tr('其他写入')
             const range = h.first_seq === h.last_seq ? `${tr('版本 {0}', h.last_seq)}` : `${tr('版本 {0}–{1}', h.first_seq, h.last_seq)}`
@@ -1212,6 +1418,7 @@ export async function renderWorkspace(app: HTMLElement, projectId: string, docPa
   }
 
   const refreshTab = async () => {
+    if (activeTab === 'review') review.render()
     if (activeTab === 'sign') {
       await loadSignatures()
       renderSign()
@@ -1246,16 +1453,37 @@ export async function renderWorkspace(app: HTMLElement, projectId: string, docPa
   const receiptCache = new Map<string, any[]>()
   let follow = false
   let lastTarget = ''
+  // the model, the mode, and what the agent is pointed at
+  let agentInfo: AgentInfo | null = null
+  let agentMode: 'review' | 'direct' = localStorage.getItem('inktrace.agentMode') === 'direct' ? 'direct' : 'review'
+  let selDismissed = ''
 
+  const isReviewTask = (t: Task) => t.params?.mode === 'review' || t.kind === 'revise'
+  const reviewTotals = (t: Task) => {
+    const rv = t.review ?? ({} as NonNullable<Task['review']>)
+    const pending = rv.pending ?? 0
+    const accepted = rv.accepted ?? 0
+    const rejected = rv.rejected ?? 0
+    return { pending, accepted, rejected, total: pending + accepted + rejected }
+  }
   const note = (t: Task) => {
     const p = t.progress ?? {}
     const r = t.report ?? {}
     const out: string[] = []
+    const byModel = t.kind === 'edit' || t.kind === 'revise'
     if (t.status === 'queued') out.push(tr('等待开始。同一项目同一时间只运行一个写入任务。'))
-    if (t.status === 'running') out.push(p.waiting ? tr('剩下的位置有人正在输入，agent 等他们停下再改。') : `${tr('正在修改{0}，改动会立即出现在所有人的源码里。', p.current_path ? ` ${esc(p.current_path)}` : '')}`)
-    if (t.status === 'completed') out.push(`${tr('已替换 {0} 处{1}。', r.applied ?? 0, r.deferred ? `${tr('，其中 {0} 次因有人正在输入而延后', r.deferred)}` : '')}`)
-    if (t.status === 'partial') out.push(`${tr('已替换 {0} 处，还剩 {1} 处没有处理。', r.applied ?? 0, r.remaining ?? '?')}`)
-    if (t.status === 'cancelled') out.push(`${tr('已停止。停止前完成的 {0} 处修改仍在源稿中；停止之后的写入全部被服务端拒绝。', r.applied ?? p.applied ?? 0)}`)
+    if (t.status === 'running' && byModel && !p.total) out.push(tr('{0} 正在读稿子、想怎么改…', esc(modelLabel(t.params))))
+    else if (t.status === 'running' && isReviewTask(t)) out.push(tr('正在把每一处标成提议…'))
+    else if (t.status === 'running') out.push(p.waiting ? tr('剩下的位置有人正在输入，agent 等他们停下再改。') : `${tr('正在修改{0}，改动会立即出现在所有人的源码里。', p.current_path ? ` ${esc(p.current_path)}` : '')}`)
+    if ((t.status === 'completed' || t.status === 'partial') && isReviewTask(t)) {
+      const v = reviewTotals(t)
+      out.push(v.total ? tr('提出 {0} 处修改：待审 {1}，已接受 {2}，已拒绝 {3}。', v.total, v.pending, v.accepted, v.rejected) : tr('没有提出修改。'))
+    } else if ((t.status === 'completed' || t.status === 'partial') && byModel) out.push(r.total ? tr('已写入 {0} 处修改（共 {1} 处）。', r.applied ?? 0, r.total) : tr('没有提出修改。'))
+    else if (t.status === 'completed') out.push(`${tr('已替换 {0} 处{1}。', r.applied ?? 0, r.deferred ? `${tr('，其中 {0} 次因有人正在输入而延后', r.deferred)}` : '')}`)
+    else if (t.status === 'partial') out.push(`${tr('已替换 {0} 处，还剩 {1} 处没有处理。', r.applied ?? 0, r.remaining ?? '?')}`)
+    if (Array.isArray(r.skipped) && r.skipped.length) out.push(`<span class="warn">${tr('{0} 处没能对上原文，已跳过。', r.skipped.length)}</span>`)
+    if (t.status === 'cancelled' && isReviewTask(t)) out.push(tr('已停止。还没审阅的提议已作废。'))
+    else if (t.status === 'cancelled') out.push(`${tr('已停止。停止前完成的 {0} 处修改仍在源稿中；停止之后的写入全部被服务端拒绝。', r.applied ?? p.applied ?? 0)}`)
     if (t.status === 'failed') out.push(`<span class="warn">${tr('失败：{0}', esc(r.reason ?? tr('未知原因')))}</span>`)
     if (t.reverted_at && t.revert_report) {
       const rr = t.revert_report
@@ -1291,19 +1519,25 @@ export async function renderWorkspace(app: HTMLElement, projectId: string, docPa
 
   const taskCard = (t: Task) => {
     const p = t.progress ?? {}
-    const total = Number(p.total ?? t.report?.total ?? 0)
-    const done = Number(p.applied ?? t.report?.applied ?? 0)
+    const v = reviewTotals(t)
+    const rv = isReviewTask(t)
+    const total = rv ? v.total : Number(p.total ?? t.report?.total ?? 0)
+    const done = rv ? v.accepted + v.rejected : Number(p.applied ?? t.report?.applied ?? 0)
+    const written = rv ? v.accepted : done
+    const mdl = modelLabel(t.params)
     const pct = total ? Math.round((100 * done) / total) : t.status === 'completed' ? 100 : 0
     const active = t.status === 'queued' || t.status === 'running'
     const [label, cls] = t.reverted_at ? [tr('已撤回'), ''] : STATUS[t.status]
     return `<div class="task-card st-${t.status}" data-id="${esc(t.id)}">
       <div class="t-head"><strong>${esc(taskTitle(t))}</strong><span class="chip ${cls}">${label}</span></div>
       <div class="t-owner">${icon('user')}${tr('责任人：')}<b>${esc(nameOf(t.created_by))}</b><span class="muted">${tr('（指派 agent 的人；agent 的每处修改都记在这个人名下）')}</span></div>
+      ${mdl ? `<div class="t-model">${icon('spark')}<span>${esc(mdl)}</span><span class="where ${t.params?.vendor ? 'out' : 'here'}">${esc(whereLabel(String(t.params?.vendor ?? '')))}</span>${rv ? `<span class="chip sm">${tr('审阅')}</span>` : `<span class="chip sm">${tr('直接改')}</span>`}</div>` : rv ? `<div class="t-model"><span class="chip sm">${tr('审阅')}</span></div>` : ''}
       <div class="t-meta"><div class="meter"><i style="width:${pct}%"></i></div><span class="num">${done} / ${total || '—'}</span></div>
       <div class="t-note">${note(t)}</div>
       <div class="t-actions">
         ${active ? `<button class="btn sm danger" data-act="stop">${icon('stop')}${tr('停止')}</button>` : ''}
-        ${!t.reverted_at && (done > 0 || active) ? `<button class="btn sm danger" data-act="revert">${icon('undo')}${tr('撤回本任务')}</button>` : ''}
+        ${v.pending ? `<button class="btn sm primary" data-act="review">${icon('check')}${tr('去审阅（{0}）', v.pending)}</button>` : ''}
+        ${!t.reverted_at && (written > 0 || active || v.pending > 0) ? `<button class="btn sm danger" data-act="revert">${icon('undo')}${tr('撤回本任务')}</button>` : ''}
         ${t.status === 'running' && p.current_file ? `<button class="btn sm" data-locate="${esc(p.current_file)}:${p.current_offset ?? 0}">${icon('locate')}${tr('跟到 agent')}</button>` : ''}
       </div>
       <details class="receipts" ${openReceipts.has(t.id) ? 'open' : ''}><summary>${tr('操作回执')}</summary><ol class="rc-list">${receiptList(t)}</ol></details>
@@ -1312,13 +1546,19 @@ export async function renderWorkspace(app: HTMLElement, projectId: string, docPa
 
   const chatLog = $('#chat-log')
   const fmt = (s: string) => esc(s).replace(/\n/g, '<br>')
-  const WELCOME = `<li class="msg agent"><span class="avatar ai">${icon('spark')}</span><div class="bubble"><div class="who">agent</div>${tr('你好，我是 InkTrace agent。我直接修改这个项目的 LaTeX 源稿，每一处修改都记在我的名下，你可以随时让我停止，或撤回整个任务、其中一项。')}<br>${tr('现在还没有接入语言模型，我能做的是在整个项目里查找替换。命令、注释和 \\label、\\cite 这类参数我不会碰；有人正在输入的段落我先跳过。')}</div></li>`
+  const welcome = () => {
+    const c = agentInfo?.current ? shown() : null
+    const text = c
+      ? `${tr('你好，我是 InkTrace agent，现在用的是 {0}。用自己的话告诉我要改什么；先在源码里选中一段，我就只改那一段。', esc(c.source.name + (c.model ? ' · ' + c.model : '')))}<br>${tr('「审阅」：我的每处改动先标出来，等你接受、拒绝，或拒绝并写意见。「直接改」：直接写进源稿，可以随时停止或撤回。我做的每一处都记在指派我的人名下。')}`
+      : `${tr('你好，我是 InkTrace agent。我直接修改这个项目的 LaTeX 源稿，每一处修改都记在我的名下，你可以随时让我停止，或撤回整个任务、其中一项。')}<br>${tr('现在还没有接入语言模型，我能做的是在整个项目里查找替换。命令、注释和 \\label、\\cite 这类参数我不会碰；有人正在输入的段落我先跳过。')}`
+    return `<li class="msg agent"><span class="avatar ai">${icon('spark')}</span><div class="bubble"><div class="who">agent</div>${text}</div></li>`
+  }
   const renderChat = () => {
     const stick = chatLog.scrollHeight - chatLog.scrollTop - chatLog.clientHeight < 90
     const byId = new Map(tasks.map((t) => [t.id, t]))
     const carded = new Set<string>()
     chatLog.innerHTML =
-      WELCOME +
+      welcome() +
       messages
         .map((m) => {
           if (m.role === 'user') {
@@ -1345,7 +1585,8 @@ export async function renderWorkspace(app: HTMLElement, projectId: string, docPa
     }
     banner.hidden = false
     const p = t.progress ?? {}
-    banner.innerHTML = `<span class="pulse"></span><span>${tr('agent 正在修改 · {0} · {1}/{2}', esc(taskTitle(t)), p.applied ?? 0, p.total ?? '?')}</span>
+    const thinking = (t.kind === 'edit' || t.kind === 'revise') && !p.total
+    banner.innerHTML = `<span class="pulse"></span><span>${thinking ? tr('{0} 正在读稿子、想怎么改…', esc(modelLabel(t.params))) + ' · ' + esc(taskTitle(t)) : tr('agent 正在修改 · {0} · {1}/{2}', esc(taskTitle(t)), p.applied ?? 0, p.total ?? '?')}</span>
       <button class="btn sm" id="follow" aria-pressed="${follow}">${follow ? tr('跟随中') : tr('跟随')}</button>
       <button class="btn sm" data-banner-stop="${esc(t.id)}">${icon('stop')}${tr('停止')}</button>`
     const target = p.current_file ? `${p.current_file}:${p.current_offset ?? 0}` : ''
@@ -1372,14 +1613,24 @@ export async function renderWorkspace(app: HTMLElement, projectId: string, docPa
     if (r) receiptCache.set(taskId, r.receipts)
   }
   const pollAgent = async () => {
-    const [t, c] = await Promise.all([api(`/v1/docs/${docId}/tasks`).catch(() => null), api(`/v1/docs/${docId}/chat`).catch(() => null)])
+    const [t, c, p] = await Promise.all([
+      api(`/v1/docs/${docId}/tasks`).catch(() => null),
+      api(`/v1/docs/${docId}/chat`).catch(() => null),
+      api<{ proposals: ProposalView[] }>(`/v1/docs/${docId}/proposals`).catch(() => null),
+    ])
     if (!t || !c) return
     for (const id of openReceipts) await loadReceipts(id)
-    const json = JSON.stringify(t.tasks) + JSON.stringify(c.messages) + JSON.stringify([...openReceipts].map((id) => receiptCache.get(id)))
+    // positions move as people type; compare only what was decided
+    const props = p ? p.proposals.map((x) => x.id + x.status).join() : ''
+    const json = JSON.stringify(t.tasks) + JSON.stringify(c.messages) + props + JSON.stringify([...openReceipts].map((id) => receiptCache.get(id)))
     if (json === agentJson) return
     agentJson = json
     tasks = t.tasks
     messages = c.messages
+    if (p) review.set(p.proposals)
+    review.render()
+    scheduleProposals(0)
+    schedulePdfMarks(300)
     renderChat()
     renderBanner()
   }
@@ -1387,14 +1638,17 @@ export async function renderWorkspace(app: HTMLElement, projectId: string, docPa
   pollAgent().then(() => (chatLog.scrollTop = chatLog.scrollHeight))
 
   // `command`: what the chat buttons mean, so they work whatever the interface language
-  const send = async (text: string, command?: string) => {
+  const send = async (text: string, command?: string, extra: Record<string, unknown> = {}) => {
     text = text.trim()
     if (!text) return
     const ta = $<HTMLTextAreaElement>('#chat-text')
     ta.value = ''
     sizeInput()
+    const scope = command || extra.issue ? null : selScope()
+    if (scope) selDismissed = selKey()
     try {
-      const r = await api<{ messages: Msg[] }>(`/v1/docs/${docId}/chat`, command ? { text, command } : { text })
+      const r = await api<{ messages: Msg[] }>(`/v1/docs/${docId}/chat`, { text, mode: agentMode, ...modelPick(), ...(command ? { command } : {}), ...(scope ? { scope } : {}), ...extra })
+      paintSelection()
       messages.push(...r.messages)
       agentJson = ''
       await pollAgent()
@@ -1422,6 +1676,174 @@ export async function renderWorkspace(app: HTMLElement, projectId: string, docPa
   })
   app.querySelectorAll<HTMLButtonElement>('[data-say]').forEach((b) => (b.onclick = () => send(b.dataset.say!, b.dataset.cmd)))
 
+  const paintMode = () => app.querySelectorAll<HTMLButtonElement>('#agent-mode [data-mode]').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.mode === agentMode)))
+  app.querySelectorAll<HTMLButtonElement>('#agent-mode [data-mode]').forEach(
+    (b) =>
+      (b.onclick = () => {
+        agentMode = b.dataset.mode === 'direct' ? 'direct' : 'review'
+        localStorage.setItem('inktrace.agentMode', agentMode)
+        paintMode()
+      }),
+  )
+  paintMode()
+
+  // a selection in the source bounds the next request
+  const selKey = () => {
+    const s = ed.selection()
+    return s && currentId ? `${currentId}:${s.from}:${s.to}` : ''
+  }
+  const paintSelection = () => {
+    const chip = app.querySelector<HTMLElement>('#sel-chip')
+    if (!chip) return
+    const s = ed.selection()
+    if (!canEdit || !s || !currentId || !agentInfo?.current || selKey() === selDismissed) {
+      chip.hidden = true
+      return
+    }
+    chip.hidden = false
+    chip.innerHTML = `${icon('source')}<span>${tr('只改选中的 {0} 个字符', s.to - s.from)}</span><button type="button" title="${tr('不限于选中的文字')}">${icon('x')}</button>`
+  }
+  const selScope = () => {
+    const s = ed.selection()
+    const chip = app.querySelector<HTMLElement>('#sel-chip')
+    return s && currentId && chip && !chip.hidden ? { file_id: currentId, start: s.from, end: s.to } : null
+  }
+  app.querySelector('#sel-chip')?.addEventListener('click', (e) => {
+    if (!(e.target as HTMLElement).closest('button')) return
+    selDismissed = selKey()
+    paintSelection()
+  })
+
+  // which model the agent uses: chosen by the owner, since it decides where the text goes
+  const loadAgent = async (fresh = false) => {
+    agentInfo = await api<AgentInfo>(`/v1/docs/${docId}/agent${fresh ? '?fresh=1' : ''}`).catch(() => null)
+    paintModel()
+    renderChat()
+    renderIssues()
+  }
+  // each person picks the model for their own requests (remembered in this browser); the owner sets the project's default
+  const PICK = 'inktrace.agentModel'
+  const EFFORT = 'inktrace.agentEffort'
+  const valueOf = (source: string, model: string) => source + (model ? ':' + model : '')
+  const myPick = () => {
+    const v = localStorage.getItem(PICK)
+    const s = v && agentInfo?.sources.find((x) => x.id === v.split(':')[0] && x.available)
+    return s && v ? { value: v, source: s, model: v.includes(':') ? v.slice(v.indexOf(':') + 1) : '' } : null
+  }
+  const shown = () => {
+    const p = myPick()
+    if (p) return p
+    const c = agentInfo?.current
+    const s = c && agentInfo!.sources.find((x) => x.id === c.source)
+    return c && s ? { value: valueOf(c.source, c.model), source: s, model: c.model } : null
+  }
+  const myEffort = () => {
+    const e = localStorage.getItem(EFFORT) ?? ''
+    const p = myPick()
+    return p && e && p.source.efforts.includes(e) ? e : ''
+  }
+  /** what a request carries: the person's own pick, if any */
+  const modelPick = () => {
+    const p = myPick()
+    return p ? { model: p.value, ...(myEffort() ? { effort: myEffort() } : {}) } : {}
+  }
+  const paintModel = () => {
+    const b = app.querySelector<HTMLButtonElement>('#agent-model')
+    if (!b) return
+    const c = shown()
+    b.hidden = !agentInfo
+    b.title = tr('换 agent 用的模型')
+    b.innerHTML = c
+      ? `${icon('spark')}<span>${esc(c.source.name)}${c.model ? ' · ' + esc(c.model) : ''}${myEffort() ? ' · ' + esc(myEffort()) : ''}</span><span class="where ${c.source.vendor ? 'out' : 'here'}">${esc(whereLabel(c.source.vendor))}</span>${icon('chevron')}`
+      : `${icon('spark')}<span>${tr('没有模型 · 只能查找替换')}</span>`
+    const ta = app.querySelector<HTMLTextAreaElement>('#chat-text')
+    if (ta && c) ta.placeholder = tr('告诉 agent 要改什么，例如：把摘要压缩到 150 词（Enter 发送，Shift + Enter 换行）')
+  }
+  const renderModelMenu = () => {
+    const menu = app.querySelector<HTMLElement>('#model-menu')
+    if (!menu || !agentInfo) return
+    const cur = shown()
+    const projectDefault = agentInfo.current ? valueOf(agentInfo.current.source, agentInfo.current.model) : ''
+    const groups = agentInfo.sources
+      .map((s) => {
+        const head = `<div class="m-src"><b>${esc(s.name)}</b>${s.available ? `<span class="where ${s.vendor ? 'out' : 'here'}">${esc(whereLabel(s.vendor))}</span>` : `<span class="muted small">${esc(s.detail)}</span>`}</div>`
+        if (!s.available) return head
+        const ms = s.models.length ? s.models : [{ id: '', name: '' }]
+        return (
+          head +
+          ms
+            .map((m) => {
+              const v = valueOf(s.id, m.id)
+              const label = m.id ? m.name || m.id : tr('{0} 自己的默认模型', s.name)
+              return `<button type="button" role="menuitemradio" data-pick="${esc(v)}" class="${cur?.value === v ? 'on' : ''}">${icon('check')}<span><span class="m-t">${esc(label)}</span>${v === projectDefault ? `<span class="m-d">${tr('本项目默认')}</span>` : ''}</span></button>`
+            })
+            .join('')
+        )
+      })
+      .join('')
+    const efforts = cur?.source.efforts ?? []
+    const effortRow =
+      efforts.length > 1
+        ? `<div class="m-sep"></div><div class="m-effort"><span class="muted small">${tr('思考强度')}</span><div class="seg sm">${efforts
+            .map((e) => `<button type="button" data-effort="${esc(e)}" aria-pressed="${(myPick() ? myEffort() : agentInfo!.effort || '') === e}">${e ? esc(e) : tr('默认')}</button>`)
+            .join('')}</div></div>`
+        : ''
+    menu.innerHTML = `<div class="m-head">${tr('选 agent 用的模型：只影响你自己发出的请求，随时可以换。')}</div>${groups}${effortRow}<div class="m-sep"></div>
+      <button type="button" data-model-act="rescan">${icon('refresh')}<span class="m-t">${tr('重新检测')}</span></button>
+      ${agentInfo.can_change && cur && cur.value !== projectDefault ? `<button type="button" data-model-act="default">${icon('check')}<span><span class="m-t">${tr('设为本项目默认')}</span><span class="m-d">${tr('其他人没选模型时用它')}</span></span></button>` : ''}`
+  }
+  app.querySelector('#agent-model')?.addEventListener('click', (e) => {
+    e.stopPropagation()
+    renderModelMenu()
+    toggleMenu($('#model-menu'))
+  })
+  app.querySelector('#model-menu')?.addEventListener('click', async (e) => {
+    e.stopPropagation()
+    const t = e.target as HTMLElement
+    const pick = t.closest<HTMLElement>('[data-pick]')
+    const eff = t.closest<HTMLElement>('[data-effort]')
+    const act = t.closest<HTMLElement>('[data-model-act]')?.dataset.modelAct
+    if (pick) {
+      localStorage.setItem(PICK, pick.dataset.pick!)
+      if (!myPick()?.source.efforts.includes(localStorage.getItem(EFFORT) ?? '')) localStorage.removeItem(EFFORT)
+      paintModel()
+      renderModelMenu()
+      toast(tr('之后你发给 agent 的请求用 {0}', pick.querySelector('.m-t')?.textContent ?? pick.dataset.pick!))
+    } else if (eff) {
+      if (!myPick() && shown()) localStorage.setItem(PICK, shown()!.value)
+      if (eff.dataset.effort) localStorage.setItem(EFFORT, eff.dataset.effort)
+      else localStorage.removeItem(EFFORT)
+      paintModel()
+      renderModelMenu()
+    } else if (act === 'rescan') {
+      await loadAgent(true)
+      renderModelMenu()
+    } else if (act === 'default') {
+      const c = shown()
+      if (!c) return
+      try {
+        await api(`/v1/docs/${docId}/settings`, { agent_model: c.value, agent_effort: myEffort() || null })
+        await loadAgent()
+        renderModelMenu()
+        toast(tr('已设为本项目默认'))
+      } catch (err) {
+        toast(err instanceof ApiError ? err.message : String(err), 'err')
+      }
+    }
+  })
+
+  // a compile error or warning group, handed to the agent from the log
+  $('#issues').addEventListener('click', (e) => {
+    const b = (e.target as HTMLElement).closest<HTMLElement>('[data-to-agent]')
+    if (!b) return
+    e.preventDefault()
+    const issue = JSON.parse(b.dataset.toAgent!)
+    const what = issue.level === 'error' ? tr('错误') : tr('警告')
+    send(tr('请处理这条{0}：{1}', what, issue.message.length > 160 ? issue.message.slice(0, 159) + '…' : issue.message), undefined, { issue })
+    $('#chat-text').scrollIntoView({ block: 'nearest' })
+  })
+  loadAgent()
+
   chatLog.addEventListener('click', async (e) => {
     const t = e.target as HTMLElement
     const card = t.closest<HTMLElement>('.task-card')
@@ -1430,6 +1852,12 @@ export async function renderWorkspace(app: HTMLElement, projectId: string, docPa
     const actBtn = t.closest<HTMLButtonElement>('[data-act]')
     const opBtn = t.closest<HTMLElement>('[data-revert-op]')
     try {
+      if (actBtn?.dataset.act === 'review') {
+        showTab('review')
+        const first = review.placed().find((x) => x.p.task_id === id)
+        if (first) review.focus(first.p.id)
+        return
+      }
       if (actBtn?.dataset.act === 'stop') {
         await api(`/v1/tasks/${encodeURIComponent(id)}/stop`, {})
         toast(tr('已停止。之后的写入会被服务端拒绝。'))
@@ -1530,6 +1958,8 @@ export async function renderWorkspace(app: HTMLElement, projectId: string, docPa
       renderSign()
     }, 300)
     scheduleMarks()
+    scheduleProposals()
+    scheduleReview()
     schedulePdfMarks(800)
     scheduleCompile()
   })
@@ -1567,6 +1997,7 @@ export async function renderWorkspace(app: HTMLElement, projectId: string, docPa
   return () => {
     disposed = true
     window.removeEventListener('keydown', onSideKeys, true)
+    window.removeEventListener('keydown', onReviewKeys)
     timers.forEach(clearInterval)
     clearTimeout(compileTimer)
     clearTimeout(derivedTimer)

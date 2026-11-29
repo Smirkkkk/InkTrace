@@ -15,6 +15,7 @@ import {
   highlightSpecialChars,
   keymap,
   lineNumbers,
+  WidgetType,
   rectangularSelection,
   type DecorationSet,
 } from '@codemirror/view'
@@ -52,6 +53,83 @@ const marksField = StateField.define<DecorationSet>({
         if (to > from) b.add(from, to, Decoration.mark({ class: 'cm-auth ' + m.cls, attributes: { style: `--c:${m.color}`, title: m.title } }))
       }
       deco = b.finish()
+    }
+    return deco
+  },
+  provide: (f) => EditorView.decorations.from(f),
+})
+
+/** An agent's proposal shown in the source: the original struck through, the new text inline, and buttons. */
+export interface ProposalMark {
+  id: string
+  from: number
+  to: number
+  after: string
+  stale: boolean
+  focused: boolean
+  /** labels for the buttons; no buttons when the reader cannot decide */
+  actions: { accept: string; reject: string; comment: string } | null
+  title: string
+}
+
+class InsertWidget extends WidgetType {
+  constructor(readonly m: ProposalMark) {
+    super()
+  }
+  eq(o: InsertWidget) {
+    return o.m.id === this.m.id && o.m.after === this.m.after && o.m.stale === this.m.stale && o.m.focused === this.m.focused && !!o.m.actions === !!this.m.actions
+  }
+  toDOM() {
+    const wrap = document.createElement('span')
+    wrap.className = 'cm-prop' + (this.m.stale ? ' stale' : '') + (this.m.focused ? ' focused' : '')
+    wrap.dataset.prop = this.m.id
+    wrap.title = this.m.title
+    if (this.m.after) {
+      const ins = document.createElement('span')
+      ins.className = 'cm-prop-ins'
+      ins.textContent = this.m.after
+      wrap.append(ins)
+    }
+    if (this.m.actions) {
+      const acts = document.createElement('span')
+      acts.className = 'cm-prop-acts'
+      const btn = (act: string, label: string, text: string) => {
+        const b = document.createElement('button')
+        b.type = 'button'
+        b.dataset.propAct = act
+        b.title = label
+        b.textContent = text
+        acts.append(b)
+      }
+      if (!this.m.stale) btn('accept', this.m.actions.accept, '✓')
+      btn('reject', this.m.actions.reject, '✕')
+      btn('comment', this.m.actions.comment, '✎')
+      wrap.append(acts)
+    }
+    return wrap
+  }
+  ignoreEvent() {
+    return true
+  }
+}
+
+const setProposals = StateEffect.define<ProposalMark[]>()
+const proposalsField = StateField.define<DecorationSet>({
+  create: () => Decoration.none,
+  update(deco, tr) {
+    deco = deco.map(tr.changes)
+    for (const e of tr.effects) {
+      if (!e.is(setProposals)) continue
+      const len = tr.state.doc.length
+      const ranges = []
+      for (const m of [...e.value].sort((a, b) => a.from - b.from || a.to - b.to)) {
+        const from = Math.max(0, Math.min(len, m.from))
+        const to = Math.max(from, Math.min(len, m.to))
+        const cls = 'cm-prop-del' + (m.stale ? ' stale' : '') + (m.focused ? ' focused' : '')
+        if (to > from) ranges.push(Decoration.mark({ class: cls, attributes: { 'data-prop': m.id, title: m.title } }).range(from, to))
+        ranges.push(Decoration.widget({ widget: new InsertWidget(m), side: 1 }).range(to))
+      }
+      deco = Decoration.set(ranges, true)
     }
     return deco
   },
@@ -105,6 +183,17 @@ const theme = EditorView.theme(
     '.cm-button': { backgroundImage: 'none', backgroundColor: '#201447', border: '1px solid #3d2a75', color: '#efe6ff', borderRadius: '4px' },
     '.cm-lintRange-error': { backgroundImage: 'none', textDecoration: 'underline wavy #ff2a6d' },
     '.cm-lintRange-warning': { backgroundImage: 'none', textDecoration: 'underline wavy #ff9a3c' },
+    '.cm-prop-del': { textDecoration: 'line-through 2px #ff2a6d', backgroundColor: 'rgba(255, 42, 109, .16)', color: '#ffb3c8' },
+    '.cm-prop-del.stale': { textDecoration: 'line-through 2px #8c7fc0', backgroundColor: 'rgba(140, 127, 192, .14)', color: '#c9bde8' },
+    '.cm-prop-del.focused, .cm-prop.focused .cm-prop-ins': { outline: '1px solid #fee440', outlineOffset: '1px' },
+    '.cm-prop': { whiteSpace: 'pre-wrap' },
+    '.cm-prop-ins': { backgroundColor: 'rgba(59, 255, 176, .16)', color: '#3bffb0', textDecoration: 'underline 1px rgba(59, 255, 176, .6)', borderRadius: '2px' },
+    '.cm-prop.stale .cm-prop-ins': { color: '#c9bde8', backgroundColor: 'rgba(140, 127, 192, .14)', textDecoration: 'none' },
+    '.cm-prop-acts': { display: 'inline-flex', gap: '2px', marginLeft: '3px', verticalAlign: '1px', fontFamily: 'var(--sans)' },
+    '.cm-prop-acts button': { font: '700 11px/1 var(--sans)', padding: '2px 5px', borderRadius: '4px', border: '1px solid #3d2a75', background: '#1c1140', color: '#efe6ff', cursor: 'pointer' },
+    '.cm-prop-acts button[data-prop-act="accept"]:hover': { background: '#3bffb0', color: '#0a0518', borderColor: '#3bffb0' },
+    '.cm-prop-acts button[data-prop-act="reject"]:hover': { background: '#ff2a6d', color: '#0a0518', borderColor: '#ff2a6d' },
+    '.cm-prop-acts button[data-prop-act="comment"]:hover': { background: '#fee440', color: '#0a0518', borderColor: '#fee440' },
   },
   { dark: true },
 )
@@ -139,10 +228,22 @@ export interface EditorHandle {
   reveal(from: number, to?: number): void
   setDiagnostics(d: Array<{ line: number; severity: 'error' | 'warning' | 'info'; message: string }>): void
   setAuthorMarks(m: AuthorMark[]): void
+  setProposals(m: ProposalMark[]): void
+  /** the selected range, if any */
+  selection(): { from: number; to: number } | null
   state(): { scrollTop: number; anchor: number }
 }
 
-export function createEditor(parent: HTMLElement, opts: { awareness: Awareness; onCompile: () => void; onCursor?: (line: number, col: number) => void }): EditorHandle {
+export function createEditor(
+  parent: HTMLElement,
+  opts: {
+    awareness: Awareness
+    onCompile: () => void
+    onCursor?: (line: number, col: number) => void
+    onSelection?: (from: number, to: number) => void
+    onProposal?: (id: string, action: 'accept' | 'reject' | 'comment' | 'focus') => void
+  },
+): EditorHandle {
   const ro = new Compartment()
   const collab = new Compartment()
   const base = (): Extension[] => [
@@ -167,6 +268,7 @@ export function createEditor(parent: HTMLElement, opts: { awareness: Awareness; 
     EditorView.lineWrapping,
     StreamLanguage.define(stex),
     marksField,
+    proposalsField,
     flashField,
     theme,
     keymap.of([
@@ -186,9 +288,21 @@ export function createEditor(parent: HTMLElement, opts: { awareness: Awareness; 
         const line = u.state.doc.lineAt(head)
         opts.onCursor?.(line.number, head - line.from + 1)
       }
+      if (u.selectionSet) opts.onSelection?.(u.state.selection.main.from, u.state.selection.main.to)
     }),
   ]
   const view = new EditorView({ parent, state: EditorState.create({ doc: '', extensions: [...base(), ro.of(EditorState.readOnly.of(true)), collab.of([])] }) })
+  // buttons and struck-through text of proposals
+  view.dom.addEventListener('mousedown', (e) => {
+    const t = e.target as HTMLElement
+    const act = t.closest<HTMLElement>('[data-prop-act]')
+    const prop = t.closest<HTMLElement>('[data-prop]')
+    if (act && prop) {
+      e.preventDefault()
+      e.stopPropagation()
+      opts.onProposal?.(prop.dataset.prop!, act.dataset.propAct as 'accept' | 'reject' | 'comment')
+    } else if (prop && (e.altKey || prop.classList.contains('cm-prop'))) opts.onProposal?.(prop.dataset.prop!, 'focus')
+  }, true)
 
   return {
     view,
@@ -232,6 +346,13 @@ export function createEditor(parent: HTMLElement, opts: { awareness: Awareness; 
     },
     setAuthorMarks(m) {
       view.dispatch({ effects: setMarks.of(m) })
+    },
+    setProposals(m) {
+      view.dispatch({ effects: setProposals.of(m) })
+    },
+    selection() {
+      const s = view.state.selection.main
+      return s.to > s.from ? { from: s.from, to: s.to } : null
     },
     state() {
       return { scrollTop: view.scrollDOM.scrollTop, anchor: view.state.selection.main.head }

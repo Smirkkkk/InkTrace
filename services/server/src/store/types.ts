@@ -81,6 +81,9 @@ export interface DocumentRow {
   source_sha256: string | null
   source_bytes: number | null
   created_by: string | null
+  /** the agent's model for this document (`source` or `source:model`) and its reasoning effort; null: the server's default */
+  agent_model?: string | null
+  agent_effort?: string | null
   created_at: string
   updated_at: string
 }
@@ -206,6 +209,41 @@ export interface SignatureRow {
   removed_at: string | null
 }
 
+export type ProposalStatus = 'pending' | 'accepted' | 'rejected' | 'superseded' | 'discarded'
+
+/**
+ * One piece of an agent's edit in review mode, waiting for a person: replace
+ * `before` (anchored in the text by Yjs relative positions, so it follows
+ * other people's typing) with `after`.
+ */
+export interface Proposal {
+  id: string
+  doc_id: string
+  task_id: string
+  /** the pieces of one edit share a group, so a sentence can be accepted at once */
+  group_id: string
+  file_id: string
+  path: string
+  /** base64 Y.RelativePosition of where `before` starts and ends */
+  start_rel: string
+  end_rel: string
+  before: string
+  after: string
+  why: string | null
+  status: ProposalStatus
+  comment: string | null
+  decided_by: string | null
+  decided_by_name: string | null
+  decided_at: string | null
+  /** the rejected proposal this one answers */
+  revises: string | null
+  /** the operation that wrote it, once accepted */
+  op_id: string | null
+  created_at: string
+}
+
+export type NewProposal = Omit<Proposal, 'status' | 'comment' | 'decided_by' | 'decided_by_name' | 'decided_at' | 'op_id' | 'created_at'>
+
 export interface StoredReceipt extends Receipt {
   reverted_at?: string | null
 }
@@ -250,6 +288,7 @@ export interface Store {
   getDocument(id: string): Promise<DocumentRow | null>
   listDocuments(projectId: string): Promise<DocumentRow[]>
   setDocumentState(id: string, state: DocState): Promise<void>
+  setDocumentAgent(id: string, model: string | null, effort: string | null): Promise<void>
 
   createSession(s: Omit<SessionRow, 'created_at' | 'revoked_at'>): Promise<SessionRow>
   getSession(id: string): Promise<SessionRow | null>
@@ -281,6 +320,12 @@ export interface Store {
   /** Project conversation with the agent, oldest first (the last `limit`). */
   addChat(m: Pick<ChatMessage, 'id' | 'doc_id' | 'role' | 'user_id' | 'text' | 'task_id'> & { i18n?: Msg | null }): Promise<ChatMessage>
   listChat(docId: string, limit?: number): Promise<ChatMessage[]>
+
+  addProposals(rows: NewProposal[]): Promise<Proposal[]>
+  getProposal(id: string): Promise<Proposal | null>
+  /** oldest first */
+  listProposals(docId: string, opts?: { taskId?: string; status?: ProposalStatus[] }): Promise<Proposal[]>
+  decideProposal(id: string, patch: { status: ProposalStatus; decided_by?: string | null; comment?: string | null; op_id?: string | null }): Promise<Proposal | null>
 
   /** append to the document's evidence chain; prev_hash/record_hash are computed by the caller */
   addSignature(s: Omit<SignatureRow, 'created_at' | 'removed_at'>): Promise<SignatureRow>

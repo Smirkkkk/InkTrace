@@ -3,6 +3,9 @@ import { randomUUID } from 'node:crypto'
 import type { Receipt } from '@inktrace/document-core'
 import type {
   Invite,
+  NewProposal,
+  Proposal,
+  ProposalStatus,
   ActorRow,
   ActorView,
   DocumentRow,
@@ -40,6 +43,7 @@ export class MemoryStore implements Store {
   receipts = new Map<string, StoredReceipt>()
   chat: ChatMessage[] = []
   signatures: SignatureRow[] = []
+  proposals: Proposal[] = []
 
   async init() {}
   async close() {}
@@ -179,6 +183,10 @@ export class MemoryStore implements Store {
   async setDocumentState(id: string, state: DocumentRow['state']) {
     const d = this.documents.get(id)
     if (d) Object.assign(d, { state, updated_at: now() })
+  }
+  async setDocumentAgent(id: string, model: string | null, effort: string | null) {
+    const d = this.documents.get(id)
+    if (d) Object.assign(d, { agent_model: model, agent_effort: effort })
   }
 
   async createSession(s: Omit<SessionRow, 'created_at' | 'revoked_at'>) {
@@ -333,5 +341,37 @@ export class MemoryStore implements Store {
   }
   async listChat(docId: string, limit = 200) {
     return this.chat.filter((m) => m.doc_id === docId).slice(-limit).map((m) => ({ ...m }))
+  }
+
+  private proposalView(p: Proposal): Proposal {
+    return { ...p, decided_by_name: p.decided_by ? (this.users.get(p.decided_by)?.name ?? null) : null }
+  }
+  async addProposals(rows: NewProposal[]) {
+    const out: Proposal[] = []
+    for (const r of rows) {
+      const p: Proposal = { ...r, status: 'pending', comment: null, decided_by: null, decided_by_name: null, decided_at: null, op_id: null, created_at: now() }
+      this.proposals.push(p)
+      out.push(this.proposalView(p))
+    }
+    return out
+  }
+  async getProposal(id: string) {
+    const p = this.proposals.find((x) => x.id === id)
+    return p ? this.proposalView(p) : null
+  }
+  async listProposals(docId: string, opts: { taskId?: string; status?: ProposalStatus[] } = {}) {
+    return this.proposals
+      .filter((p) => p.doc_id === docId && (!opts.taskId || p.task_id === opts.taskId) && (!opts.status || opts.status.includes(p.status)))
+      .map((p) => this.proposalView(p))
+  }
+  async decideProposal(id: string, patch: { status: ProposalStatus; decided_by?: string | null; comment?: string | null; op_id?: string | null }) {
+    const p = this.proposals.find((x) => x.id === id)
+    if (!p) return null
+    p.status = patch.status
+    if (patch.decided_by !== undefined) p.decided_by = patch.decided_by
+    if (patch.comment !== undefined) p.comment = patch.comment
+    if (patch.op_id !== undefined) p.op_id = patch.op_id
+    p.decided_at = now()
+    return this.proposalView(p)
   }
 }

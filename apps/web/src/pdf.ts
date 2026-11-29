@@ -54,6 +54,8 @@ export class PdfViewer {
   onZoom?: (label: string) => void
   onLoaded?: () => void
   onMarkClick?: (m: PdfMark) => void
+  /** press and hold, double-click or ⌘/Ctrl-click on a page: `page` from 1, `x`/`y` in PDF points from the top left */
+  onSourceRequest?: (page: number, x: number, y: number) => void
 
   constructor(private root: HTMLElement) {
     this.io = new IntersectionObserver((entries) => {
@@ -85,11 +87,65 @@ export class PdfViewer {
       this.tip.style.top = y + 'px'
     })
     root.addEventListener('mouseleave', () => (this.tip.hidden = true))
+    // to the source: press and hold, double-click, or ⌘/Ctrl-click
+    let hold = 0
+    let held = false
+    let start: { x: number; y: number } | null = null
+    const cancel = () => {
+      clearTimeout(hold)
+      start = null
+    }
+    root.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0 || !this.pageAt(e)) return
+      held = false
+      start = { x: e.clientX, y: e.clientY }
+      clearTimeout(hold)
+      hold = window.setTimeout(() => {
+        if (!start) return
+        held = true
+        window.getSelection()?.removeAllRanges()
+        this.toSource(e.clientX, e.clientY)
+      }, 450)
+    })
+    root.addEventListener('pointermove', (e) => start && Math.hypot(e.clientX - start.x, e.clientY - start.y) > 6 && cancel())
+    root.addEventListener('pointerup', cancel)
+    root.addEventListener('pointercancel', cancel)
+    root.addEventListener('scroll', cancel, { passive: true })
+    root.addEventListener('dblclick', (e) => {
+      window.getSelection()?.removeAllRanges()
+      this.toSource(e.clientX, e.clientY)
+    })
     root.addEventListener('click', (e) => {
+      if (held) {
+        held = false
+        return
+      }
+      if (e.metaKey || e.ctrlKey) return this.toSource(e.clientX, e.clientY)
       const m = (e.target as HTMLElement).closest<HTMLElement>('.pdf-mark')
       const mark = m && this.marks[Number(m.dataset.idx)]
       if (mark) this.onMarkClick?.(mark)
     })
+  }
+
+  private pageAt(e: { target: EventTarget | null }) {
+    const el = (e.target as HTMLElement | null)?.closest<HTMLElement>('.pdf-page')
+    return el ? this.pages[Number(el.dataset.n) - 1] ?? null : null
+  }
+
+  private toSource(clientX: number, clientY: number) {
+    const el = document.elementFromPoint(clientX, clientY)?.closest<HTMLElement>('.pdf-page')
+    const p = el ? this.pages[Number(el.dataset.n) - 1] : null
+    if (!p || !this.onSourceRequest) return
+    const r = p.el.getBoundingClientRect()
+    const x = ((clientX - r.left) / r.width) * p.w
+    const y = ((clientY - r.top) / r.height) * p.h
+    const ping = document.createElement('span')
+    ping.className = 'pdf-ping'
+    ping.style.left = clientX - r.left + 'px'
+    ping.style.top = clientY - r.top + 'px'
+    p.el.appendChild(ping)
+    setTimeout(() => ping.remove(), 700)
+    this.onSourceRequest(p.n, x, y)
   }
 
   get pageCount() {

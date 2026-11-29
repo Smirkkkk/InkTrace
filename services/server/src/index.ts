@@ -1,5 +1,6 @@
 import { existsSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
+import { createSources } from '@inktrace/models'
 import { createApp } from './app'
 import { OpenCvFace } from './face'
 import { PgStore } from './store/pg'
@@ -21,6 +22,8 @@ const store = new PgStore(need('DATABASE_URL'))
 await store.init()
 
 const webRoot = root('apps/web/dist')
+// the agent's models: agent command lines signed in here (Claude Code, Codex), Ollama, an OpenAI-compatible server
+const models = process.env.INKTRACE_AGENT_MODELS === 'off' ? null : createSources()
 const app = createApp(store, {
   secret: need('INKTRACE_SECRET'),
   workerToken: need('INKTRACE_WORKER_TOKEN'),
@@ -32,6 +35,7 @@ const app = createApp(store, {
   sandbox: process.env.INKTRACE_SANDBOX === 'none' ? 'none' : process.env.INKTRACE_SANDBOX === 'bwrap' ? 'bwrap' : undefined,
   devLogin: process.env.INKTRACE_DEV_LOGIN === '1',
   compileTimeoutMs: Number(process.env.INKTRACE_COMPILE_TIMEOUT || 0) * 1000 || undefined,
+  models,
 })
 // face verification for signing: needs scripts/setup-face.sh, then INKTRACE_FACE_PYTHON and INKTRACE_FACE_MODELS
 if (process.env.INKTRACE_FACE_PYTHON && process.env.INKTRACE_FACE_MODELS) {
@@ -51,6 +55,10 @@ app.server.listen(port, host, async () => {
   console.log(JSON.stringify({ t: new Date().toISOString(), msg: 'inktrace server listening', url: `http://${host}:${port}` }))
   console.log(JSON.stringify({ t: new Date().toISOString(), msg: app.hasFace() ? 'face verification ready' : 'face verification not configured: signing is disabled' }))
   const v = await app.tex.version()
+  if (models) {
+    const found = (await models.list()).map((s) => `${s.name}: ${s.available ? 'ready' : s.detail}`)
+    console.log(JSON.stringify({ t: new Date().toISOString(), msg: 'agent models', found }))
+  }
   console.log(JSON.stringify({ t: new Date().toISOString(), msg: v.latexmk && v.pandoc ? 'tex toolchain ready' : 'tex toolchain incomplete: compile or conversion will fail', ...v }))
 })
 
