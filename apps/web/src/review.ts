@@ -194,11 +194,12 @@ export function createReview(d: ReviewDeps) {
         const t = d.task(taskId)
         const ids = [...groups.values()].flat()
         const okIds = ids.filter((x) => !x.stale).map((x) => x.p.id)
+        // with a single edit, its own "accept these" and "reject all" say the same
+        const acts = d.canEdit && groups.size > 1
         return `<section class="rv-task">
           <header class="rv-task-h">
-            <div><strong>${esc(t.title)}</strong><div class="muted small">${tr('责任人：{0}', esc(t.owner))}${t.model ? ` · ${esc(t.model)}` : ''}</div></div>
-            <span class="grow"></span>
-            ${d.canEdit ? `${okIds.length ? `<button type="button" class="btn rvb" data-rv="accept-many" data-ids="${esc(okIds.join(','))}" data-confirm="1">${tr('全部接受')}</button>` : ''}<button type="button" class="btn rvb ghost" data-rv="reject-many" data-ids="${esc(ids.map((x) => x.p.id).join(','))}" data-confirm="1">${tr('全部拒绝')}</button>` : ''}
+            <div class="rv-task-t"><strong>${esc(t.title)}</strong><div class="muted small">${tr('责任人：{0}', esc(t.owner))}${t.model ? ` · ${esc(t.model)}` : ''}</div></div>
+            ${acts ? `<span class="rv-task-acts">${okIds.length ? `<button type="button" class="btn rvb" data-rv="accept-many" data-ids="${esc(okIds.join(','))}" data-confirm="1">${tr('全部接受')}</button>` : ''}<button type="button" class="btn rvb ghost" data-rv="reject-many" data-ids="${esc(ids.map((x) => x.p.id).join(','))}" data-confirm="1">${tr('全部拒绝')}</button></span>` : ''}
           </header>
           ${[...groups.values()].map(groupHtml).join('')}
         </section>`

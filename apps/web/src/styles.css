@@ -650,7 +650,10 @@ html:has(.ws), html:has(.ws) body { overflow: clip; height: 100%; }
 .rv-top { display: flex; align-items: baseline; gap: 8px; }
 .rv-empty { line-height: 1.6; }
 .rv-task { border: 1px solid var(--line-2); border-radius: 12px; padding: 10px 12px; background: var(--side-2); display: grid; gap: 10px; }
-.rv-task-h { display: flex; align-items: flex-start; gap: 6px; }
+.rv-task-h { display: flex; align-items: flex-start; flex-wrap: wrap; gap: 6px 10px; }
+.rv-task-t { flex: 1 1 200px; overflow-wrap: anywhere; }
+.rv-task-acts { display: flex; gap: 6px; margin-left: auto; }
+.rv-task-h .btn, .rv-where .btn { flex: none; }
 .rv-task-h strong { font-size: 13.5px; }
 .btn.rvb { height: 24px; padding: 0 8px; font-size: 12px; }
 .rv-group { border-top: 1px dashed var(--line-2); padding-top: 8px; display: grid; gap: 6px; }
