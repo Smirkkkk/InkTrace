@@ -275,7 +275,7 @@ if [ "$SERVER_AGENT" = 1 ]; then
   fi
   as_app "command -v claude >/dev/null && claude --version" || true
 else
-  note "people bring their own: an API key, or the agent on their computer (avatar menu -> my models and keys)"
+  note "people bring their own: an API key, or the agent on their computer (avatar menu -> My connections)"
 fi
 
 # ------------------------------------------------------------------ done
@@ -289,7 +289,7 @@ InkTrace is set up.
   First step:   open the address and register: the first account is yours. Everyone else
                 joins through an invite link from a project's Share button.
   The agent:    each person adds their own API key, or runs the agent on their computer
-                (avatar menu -> my models and keys). With INKTRACE_SERVER_AGENT=1, sign the
+                (avatar menu -> My connections). With INKTRACE_SERVER_AGENT=1, sign the
                 server's Claude Code in once:  sudo -iu inktrace claude   (then /login)
   Logs:         journalctl -u inktrace-server -f    (and -u inktrace-worker)
   Update:       sudo bash $0 $DOMAIN     (pulls the latest InkTrace and restarts)
