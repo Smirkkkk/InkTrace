@@ -1,5 +1,5 @@
 /** Account menu: who you are, face enrollment, password, logout. */
-import { installApp, installedApp } from './install'
+import { DESKTOP_DOWNLOAD, desktop } from './desktop'
 import { myModelsDialog } from './mymodels'
 import { codesDialog } from './codes'
 import { api, auth, ApiError } from './api'
@@ -110,7 +110,7 @@ export function accountButton(host: HTMLElement, go: (p: string) => void, opts: 
       <button data-a="models">${icon('key')}<span><span class="m-t">${tr('我的连接')}</span><span class="m-d">${tr('agent 用的模型和 key，以及 GitHub')}</span></span></button>
       ${m?.admin ? `<button data-a="codes">${icon('send')}<span><span class="m-t">${tr('注册邀请码')}</span><span class="m-d">${tr('让别人注册这台服务器')}</span></span></button>` : ''}
       <button data-a="password">${icon('lock')}<span><span class="m-t">${tr('修改密码')}</span></span></button>
-      ${installedApp() ? '' : `<button data-a="install">${icon('download')}<span><span class="m-t">${tr('安装为桌面应用')}</span><span class="m-d">${tr('单独的窗口和图标，像普通软件一样从程序坞或开始菜单打开')}</span></span></button>`}
+      ${desktop ? '' : `<button data-a="download">${icon('download')}<span><span class="m-t">${tr('下载桌面应用')}</span><span class="m-d">${tr('Windows、macOS、Linux；自带 agent，能直接用你电脑上的 Claude Code')}</span></span></button>`}
       <div class="m-sep"></div>
       <button data-a="logout">${icon('logout')}<span><span class="m-t">${tr('退出登录')}</span></span></button>`
   }
@@ -131,11 +131,7 @@ export function accountButton(host: HTMLElement, go: (p: string) => void, opts: 
     if (a === 'password') passwordDialog()
     if (a === 'models') myModelsDialog()
     if (a === 'codes') codesDialog()
-    if (a === 'install') {
-      const r = await installApp()
-      if (r === 'manual') toast(tr('这个浏览器不能直接安装：Chrome 或 Edge 里点地址栏右侧的“安装”图标；Safari 里选“文件 → 添加到程序坞”。'), 'info', 9000)
-      else if (r === 'accepted') toast(tr('已安装。以后可以从程序坞或开始菜单直接打开 InkTrace。'))
-    }
+    if (a === 'download') window.open(DESKTOP_DOWNLOAD, '_blank', 'noopener')
     if (a === 'logout') await logout(go)
   })
 }

@@ -1,0 +1,89 @@
+# The InkTrace desktop app for Windows, macOS (Apple silicon and Intel) and Linux.
+# A tag like desktop-v0.1.0 builds every installer and attaches them to a draft
+# release of that name, to be checked and published by hand. Run by hand (Actions →
+# Desktop app → Run workflow) it only builds, and keeps the installers as artifacts.
+name: Desktop app
+
+on:
+  push:
+    tags: ['desktop-v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-14, target: aarch64-apple-darwin }
+          - { os: macos-15-intel, target: x86_64-apple-darwin }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc }
+          - { os: ubuntu-22.04, target: x86_64-unknown-linux-gnu }
+    runs-on: ${{ matrix.os }}
+    env:
+      # the bundled agent is built for this target (apps/desktop/scripts/build-agent.mjs)
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Libraries for the window (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf
+      - name: Rust (the version in apps/desktop/src-tauri/rust-toolchain.toml)
+        working-directory: apps/desktop/src-tauri
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: Install
+        run: |
+          npm ci
+          npm ci --prefix apps/desktop
+      - name: Build and attach to a draft release
+        if: github.ref_type == 'tag'
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          projectPath: apps/desktop
+          tauriScript: npx tauri
+          args: --target ${{ matrix.target }}
+          tagName: ${{ github.ref_name }}
+          releaseName: InkTrace desktop ${{ github.ref_name }}
+          releaseDraft: true
+          prerelease: false
+          releaseBody: |
+            The InkTrace desktop app: InkTrace in its own window, and the agent running in the background with this computer's Claude Code, Codex or Ollama.
+
+            | System | File |
+            |---|---|
+            | macOS, Apple silicon | `InkTrace_…_aarch64.dmg` |
+            | macOS, Intel | `InkTrace_…_x64.dmg` |
+            | Windows | `InkTrace_…_x64-setup.exe` |
+            | Linux | `InkTrace_…_amd64.AppImage` or `.deb` |
+
+            The installers are not code-signed yet, so the first open asks once:
+            - **macOS**: drag InkTrace into Applications and open it. If macOS says it cannot verify the developer, open **System Settings → Privacy & Security**, click **Open Anyway** next to InkTrace, and confirm.
+            - **Windows**: SmartScreen says "Windows protected your PC": click **More info**, then **Run anyway**.
+            - **Linux**: `chmod +x InkTrace_*.AppImage` (needs FUSE 2: `libfuse2`), or `sudo apt install ./InkTrace_*.deb`.
+
+            See the [user guide](https://github.com/XuweiyiChen/InkTrace/blob/main/docs/user-guide.md#desktop-app).
+      - name: Build only
+        if: github.ref_type != 'tag'
+        working-directory: apps/desktop
+        run: npx tauri build --target ${{ matrix.target }}
+      - name: Keep the installers
+        if: github.ref_type != 'tag'
+        uses: actions/upload-artifact@v4
+        with:
+          name: inktrace-desktop-${{ matrix.target }}
+          path: |
+            apps/desktop/src-tauri/target/${{ matrix.target }}/release/bundle/dmg/*.dmg
+            apps/desktop/src-tauri/target/${{ matrix.target }}/release/bundle/nsis/*.exe
+            apps/desktop/src-tauri/target/${{ matrix.target }}/release/bundle/appimage/*.AppImage
+            apps/desktop/src-tauri/target/${{ matrix.target }}/release/bundle/deb/*.deb
+          if-no-files-found: ignore

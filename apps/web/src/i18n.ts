@@ -30,6 +30,8 @@ export async function initI18n() {
   }
   document.documentElement.lang = lang
   document.documentElement.dir = isRtl(lang) ? 'rtl' : 'ltr'
+  // in the desktop app, its tray menu follows
+  ;(window as unknown as { __TAURI__?: { core?: { invoke?: (c: string, a: object) => Promise<unknown> } } }).__TAURI__?.core?.invoke?.('set_lang', { lang }).catch(() => {})
 }
 
 export function setLang(code: string) {

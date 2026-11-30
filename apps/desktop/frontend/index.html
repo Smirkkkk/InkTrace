@@ -1,0 +1,43 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>InkTrace</title>
+<style>
+  :root { color-scheme: dark; --bg: #0a0518; --paper: #160c30; --line: #3d2a75; --ink: #efe6ff; --mute: #9d8fc7; --pink: #ff2a6d; --purple: #9d4dff; --cyan: #05d9e8; }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body { display: grid; place-items: center; background: radial-gradient(120% 80% at 100% 0%, rgba(157, 77, 255, .18), transparent 60%), var(--bg); color: var(--ink); font: 14px/1.6 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; -webkit-user-select: none; user-select: none; }
+  main { width: min(420px, calc(100% - 40px)); padding: 28px; border-radius: 14px; background: var(--paper); border: 1px solid var(--line); box-shadow: 0 30px 80px rgba(0, 0, 0, .5); display: grid; gap: 12px; }
+  .brand { display: flex; align-items: center; gap: 10px; font-weight: 800; letter-spacing: .08em; }
+  .mark { width: 28px; height: 28px; border-radius: 8px; display: grid; place-items: center; background: linear-gradient(135deg, var(--pink), var(--purple)); color: #fff; }
+  h1 { margin: 6px 0 0; font-size: 18px; }
+  p { margin: 0; color: var(--mute); }
+  .spin { width: 14px; height: 14px; border-radius: 50%; border: 2px solid var(--cyan); border-right-color: transparent; display: inline-block; animation: spin .8s linear infinite; vertical-align: -2px; margin-right: 8px; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  label { display: grid; gap: 4px; font-size: 12.5px; color: var(--mute); }
+  input { height: 36px; border: 1px solid var(--line); border-radius: 7px; padding: 0 10px; background: var(--bg); color: var(--ink); font: inherit; -webkit-user-select: text; user-select: text; }
+  input:focus { outline: none; border-color: var(--cyan); }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; }
+  button { height: 34px; padding: 0 14px; border-radius: 7px; border: 1px solid var(--line); background: #22154a; color: var(--ink); font: inherit; cursor: pointer; }
+  button.primary { border: 0; background: linear-gradient(90deg, var(--pink), var(--purple)); color: #fff; font-weight: 600; }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<main>
+  <div class="brand"><span class="mark">I</span>INKTRACE</div>
+  <div id="wait"><p><span class="spin"></span><span id="wait-text"></span></p></div>
+  <div id="fail" hidden>
+    <h1 id="fail-title"></h1>
+    <p id="fail-text"></p>
+  </div>
+  <form id="form" hidden>
+    <label><span id="server-label"></span><input id="server" type="url" spellcheck="false" autocapitalize="off" required></label>
+    <div class="row"><button class="primary" type="submit" id="go"></button><button type="button" id="retry"></button><button type="button" id="cancel" hidden></button></div>
+  </form>
+</main>
+<script src="start.js"></script>
+</body>
+</html>

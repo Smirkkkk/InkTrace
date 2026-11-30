@@ -3,8 +3,14 @@
     "target": "ES2022",
     "module": "ESNext",
     "moduleResolution": "Bundler",
-    "lib": ["ES2022", "DOM", "DOM.Iterable"],
-    "types": ["node"],
+    "lib": [
+      "ES2022",
+      "DOM",
+      "DOM.Iterable"
+    ],
+    "types": [
+      "node"
+    ],
     "strict": true,
     "noEmit": true,
     "skipLibCheck": true,
@@ -19,6 +25,8 @@
     "packages/*/test",
     "services/*/src",
     "services/*/test",
-    "apps/web/src"
+    "apps/web/src",
+    "apps/desktop/agent",
+    "apps/desktop/frontend"
   ]
 }

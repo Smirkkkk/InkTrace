@@ -7,6 +7,7 @@
  *     service), sealed on the server and used only for their own requests.
  */
 import { api, ApiError } from './api'
+import { DESKTOP_DOWNLOAD, connectThisComputer, desktop, untilOnline, type DesktopAgent } from './desktop'
 import { esc, icon, modal, toast } from './ui'
 import { tr } from './i18n'
 
@@ -32,6 +33,34 @@ export async function connectGithubWeb(then: string) {
   location.href = url
 }
 
+/** In the desktop app: its agent, which runs here in the background. */
+function desktopSection(a: DesktopAgent, models: string[]) {
+  const state =
+    a.state === 'connected'
+      ? `<span class="chip ok sm"><span class="dot"></span>${tr('已连接')}</span> ${esc(a.host)}`
+      : a.state === 'paused'
+        ? `<span class="chip sm">${tr('已暂停')}</span>`
+        : a.state === 'starting'
+          ? `<span class="chip sm">${tr('正在连接这台电脑上的 agent…')}</span>`
+          : a.state === 'error' && a.code === 'token_refused'
+            ? `<span class="chip warn sm">${tr('需要重新连接')}</span>`
+            : a.state === 'error'
+              ? `<span class="chip warn sm">${tr('连不上服务器')}</span>`
+              : `<span class="chip sm">${tr('还没有连接')}</span>`
+  const connect = !a.has_token || a.code === 'token_refused'
+  return `<section class="mine-sec">
+      <h4>${icon('laptop')}${tr('这台电脑上的 agent')}</h4>
+      <p>${state}</p>
+      ${a.state === 'connected' && models.length ? `<p class="muted small">${esc(models.join(' · '))}</p>` : ''}
+      <p class="muted small">${tr('InkTrace 桌面应用在后台运行 agent：关掉窗口也不会停，托盘图标里可以暂停或退出。')}</p>
+      <div class="share-row">${
+        connect
+          ? `<button class="btn sm primary" data-desk-connect>${icon('laptop')}${tr('用这台电脑上的 agent')}</button>`
+          : `${a.paused ? `<button class="btn sm primary" data-desk-pause="0">${tr('继续')}</button>` : `<button class="btn sm" data-desk-pause="1">${tr('暂停')}</button>`}<button class="btn sm ghost" data-desk-off>${tr('断开')}</button>`
+      }</div>
+    </section>`
+}
+
 export function myModelsDialog(onChange?: () => void) {
   const { root, close } = modal(tr('我的连接'), `<div class="mine"><p class="muted">${tr('加载中…')}</p></div>`)
   const box = root.querySelector<HTMLElement>('.mine')!
@@ -40,17 +69,18 @@ export function myModelsDialog(onChange?: () => void) {
   let polling = 0
 
   const render = async () => {
-    const [{ keys }, { agent }, gh] = await Promise.all([
+    const [{ keys }, { agent }, gh, here] = await Promise.all([
       api<{ keys: KeyView[] }>('/v1/me/keys'),
       api<{ agent: LocalView | null }>('/v1/me/agent'),
       api<{ github: { login: string; name: string | null } | null; device: boolean; web?: boolean }>('/v1/me/github'),
+      desktop ? desktop.status().catch(() => null) : Promise.resolve(null),
     ])
     const cmd = token ? `npm run agent -- --server ${location.origin} --token ${token}` : ''
     const models = (agent?.sources ?? []).filter((s) => s.available).map((s) => `${s.name}${s.models.length ? ` (${s.models.filter((m) => m.id && m.available !== false).map((m) => m.name || m.id).slice(0, 4).join(', ')})` : ''}`)
     box.innerHTML = `
       <p class="muted small">${tr('agent 用的是你自己的模型：你电脑上的 Claude Code、Codex、Ollama，或者你自己的 API key。服务器不替你付费，也不用别人的账户。')}</p>
 
-      <section class="mine-sec">
+      ${here ? desktopSection(here, models) : `<section class="mine-sec">
         <h4>${icon('laptop')}${tr('我电脑上的 agent')}</h4>
         ${agent
           ? `<p>${agent.online ? `<span class="chip ok sm"><span class="dot"></span>${tr('已连接')}</span> ${esc(agent.host ?? '')}` : `<span class="chip sm">${tr('没有连上')}</span> ${tr('最近一次：{0}', agent.last_seen_at ? new Date(agent.last_seen_at).toLocaleString() : tr('还没有'))}`}</p>
@@ -66,7 +96,8 @@ cd InkTrace &amp;&amp; npm install</pre></li>
           <button class="btn sm primary" data-token>${icon('key')}${agent ? tr('重新生成令牌') : tr('生成连接令牌')}</button>
           ${agent ? `<button class="btn sm ghost" data-revoke>${tr('断开')}</button>` : ''}
         </div>
-      </section>
+      </section>`}
+      ${here ? '' : `<p class="muted small mine-app">${icon('download')}${tr('或者下载 InkTrace 桌面应用：它自带 agent，打开就能用你电脑上的 Claude Code，不用敲命令。')} <a href="${DESKTOP_DOWNLOAD}" target="_blank" rel="noopener">${tr('下载桌面应用')}</a></p>`}
 
       <section class="mine-sec">
         <h4>${icon('git')}GitHub</h4>
@@ -164,6 +195,22 @@ cd InkTrace &amp;&amp; npm install</pre></li>
       } else if (t.closest('[data-gh-off]')) {
         if (!confirm(tr('断开 GitHub？已连接的项目会改用连接人的账号同步。'))) return
         await api('/v1/me/github/disconnect', {})
+        await render()
+        onChange?.()
+      } else if (t.closest('[data-desk-connect]')) {
+        const b = t.closest<HTMLButtonElement>('[data-desk-connect]')!
+        b.disabled = true
+        b.textContent = tr('正在连接这台电脑上的 agent…')
+        await connectThisComputer()
+        if (await untilOnline()) toast(tr('这台电脑上的 agent 已连接'))
+        await render()
+        onChange?.()
+      } else if (t.closest('[data-desk-pause]')) {
+        await desktop!.pause(t.closest<HTMLElement>('[data-desk-pause]')!.dataset.deskPause === '1')
+        await render()
+        onChange?.()
+      } else if (t.closest('[data-desk-off]')) {
+        await desktop!.disconnect()
         await render()
         onChange?.()
       } else if (t.closest('[data-gh-web]')) {

@@ -204,7 +204,7 @@ export function createSources(opts: SourcesOptions = {}): ModelSources {
 
   const findBin = (name: string, override?: string) => {
     if (override) return existsSync(override) ? override : null
-    const dirs = [...String(env.PATH ?? '').split(':'), path.join(home, '.local/bin'), path.join(home, '.npm-global/bin'), '/usr/local/bin', '/usr/bin']
+    const dirs = [...String(env.PATH ?? '').split(':'), path.join(home, '.local/bin'), path.join(home, '.npm-global/bin'), '/opt/homebrew/bin', '/usr/local/bin', '/usr/bin']
     for (const d of dirs) if (d && existsSync(path.join(d, name))) return path.join(d, name)
     return null
   }

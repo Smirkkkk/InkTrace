@@ -35,6 +35,7 @@ import { api, auth, uploadFile, withToken, wsBase, ApiError } from '../api'
 import { createEditor, type AuthorMark } from '../editor'
 import { createReview, type ProposalView } from '../review'
 import { myModelsDialog } from '../mymodels'
+import { connectThisComputer, desktop, untilOnline } from '../desktop'
 import { githubDialog } from '../github'
 import { figureEditor, newFigureDialog } from '../figure'
 import { PdfViewer, type PdfMark } from '../pdf'
@@ -1951,7 +1952,7 @@ export async function renderWorkspace(app: HTMLElement, projectId: string, docPa
       return list.length || extra ? `<div class="m-group">${title}</div>${list.map(sourceHtml).join('')}${extra}` : ''
     }
     const groups =
-      group('local', `${icon('laptop')}${tr('我的电脑')}${loc?.online && loc.host ? ` · ${esc(loc.host)}` : ''}`, loc?.online ? '' : `<button type="button" data-model-act="mine">${icon('laptop')}<span><span class="m-t">${loc ? tr('你电脑上的 agent 没有连上') : tr('在你的电脑上运行 agent')}</span><span class="m-d">${tr('用你电脑上的 Claude Code、Codex 或 Ollama')}</span></span></button>`) +
+      group('local', `${icon('laptop')}${tr('我的电脑')}${loc?.online && loc.host ? ` · ${esc(loc.host)}` : ''}`, loc?.online ? '' : `<button type="button" data-model-act="mine">${icon('laptop')}<span><span class="m-t">${desktop ? tr('用这台电脑上的 agent') : loc ? tr('你电脑上的 agent 没有连上') : tr('在你的电脑上运行 agent')}</span><span class="m-d">${tr('用你电脑上的 Claude Code、Codex 或 Ollama')}</span></span></button>`) +
       group('key', `${icon('key')}${tr('我的 key')}`, (agentInfo.mine?.keys ?? []).length ? '' : `<button type="button" data-model-act="mine">${icon('plus')}<span><span class="m-t">${tr('添加自己的 API key')}</span><span class="m-d">Anthropic · OpenAI · OpenRouter · …</span></span></button>`) +
       group('server', `${icon('spark')}${tr('服务器提供')}`)
     const efforts = cur ? effortsFor(cur.source, cur.model) : []
@@ -1992,6 +1993,21 @@ export async function renderWorkspace(app: HTMLElement, projectId: string, docPa
       renderModelMenu()
     } else if (act === 'mine') {
       $('#model-menu').hidden = true
+      // in the desktop app, one click: a token for its agent, which starts here
+      if (desktop) {
+        const st = await desktop.status().catch(() => null)
+        if (st && (!st.has_token || st.code === 'token_refused')) {
+          toast(tr('正在连接这台电脑上的 agent…'))
+          await connectThisComputer()
+          if (await untilOnline()) toast(tr('这台电脑上的 agent 已连接'))
+          return void (await loadAgent(true))
+        }
+        if (st?.paused) {
+          await desktop.pause(false)
+          if (await untilOnline()) toast(tr('这台电脑上的 agent 已连接'))
+          return void (await loadAgent(true))
+        }
+      }
       myModelsDialog(() => loadAgent())
     } else if (act === 'rescan') {
       const b = t.closest<HTMLButtonElement>('[data-model-act]')!

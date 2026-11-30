@@ -114,7 +114,7 @@ All settings live in `.env`.
 
 Each person brings their own model, so the server pays for nothing and needs no account of its own:
 
-- **The agent on their computer.** They run `npm run agent -- --server https://… --token itk_…` from a checkout of InkTrace, with the token from **My connections**. It uses whatever that computer has (Claude Code, Codex, Ollama), takes only that person's tasks for "my computer", and reports its models every 20 seconds.
+- **The agent on their computer.** The [desktop app](user-guide.md#desktop-app) runs it in the background (one click in the model menu; **Change server…** in its tray menu points it at your server). Or they run `npm run agent -- --server https://… --token itk_…` from a checkout of InkTrace, with the token from **My connections**. It uses whatever that computer has (Claude Code, Codex, Ollama), takes only that person's tasks for "my computer", and reports its models every 20 seconds.
 - **Their API key** (Anthropic, OpenAI, OpenRouter, or an OpenAI-compatible service). Keys are encrypted with a key derived from `INKTRACE_SECRET` (AES-256-GCM), handed only to the server's agent worker while that person's task runs, and never sent back to a browser. Addresses must be public HTTPS unless `INKTRACE_ALLOW_PRIVATE_MODELS=1`.
 
 A server can also offer models of its own to everyone. Like [The Harness](https://github.com/EvolvingLMMs-Lab/the-harness), it takes them from what the machine already has. Any one of these is enough; the server log lists what it found at start (`agent models`). `INKTRACE_AGENT_MODEL` sets the server's default (for example `claude-code`), a project owner can set a project default, and each person can switch models for their own requests from the chat.
@@ -131,6 +131,17 @@ Which models are offered: Claude Code has no command that lists them, so the ser
 An agent command line is used only as a model. Each call runs in an empty temporary folder with a minimal environment (no database address, no tokens), with no tools: Claude Code gets `--tools ""`, no MCP servers and no user settings or hooks; Codex runs with its shell switched off in a read-only sandbox. Nothing is kept between calls. The edits come back as JSON and go through the same checks as every other agent write.
 
 The agent sends the relevant files, or the selected passage, only when someone asks it to do something. The chat says where the text went.
+
+## The desktop app
+
+`apps/desktop` is a [Tauri](https://tauri.app) app: a window on the InkTrace server and the agent (`services/agent-worker`, bundled with an official Node build from nodejs.org into one program) as a background process. It opens inktrace.org until someone changes the server in its tray menu. To build it on your machine (Node 22, Rust via rustup, and on Linux WebKitGTK 4.1):
+
+```bash
+npm ci && npm ci --prefix apps/desktop
+cd apps/desktop && npx tauri build      # installers under src-tauri/target/release/bundle/
+```
+
+Installers for every system come from `.github/workflows/desktop.yml`: push a tag like `desktop-v0.2.0` (with the same version in `apps/desktop/src-tauri/tauri.conf.json`) and it attaches them to a draft release to publish. The app checks GitHub's releases twice a day and says in its tray when a newer `desktop-v…` is out.
 
 ## Put it online
 

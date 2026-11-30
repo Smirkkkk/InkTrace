@@ -23,6 +23,8 @@ const LOCALES = join(here, '../locales')
 const SOURCES = [
   { dir: 'apps/web/src', fn: 'tr' },
   { dir: 'services/server/src', fn: 'L' },
+  // the desktop app's own page and tray menu
+  { dir: 'apps/desktop/frontend', fn: 'tr' },
 ]
 const CJK = /[぀-ヿ㐀-鿿＀-￯]/
 

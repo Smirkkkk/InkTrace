@@ -1,0 +1,4 @@
+# Tauri 2 needs Rust 1.92 or newer; rustup fetches it for this folder only (the default Rust stays as it is).
+[toolchain]
+channel = "1.92"
+profile = "minimal"

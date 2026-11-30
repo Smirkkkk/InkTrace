@@ -61,7 +61,7 @@
 | PDF 预览 | 右半边；适应宽度或缩放；按页懒渲染；重新编译不闪、不跳位置；PDF 里的文字可以选中复制 | ✅ | 实测 |
 | 模型来源 | 每个人用自己的：自己电脑上的 agent（`npm run agent`，个人令牌，只接自己的任务，用那台电脑上的 Claude Code / Codex / Ollama），或自己的 API key（Anthropic、OpenAI、OpenRouter、兼容 OpenAI 的服务；加密保存，只用于自己的请求，不再显示）；服务器也可以提供已登录的 Claude Code / Codex（无工具、空目录、最小环境）、Ollama、OpenAI 兼容服务；界面标明文字去向 | ✅ | 测试 + 实测（本机 agent 用 Claude Code 完成任务） |
 | 切换模型 | 输入框上方的菜单随时切换模型和思考强度，只影响自己的请求；按具体版本列出（Claude Fable 5.2、Opus 5.5、Sonnet 5.5、Haiku 5.5 等，Codex 读它自己的模型目录），逐个试过账户能不能用；所有者可设为项目默认；服务器默认 Claude Code | ✅ | 测试 + 实测 |
-| 桌面应用 | Chrome / Edge 里“安装为桌面应用”（PWA）：独立窗口和图标，macOS、Windows、Linux；Safari 可添加到程序坞 | ✅ | 实测 |
+| 桌面应用 | Tauri 做的原生应用（apps/desktop），Windows、macOS、Linux；自带 agent（Node 打包成一个程序），在后台用这台电脑的 Claude Code / Codex / Ollama：模型菜单点“用这台电脑上的 agent”即连上；关窗口 agent 不停，托盘里打开、暂停、开机启动、更换服务器、退出；令牌失效时自动停下等重新连接；有新版本时托盘提示；安装包由 GitHub Actions 打包（未签名） | ✅ | macOS 实测（连上、检测到 Claude Code 和 Codex、吊销令牌、退出时 agent 一起停） |
 | 上线部署 | 一条命令装好新的 Ubuntu 24.04 服务器（scripts/deploy/setup-server.sh）：TeX Live、pandoc、人脸核验、做图用的 matplotlib、数据库、systemd、Caddy 自动 HTTPS、防火墙、每晚备份；服务器默认不提供模型（各人用自己的），可选装 Claude Code；反向代理后按真实客户端地址限流和记录；默认只接受受邀注册 | ✅ | 测试 + 容器实测 |
 | 图表：数据 + 代码 | `figures/<名字>/data.json`（数据和样式）+ `plot.py`（matplotlib 代码）→ PDF；在沙箱里运行，按内容缓存；编译前自动重新生成，失败的图在日志里写明原因，可交给 agent；PDF 不带日期，同样输入得到同样文件 | ✅ | 测试 + 实测（插入正文后编译出图） |
 | 图表编辑器 | 打开 data.json 即进入：预览是 plot.py 的真实输出；双击标题、轴名、图例项直接改字；拖图例换位置；拖数据点改数值（散点图横纵都能拖）；数据表像电子表格（回车下移、加行加列、直接粘贴 Excel、导入 CSV、改列名时系列跟着改）；样式（种类、轴、对数、范围、尺寸预设、字体、配色、图例、网格）；系列（列、颜色、标记、线型、误差线、隐藏、排序）；撤销重做；“插入正文” | ✅ | 实测 |
@@ -147,7 +147,7 @@
 - GitHub：自动定时同步、拉取请求（PR）流程。
 - 邮箱验证、找回密码、两步验证、单点登录；多租户、多节点。
 - 活体检测；具有法律效力的电子签名（数字证书、可信时间戳）；签署流程（顺序、通知、截止时间）。
-- 桌面端：把同一套网页做成 Mac / Windows 应用，等服务端正式部署后做。
+- 桌面应用：代码签名（macOS 公证、Windows 签名）和静默自动更新。
 - 回收站里彻底删除；转让所有权。
 - Word 修订稿形式的红线（M3）、Word 批注变任务。
 

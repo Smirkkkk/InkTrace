@@ -25,6 +25,7 @@ You can stop the agent at any moment and take back one of its tasks, or a single
 - **See who wrote what.** Text is colored by author in the source and on the PDF; hover a passage in the PDF to see who wrote it and in which task.
 - **Sign contracts and bids.** Signature, seal and date blanks are found automatically. Draw, type or upload a signature. Each signature, seal or undo needs the signer's face, and the signing record is hash-chained.
 - **Share and manage projects.** Invite people with a link or by username, as owner, editor, signer or viewer. Deleted projects go to a Trash you can restore from.
+- **Use the desktop app.** InkTrace for Windows, macOS and Linux, with the agent built in: it runs in the background with your computer's Claude Code, Codex or Ollama, with nothing to install or type. [Download it](https://github.com/XuweiyiChen/InkTrace/releases/latest).
 - **Use your language.** The interface comes in 17 languages, and documents can be in any script: Chinese, Japanese, Korean, Arabic and Hebrew (right to left), Hindi, Thai, Cyrillic, Greek, Latin.
 
 ## Try it

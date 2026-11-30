@@ -10,7 +10,13 @@ The avatar menu (top right) holds **Enroll your face** (needed before you can si
 
 **Invite codes.** On an invite-only server (the usual setup), people sign up with an invite code or a project's invite link. The server's admin (the first account) finds **Invite codes** in the avatar menu: choose how many, how many accounts each code may make, how long they last and a note, then copy a code or its sign-up link (it opens sign-up with the code filled in). The list shows who signed up with each code; a revoked code stops working, and accounts already made with it stay.
 
-**As a desktop app.** In Chrome or Edge, choose **Install as a desktop app** in the avatar menu (or the install icon in the address bar). InkTrace then opens in its own window, with its own icon in the Dock or Start menu, on macOS, Windows and Linux. In Safari, choose **File → Add to Dock**. It is the same app on the same server, so there is nothing else to download or update.
+## Desktop app
+
+The desktop app is InkTrace for Windows, macOS and Linux with the agent built in: it runs in the background with this computer's Claude Code, Codex or Ollama, so "my computer" works with nothing to install or type. Download it from the [latest release](https://github.com/XuweiyiChen/InkTrace/releases/latest) (`.dmg` for macOS, `-setup.exe` for Windows, `.AppImage` or `.deb` for Linux).
+
+**First open.** The installers are not code-signed yet, so the system asks once. On macOS, drag InkTrace into Applications and open it; if macOS says it cannot verify the developer, open **System Settings → Privacy & Security** and click **Open Anyway**. On Windows, SmartScreen's "Windows protected your PC": **More info → Run anyway**. On Linux, make the AppImage executable (`chmod +x`), or install the `.deb`.
+
+**Using it.** It opens inktrace.org; sign in as usual. Then pick **Use the agent on this computer** in the agent's model menu (or in **My connections**): that is all it takes, and the model menu shows this computer's models. Closing the window keeps the agent running; the tray (menu bar) icon opens InkTrace again, pauses the agent, starts the app at login, changes the server (for a server of your own) and quits. When a newer version is out, the tray says so.
 
 ## Projects
 
