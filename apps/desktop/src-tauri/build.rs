@@ -9,6 +9,7 @@ fn main() {
         "agent_pause",
         "agent_disconnect",
         "open_external",
+        "js_log",
     ])))
     .expect("failed to run tauri-build");
 }

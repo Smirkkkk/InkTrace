@@ -4,5 +4,5 @@
   "description": "The app's own start page: read the settings and change the server address. The InkTrace server's pages get their own capability at run time, for that server only.",
   "local": true,
   "windows": ["main"],
-  "permissions": ["core:default", "allow-settings", "allow-set-server"]
+  "permissions": ["core:default", "allow-settings", "allow-set-server", "allow-js-log"]
 }

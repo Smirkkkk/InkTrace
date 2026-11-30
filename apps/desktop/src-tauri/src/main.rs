@@ -366,7 +366,8 @@ fn allow_server(app: &AppHandle, server: &str) {
         .permission("allow-agent-disconnect")
         .permission("allow-set-lang")
         .permission("allow-open-external")
-        .permission("allow-settings");
+        .permission("allow-settings")
+        .permission("allow-js-log");
     if let Err(e) = app.add_capability(cap) {
         eprintln!("cannot allow {server}: {e}");
     }
@@ -452,6 +453,39 @@ fn agent_disconnect(app: AppHandle) -> Value {
     status_json(&app)
 }
 
+/// the pages' errors, kept in the app's log folder (webview.log): what went wrong inside the window
+#[tauri::command]
+fn js_log(app: AppHandle, level: String, msg: String, url: String) {
+    use std::io::Write;
+    let line = format!("{} [{}] {} ({})\n", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0), level, msg.chars().take(4000).collect::<String>(), url.chars().take(300).collect::<String>());
+    eprint!("[page] {line}");
+    let Ok(dir) = app.path().app_log_dir() else { return };
+    let _ = fs::create_dir_all(&dir);
+    let p = dir.join("webview.log");
+    // keep it small: start over past 1 MB
+    if fs::metadata(&p).map(|m| m.len() > 1 << 20).unwrap_or(false) {
+        let _ = fs::remove_file(&p);
+    }
+    if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(&p) {
+        let _ = f.write_all(line.as_bytes());
+    }
+}
+
+/// sends the pages' uncaught errors and console errors to js_log
+const ERROR_BRIDGE: &str = r#"(() => {
+  const send = (level, msg) => {
+    // harmless, and frequent in WebKit
+    if (/ResizeObserver loop/.test(String(msg))) return;
+    try { window.__TAURI__?.core?.invoke('js_log', { level, msg: String(msg), url: location.href }).catch(() => {}) } catch {}
+  };
+  addEventListener('error', (e) => send('error', (e.error && e.error.stack) || `${e.message} @ ${e.filename}:${e.lineno}`));
+  addEventListener('unhandledrejection', (e) => send('error', 'unhandled rejection: ' + ((e.reason && (e.reason.stack || e.reason.message)) || e.reason)));
+  for (const level of ['error', 'warn']) {
+    const orig = console[level].bind(console);
+    console[level] = (...args) => { send(level, args.map((a) => (a && a.stack) || (typeof a === 'object' ? JSON.stringify(a) : String(a))).join(' ')); orig(...args) };
+  }
+})();"#;
+
 #[tauri::command]
 fn open_external(app: AppHandle, url: String) -> Result<(), String> {
     let u = Url::parse(&url).map_err(|e| e.to_string())?;
@@ -489,7 +523,23 @@ fn create_main(app: &AppHandle, visible: bool) -> tauri::Result<()> {
     let popup = app.clone();
     let downloads = app.path().download_dir().ok();
     let reveal = app.clone();
-    WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
+    let mut builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into())).initialization_script(ERROR_BRIDGE);
+    // debug builds only, for testing the app against a test server: sign in a test account and open a page
+    #[cfg(debug_assertions)]
+    if let (Ok(origin), Ok(auth)) = (std::env::var("INKTRACE_TEST_ORIGIN"), std::env::var("INKTRACE_TEST_AUTH")) {
+        let open = std::env::var("INKTRACE_TEST_OPEN").unwrap_or_default();
+        builder = builder.initialization_script(format!(
+            "if (location.origin === {o} && !sessionStorage.getItem('itk-test')) {{ sessionStorage.setItem('itk-test', '1'); localStorage.setItem('inktrace.auth', {a}); if ({p}) location.replace({p}); }} \
+             if (location.origin === {o} && location.pathname.startsWith('/project/')) {{ let last = ''; const t0 = Date.now(); \
+               const report = (why) => {{ const s = JSON.stringify({{ pdfPages: document.querySelectorAll('#pdf canvas').length, textSpans: document.querySelectorAll('#pdf .textLayer span').length, toasts: [...document.querySelectorAll('.toast')].map((x) => x.textContent), message: document.querySelector('.canvas-msg')?.textContent?.slice(0, 200) ?? null }}); if (s === last && why === 'change') return; last = s; window.__TAURI__?.core?.invoke('js_log', {{ level: 'test', url: location.href, msg: `${{Math.round((Date.now() - t0) / 1000)}}s ${{why}} ${{s}}` }}); }}; \
+               addEventListener('DOMContentLoaded', () => new MutationObserver(() => report('change')).observe(document.body, {{ subtree: true, childList: true }})); \
+               setTimeout(() => {{ document.getElementById('compile')?.click(); report('compile clicked'); }}, 20000); }}",
+            o = serde_json::to_string(&origin).unwrap(),
+            a = serde_json::to_string(&auth).unwrap(),
+            p = serde_json::to_string(&open).unwrap()
+        ));
+    }
+    builder
         .title("InkTrace")
         .inner_size(1280.0, 820.0)
         .min_inner_size(860.0, 560.0)
@@ -685,7 +735,7 @@ fn main() {
         .plugin(tauri_plugin_autostart::init(MacosLauncher::LaunchAgent, Some(vec!["--hidden"])))
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_opener::init())
-        .invoke_handler(tauri::generate_handler![settings, set_server, set_lang, agent_status, agent_connect, agent_pause, agent_disconnect, open_external])
+        .invoke_handler(tauri::generate_handler![settings, set_server, set_lang, agent_status, agent_connect, agent_pause, agent_disconnect, open_external, js_log])
         .setup(move |app| {
             let h = app.handle().clone();
             let settings = load_settings(&h);
