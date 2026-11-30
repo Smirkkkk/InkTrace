@@ -178,6 +178,8 @@ table.projects a.title:hover { color: var(--cyan); text-shadow: 0 0 10px rgba(5,
 .toasts { position: fixed; left: 16px; bottom: 16px; display: grid; gap: 8px; z-index: 200; }
 .toast { background: #1d1142f5; color: #fff; padding: 10px 14px; border-radius: 8px; border: 1px solid rgba(5, 217, 232, .45); box-shadow: 0 0 18px rgba(5, 217, 232, .25), 0 8px 24px rgba(0, 0, 0, .5); max-width: 420px; animation: rise .2s ease-out; }
 .toast.err { border-color: var(--pink); box-shadow: var(--glow-pink); }
+/* bottom right, away from the toasts and from where people type (the agent's box is bottom left) */
+.toast.update-bar { position: fixed; right: 16px; bottom: 16px; z-index: 210; display: flex; align-items: center; gap: 8px; padding: 6px 6px 6px 14px; max-width: calc(100vw - 32px); white-space: nowrap; }
 @keyframes rise { from { transform: translateY(8px); opacity: 0; } }
 @media (prefers-reduced-motion: reduce) { .toast, .progress.indet i { animation: none; } }
 

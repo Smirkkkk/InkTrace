@@ -78,3 +78,5 @@ async function afterGithub(result: string, next: string | null) {
 addEventListener('popstate', route)
 closeMenusOnOutsideClick()
 route()
+// a page left open hears when the server has a newer InkTrace
+void import('./update').then((m) => m.watchForUpdates())
