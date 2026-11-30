@@ -368,7 +368,7 @@ export async function renderWorkspace(app: HTMLElement, projectId: string, docPa
     onCount: (n) => {
       const c = $('#review-count')
       c.hidden = !n
-      c.textContent = String(n)
+      if (c.textContent !== String(n)) c.textContent = String(n)
     },
   })
   let proposalsTimer = 0

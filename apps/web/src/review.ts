@@ -61,6 +61,12 @@ export function createReview(d: ReviewDeps) {
   let commenting: string | null = null
   const drafts = new Map<string, string>()
   let busy = false
+  /** what the panel shows now; it is redrawn only when this would change */
+  let shown = ''
+  /** an input method is composing a word in a comment box: redrawing now would lose it */
+  let composing = false
+  let deferred = false
+  let recentOpen = false
 
   /** where each pending proposal is now */
   function placeAll(): Placed[] {
@@ -156,19 +162,26 @@ export function createReview(d: ReviewDeps) {
         .join('')}
       ${comment
         ? `<div class="rv-comment">
-            <textarea data-rv-draft="${esc(comment.p.id)}" rows="2" maxlength="2000" placeholder="${tr('写给 agent：哪里不对，希望怎么改（Enter 发送）')}">${esc(drafts.get(comment.p.id) ?? '')}</textarea>
+            <textarea data-rv-draft="${esc(comment.p.id)}" rows="2" maxlength="2000" placeholder="${tr('写给 agent：哪里不对，希望怎么改（Enter 发送）')}"></textarea>
             <div class="rv-comment-acts"><button type="button" class="btn sm danger" data-rv="send-comment" data-pid="${esc(comment.p.id)}">${tr('拒绝并请 agent 重改')}</button><button type="button" class="btn sm ghost" data-rv="cancel-comment">${tr('取消')}</button></div>
           </div>`
         : ''}
     </div>`
   }
 
+  /**
+   * Draw the panel. It is called often (as people type, every few seconds while
+   * it is open), so it touches the page only when what it shows has changed:
+   * otherwise the comment box being typed in would be replaced each time.
+   */
   function render() {
-    // keep a comment being typed
-    const active = document.activeElement as HTMLTextAreaElement | null
-    const typing = active?.dataset?.rvDraft && d.root.contains(active) ? { id: active.dataset.rvDraft, s: active.selectionStart, e: active.selectionEnd } : null
-    if (typing) drafts.set(typing.id!, active!.value)
-
+    // (the box lost focus mid-word without saying so: stop waiting for it)
+    if (composing && !d.root.contains(document.activeElement)) composing = false
+    if (composing) {
+      deferred = true
+      return
+    }
+    deferred = false
     const placed = placeAll()
     const byTask = ordered(placed)
     d.onCount(placed.length)
@@ -194,19 +207,28 @@ export function createReview(d: ReviewDeps) {
     const mark = (p: ProposalView) =>
       p.status === 'accepted' ? ['ok', '✓', tr('{0} 接受', p.decided_by_name ?? '')] : p.status === 'rejected' ? ['bad', '✕', tr('{0} 拒绝', p.decided_by_name ?? '')] : p.status === 'superseded' ? ['', '↻', tr('已由新提议取代')] : ['', '–', tr('已作废')]
     const recentHtml = recent.length
-      ? `<details class="rv-recent"><summary>${tr('最近处理 · {0}', recent.length)}</summary><ol>${recent
+      ? `<details class="rv-recent"${recentOpen ? ' open' : ''}><summary>${tr('最近处理 · {0}', recent.length)}</summary><ol>${recent
           .map((p) => {
             const [cls, sym, who] = mark(p)
             return `<li><span class="${cls}">${sym}</span><span class="rv-what">${p.before ? `<del>${esc(p.before)}</del>` : ''}${p.after ? `<ins>${esc(p.after)}</ins>` : ''}</span><span class="muted small">${esc(who)} · ${esc(ago(p.decided_at ?? p.created_at))}</span>${p.comment ? `<div class="rv-said">“${esc(p.comment)}”</div>` : ''}</li>`
           })
           .join('')}</ol></details>`
       : ''
-    d.root.innerHTML = head + tasks + recentHtml
+    const html = head + tasks + recentHtml
+    if (html === shown) return
+    // keep a comment being typed: its text, caret and scroll
+    const active = document.activeElement as HTMLTextAreaElement | null
+    const typing = active?.dataset?.rvDraft && d.root.contains(active) ? { id: active.dataset.rvDraft, s: active.selectionStart, e: active.selectionEnd, top: active.scrollTop } : null
+    if (typing) drafts.set(typing.id!, active!.value)
+    d.root.innerHTML = html
+    shown = html
+    for (const ta of d.root.querySelectorAll<HTMLTextAreaElement>('textarea[data-rv-draft]')) ta.value = drafts.get(ta.dataset.rvDraft!) ?? ''
     if (typing) {
       const ta = d.root.querySelector<HTMLTextAreaElement>(`[data-rv-draft="${CSS.escape(typing.id!)}"]`)
       if (ta) {
-        ta.focus()
+        ta.focus({ preventScroll: true })
         ta.setSelectionRange(typing.s, typing.e)
+        ta.scrollTop = typing.top
       }
     }
   }
@@ -240,7 +262,8 @@ export function createReview(d: ReviewDeps) {
       await api(`/v1/proposals/${encodeURIComponent(id)}/reject`, comment ? { comment } : {})
       if (comment) toast(tr('已拒绝。agent 会按你的意见重新提议这一处。'))
       drafts.delete(id)
-      commenting = null
+      // rejecting another piece leaves the comment being written open
+      if (commenting === id) commenting = null
       focused = n
     })
   const many = (ids: string[], action: 'accept' | 'reject') =>
@@ -294,6 +317,21 @@ export function createReview(d: ReviewDeps) {
     const h = t.closest<HTMLElement>('.rv-h')
     if (h?.dataset.pid) focus(h.dataset.pid)
   })
+  d.root.addEventListener('compositionstart', () => (composing = true))
+  // after the word is in (some browsers send its input event after compositionend)
+  d.root.addEventListener('compositionend', () => {
+    composing = false
+    setTimeout(() => deferred && !composing && render(), 0)
+  })
+  // "recently decided" stays open or closed across redraws (toggle does not bubble)
+  d.root.addEventListener(
+    'toggle',
+    (e) => {
+      const t = e.target as HTMLDetailsElement
+      if (t.classList?.contains('rv-recent')) recentOpen = t.open
+    },
+    true,
+  )
   d.root.addEventListener('input', (e) => {
     const ta = e.target as HTMLTextAreaElement
     if (ta.dataset?.rvDraft) drafts.set(ta.dataset.rvDraft, ta.value)
