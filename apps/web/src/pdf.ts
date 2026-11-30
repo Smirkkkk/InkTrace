@@ -383,10 +383,54 @@ export class PdfViewer {
           const em = r.height
           if (i === 0 && wordStart && from > 0) left = this.snapToGap(p, r, left, 'start', em) ?? left
           if (i === rects.length - 1 && wordEnd && to < len) right = this.snapToGap(p, r, right, 'end', em) ?? right
+          // no box past the last letter (a line's trailing space) or over a space alone
+          const ink = this.inkBetween(p, r, left, right)
+          if (ink === null) return
+          if (ink) [left, right] = [Math.max(left, ink[0] - 1), Math.min(right, ink[1] + 1)]
           if (right - left > 0.5) add(left - base.left, r.top - base.top, right - left, r.height)
         })
       }
     })
+  }
+
+  /**
+   * Where the letters are between `left` and `right` on this line of the
+   * rendered page: [first, last] column with ink, null when there is none
+   * (only spaces), undefined when the page cannot be read (the box stays).
+   */
+  private inkBetween(p: PageSlot, line: DOMRect, left: number, right: number): [number, number] | null | undefined {
+    const canvas = p.el.querySelector('canvas')
+    const ctx = canvas?.getContext('2d', { willReadFrequently: true })
+    if (!canvas || !ctx) return undefined
+    const box = canvas.getBoundingClientRect()
+    const k = canvas.width / box.width
+    const x0 = Math.max(0, Math.floor((left - box.left) * k))
+    const x1 = Math.min(canvas.width, Math.ceil((right - box.left) * k))
+    const y0 = Math.max(0, Math.floor((line.top + line.height * 0.15 - box.top) * k))
+    const y1 = Math.min(canvas.height, Math.ceil((line.bottom - line.height * 0.1 - box.top) * k))
+    if (x1 - x0 < 1 || y1 - y0 < 1) return undefined
+    let data: Uint8ClampedArray
+    try {
+      data = ctx.getImageData(x0, y0, x1 - x0, y1 - y0).data
+    } catch {
+      return undefined
+    }
+    const w = x1 - x0
+    const h = y1 - y0
+    let first = -1
+    let last = -1
+    for (let c = 0; c < w; c++)
+      for (let r = 0; r < h; r++) {
+        const o = (r * w + c) * 4
+        // light grey counts too: only white is no ink
+        if (data[o + 3] > 40 && 0.299 * data[o] + 0.587 * data[o + 1] + 0.114 * data[o + 2] < 215) {
+          if (first < 0) first = c
+          last = c
+          break
+        }
+      }
+    if (first < 0) return null
+    return [box.left + (x0 + first) / k, box.left + (x0 + last + 1) / k]
   }
 
   /**
