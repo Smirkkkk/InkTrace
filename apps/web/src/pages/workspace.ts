@@ -240,7 +240,7 @@ export async function renderWorkspace(app: HTMLElement, projectId: string, docPa
           <button class="btn ghost sm" id="upload" title="${tr('上传文件')}">${icon('upload')}</button>
           <button class="btn ghost sm" data-hide="left" title="${tr('隐藏左栏 ⌘/Ctrl + B')}">${icon('chevronLeft')}</button></span></div>
         <ul class="tree" id="tree"></ul>
-        <div class="pane-h">${tr('大纲')}</div>
+        <div class="pane-h pane-sep">${tr('大纲')}</div>
         <ul class="outline" id="outline"></ul>
         <input type="file" id="upload-input" multiple hidden>
       </aside>

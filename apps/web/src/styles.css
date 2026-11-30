@@ -122,6 +122,9 @@ label.lbl { display: block; font-size: 12px; color: var(--mute); margin: 0 0 4px
 .dash { display: grid; grid-template-columns: 248px minmax(0, 1fr); height: 100%; }
 .dash-side { background: linear-gradient(180deg, #0a0518, #140a30); border-right: 1px solid var(--line); color: var(--top-ink); display: flex; flex-direction: column; padding: 16px 14px; gap: 14px; }
 .dash-side .brand { padding: 4px 6px 10px; }
+.new-wrap { position: relative; }
+.new-wrap > .btn { width: 100%; }
+#new-menu { right: 0; min-width: 0; }
 .dash-side nav { display: grid; gap: 2px; }
 .dash-side nav button { display: flex; align-items: center; gap: 10px; height: 36px; padding: 0 10px; border: 0; border-radius: 7px; background: transparent; color: var(--top-mute); text-align: left; cursor: pointer; }
 .dash-side nav button:hover { background: var(--top-2); color: var(--top-ink); }
@@ -209,6 +212,7 @@ table.projects a.title:hover { color: var(--cyan); text-shadow: 0 0 10px rgba(5,
 .ws-left { border-right: 1px solid var(--line); }
 .ws-right { border-left: 1px solid var(--line); }
 .no-left .ws-left, .no-right .ws-right { visibility: hidden; }
+.pane-h.pane-sep { border-top: 1px solid var(--line-2); margin-top: 8px; padding-top: 14px; }
 .pane-h { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 12px 12px 6px; font-size: 11px; font-weight: 800; letter-spacing: .14em; color: var(--magenta); text-transform: uppercase; text-shadow: 0 0 10px rgba(255, 60, 172, .45); }
 .pane-acts { display: inline-flex; gap: 2px; text-transform: none; text-shadow: none; }
 .outline { list-style: none; margin: 0; padding: 0 6px 16px; overflow: auto; flex: 1; }
@@ -501,6 +505,7 @@ details.receipts summary { cursor: pointer; color: var(--mute); font-size: 12.5p
 
 /* signature dialog */
 .modal:has(.sig) { width: min(640px, 100%); }
+.modal:has(.gh), .modal:has(.codes), .modal:has(.fig-new) { width: min(600px, 100%); }
 .sig { display: grid; gap: 12px; }
 .sig-tabs { justify-self: start; }
 .sig-tabs button { display: inline-flex; align-items: center; gap: 5px; }
@@ -529,7 +534,7 @@ details.receipts summary { cursor: pointer; color: var(--mute); font-size: 12.5p
 html:has(.ws), html:has(.ws) body { overflow: clip; height: 100%; }
 
 /* accounts, roles, camera, evidence */
-.auth-tabs { margin-bottom: 14px; }
+.auth-tabs { margin-bottom: 14px; justify-self: start; }
 .login-form form { display: grid; gap: 6px; }
 .login-form form h2 { margin-top: 4px; }
 .login-form form .lbl { margin-top: 6px; }
@@ -724,7 +729,7 @@ html:has(.ws), html:has(.ws) body { overflow: clip; height: 100%; }
 #gh-btn.linked .i { color: var(--mint); }
 #gh-btn .gh-dot { position: absolute; top: 5px; right: 5px; width: 7px; height: 7px; border-radius: 50%; background: var(--cyan); box-shadow: 0 0 6px var(--cyan); }
 #gh-btn .gh-dot.warn { background: var(--orange); box-shadow: 0 0 6px var(--orange); }
-.gh { display: grid; gap: 10px; min-width: min(520px, 80vw); }
+.gh { display: grid; gap: 10px; }
 .gh.busy { opacity: .6; pointer-events: none; }
 .gh-pick:empty { display: none; }
 .gh-repos { list-style: none; margin: 0; padding: 4px; display: grid; gap: 2px; max-height: 248px; overflow: auto; border: 1px solid var(--line-2); border-radius: 10px; background: var(--night); }
@@ -749,7 +754,7 @@ html:has(.ws), html:has(.ws) body { overflow: clip; height: 100%; }
 .gh-foot { margin: 0; text-align: right; font-size: 12px; }
 
 /* ---- sign-up codes */
-.codes { display: grid; gap: 10px; min-width: min(560px, 82vw); }
+.codes { display: grid; gap: 10px; }
 .codes.busy { opacity: .6; pointer-events: none; }
 .codes p { margin: 0; }
 .code-form { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
@@ -868,6 +873,6 @@ html:has(.ws), html:has(.ws) body { overflow: clip; height: 100%; }
 .sw-pick input { position: absolute; inset: 0; opacity: 0; cursor: pointer; }
 .fs-grid { display: flex; flex-wrap: wrap; gap: 8px 10px; align-items: end; }
 .fs-grid label { display: grid; gap: 3px; font-size: 11.5px; color: var(--mute); }
-.fig-new { display: grid; gap: 12px; min-width: min(560px, 80vw); }
+.fig-new { display: grid; gap: 12px; }
 .fig-new textarea { font: 12px/1.5 var(--mono); width: 100%; box-sizing: border-box; }
 .mine-add > .btn, .gh > .btn { justify-self: start; }

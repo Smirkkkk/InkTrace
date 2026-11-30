@@ -76,9 +76,17 @@ export const userColor = (id: string) => PEOPLE[hueOf(id) % PEOPLE.length]
 export const AGENT_COLOR = '#ff2a6d'
 export const REVERT_COLOR = '#3bffb0'
 
+/**
+ * What an avatar shows: the initials of the first and last name ("Xuweiyi Chen" -> XC,
+ * "Ana" -> A); for a Chinese, Japanese or Korean name written without spaces, its last
+ * two characters (the given name: 李安然 -> 安然).
+ */
 export function initials(name: string) {
-  const s = String(name || '?').trim()
-  return /^[\x00-\x7f]/.test(s) ? s.slice(0, 2).toUpperCase() : s.slice(-2)
+  const s = String(name || '').trim() || '?'
+  if (!/\s/.test(s) && /[\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff\uac00-\ud7af]/.test(s)) return Array.from(s).slice(-2).join('')
+  const words = s.split(/\s+/)
+  const first = (w: string) => Array.from(w)[0] ?? ''
+  return (words.length > 1 ? first(words[0]) + first(words[words.length - 1]) : first(words[0])).toLocaleUpperCase()
 }
 
 export function ago(iso: string | number) {
