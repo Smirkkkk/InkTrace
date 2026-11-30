@@ -399,6 +399,24 @@ export function createApp(store: Store, cfg: AppConfig) {
     return { a, t }
   }
   const LOCAL_ONLINE_MS = 90_000
+  /**
+   * "Detect again" for the agent on a person's computer: asked from the model menu, handed to that
+   * agent with its next claim or check-in, done when it reports back with the same id.
+   */
+  const RESCAN_MS = 180_000
+  const rescans = new Map<string, { id: string; at: number; sent: boolean }>()
+  const canRescan = new Set<string>()
+  const rescanOf = (tokenId: string) => {
+    const r = rescans.get(tokenId)
+    if (r && Date.now() - r.at > RESCAN_MS) rescans.delete(tokenId)
+    return rescans.get(tokenId) ?? null
+  }
+  const takeRescan = (tokenId: string) => {
+    const r = rescanOf(tokenId)
+    if (!r || r.sent) return {}
+    r.sent = true
+    return { rescan: r.id }
+  }
 
   // a person's own API keys, sealed with a key derived from the server's secret
   const keyBox = Buffer.from(hkdfSync('sha256', cfg.secret, 'inktrace', 'user-keys', 32))
@@ -2614,13 +2632,16 @@ export function createApp(store: Store, cfg: AppConfig) {
     const tok = await store.agentTokenOf(u!.uid)
     const keys = await store.listUserKeys(u!.uid)
     const mine = {
-      local: tok ? { online: localOnline(tok), host: tok.host, last_seen_at: tok.last_seen_at, sources: tok.sources } : null,
+      local: tok ? { online: localOnline(tok), host: tok.host, last_seen_at: tok.last_seen_at, sources: tok.sources, rescanning: false, can_rescan: canRescan.has(tok.id) } : null,
       keys: keys.map((k) => ({ id: k.id, provider: k.provider, name: PROVIDERS[k.provider].name + (k.label ? ' · ' + k.label : ''), vendor: keyVendor(k), last4: k.last4, models: k.models })),
     }
-    const list = models ? await models.list(ctx.query.get('fresh') === '1') : []
+    const fresh = ctx.query.get('fresh') === '1'
+    if (fresh && tok && mine.local?.online && canRescan.has(tok.id) && !rescanOf(tok.id)) rescans.set(tok.id, { id: rid('r'), at: Date.now(), sent: false })
+    if (tok && mine.local) mine.local.rescanning = !!rescanOf(tok.id)
+    const list = models ? await models.list(fresh) : []
     const cur = models ? await models.resolve(doc.agent_model ?? null).catch(() => null) : null
     return {
-      sources: list.map(({ id, kind, name, vendor, available, detail, models: ms, efforts }) => ({ id, kind, name, vendor, available, detail, models: ms, efforts })),
+      sources: list.map(({ id, kind, name, vendor, available, detail, models: ms, efforts, checking }) => ({ id, kind, name, vendor, available, detail, models: ms, efforts, ...(checking ? { checking } : {}) })),
       chosen: doc.agent_model ?? null,
       effort: doc.agent_effort ?? '',
       current: cur ? { source: cur.source.id, name: cur.source.name, vendor: cur.source.vendor, model: cur.model } : null,
@@ -2655,7 +2676,7 @@ export function createApp(store: Store, cfg: AppConfig) {
   on('POST', '/v1/worker/claim', async (ctx) => {
     const a = await agentOf(ctx)
     if (!a.global) await store.seenAgentToken(a.tokenId, {})
-    return { task: await store.claimTask(a.global ? { local: false } : { local: true, userId: a.uid }) }
+    return { task: await store.claimTask(a.global ? { local: false } : { local: true, userId: a.uid }), ...(a.global ? {} : takeRescan(a.tokenId)) }
   })
 
   /** A person's agent checks in: which computer, and which models it has there. */
@@ -2671,16 +2692,21 @@ export function createApp(store: Store, cfg: AppConfig) {
       available: !!s?.available,
       detail: String(s?.detail ?? '').slice(0, 200),
       efforts: (Array.isArray(s?.efforts) ? s.efforts : []).map(String).slice(0, 10),
+      ...(s?.checking === true ? { checking: true } : {}),
       models: (Array.isArray(s?.models) ? s.models : []).slice(0, 40).map((m: any) => ({
         id: String(m?.id ?? '').slice(0, 120),
         name: String(m?.name ?? '').slice(0, 80),
         ...(Array.isArray(m?.efforts) ? { efforts: m.efforts.map(String).slice(0, 10) } : {}),
         ...(typeof m?.available === 'boolean' ? { available: m.available } : {}),
         ...(m?.detail ? { detail: String(m.detail).slice(0, 200) } : {}),
+        // "needs Claude Code 2.1.280 or newer", not "this account can't"
+        ...(typeof m?.needs === 'string' && /^\d+(\.\d+){0,3}$/.test(m.needs) ? { needs: m.needs } : {}),
       })),
     }))
     await store.seenAgentToken(a.tokenId, { host: String(body.host ?? '').slice(0, 80) || null, sources })
-    return { ok: true }
+    if (body.can_rescan === true) canRescan.add(a.tokenId)
+    if (typeof body.rescanned === 'string' && rescanOf(a.tokenId)?.id === body.rescanned) rescans.delete(a.tokenId)
+    return { ok: true, ...takeRescan(a.tokenId) }
   })
 
   /** The key for a task that uses a person's own key: only to the server's worker, only while it runs. */

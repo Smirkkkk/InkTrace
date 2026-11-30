@@ -779,6 +779,7 @@
  "行号": "Número de fila",
  "行楷": "Xingkai (semicursiva)",
  "衬线（像正文）": "Con serifa (como el texto)",
+ "要重新检测你电脑上的模型，请重启电脑上的 agent": "Para volver a comprobar los modelos de tu ordenador, reinicia el agent en él",
  "角色不对": "Rol no válido",
  "解压后超过 300 MB": "Supera los 300 MB al descomprimir",
  "警告": "Advertencia",

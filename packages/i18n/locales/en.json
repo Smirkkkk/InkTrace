@@ -779,6 +779,7 @@
  "行号": "Row number",
  "行楷": "Xingkai (running script)",
  "衬线（像正文）": "Serif (like body text)",
+ "要重新检测你电脑上的模型，请重启电脑上的 agent": "To check the models on your computer again, restart the agent there",
  "角色不对": "Invalid role",
  "解压后超过 300 MB": "Larger than 300 MB when extracted",
  "警告": "Warning",

@@ -199,7 +199,7 @@ export function createSources(opts: SourcesOptions = {}): ModelSources {
   const http = opts.fetch ?? fetch
   const cacheMs = opts.cacheMs ?? 60_000
   let cached: { at: number; list: ModelSource[] } | null = null
-  let probed: { at: number; results: Map<string, { ok: boolean; detail: string; needs?: string }> } | null = null
+  let probed: { at: number; version: string; results: Map<string, { ok: boolean; detail: string; needs?: string }> } | null = null
   let probing: Promise<void> | null = null
 
   const findBin = (name: string, override?: string) => {
@@ -298,18 +298,25 @@ export function createSources(opts: SourcesOptions = {}): ModelSources {
     return out
   }
 
-  function probeNow(force: boolean): Promise<void> {
+  /** `version` is what `claude --version` says now: an answer from another version is stale (an update can open new models) */
+  function probeNow(force: boolean, version?: string): Promise<void> {
     if (probing) return probing
-    if (!force && probed && Date.now() - probed.at < (opts.probeTtlMs ?? 12 * 3600_000)) return Promise.resolve()
+    const recent = probed && Date.now() - probed.at < (opts.probeTtlMs ?? 12 * 3600_000) && (version === undefined || probed.version === version)
+    if (!force && recent) return Promise.resolve()
     const bin = bins().claude
     if (!bin) return Promise.resolve()
-    probing = probeClaude(bin, ['', ...claudeCandidates().map(([id]) => id)])
-      .then((results) => {
-        probed = { at: Date.now(), results }
+    probing = (async () => {
+      const v = version ?? firstLine((await run(bin, ['--version'], { cwd: tmpdir(), env: childEnv(bin), timeoutMs: 15_000 })).stdout)
+      const results = await probeClaude(bin, ['', ...claudeCandidates().map(([id]) => id)])
+      probed = { at: Date.now(), version: v, results }
+    })()
+      .catch(() => {})
+      .finally(() => {
+        probing = null
         cached = null
       })
-      .catch(() => {})
-      .finally(() => (probing = null))
+    // the next list shows that it is checking
+    cached = null
     return probing
   }
 
@@ -332,9 +339,9 @@ export function createSources(opts: SourcesOptions = {}): ModelSources {
       claude.detail = v.code === 0 ? firstLine(v.stdout) : firstLine(v.stderr) || 'does not start'
     }
     if (claude.available) {
-      if (opts.probe) void probeNow(false)
+      if (opts.probe) void probeNow(false, claude.detail)
       const seen = (id: string) => {
-        const r = probed?.results.get(id)
+        const r = probed?.version === claude.detail ? probed.results.get(id) : undefined
         return r ? { available: r.ok, ...(r.detail ? { detail: r.detail } : {}), ...(r.needs ? { needs: r.needs } : {}) } : {}
       }
       claude.models = [{ id: '', name: '', efforts: CLAUDE_EFFORTS, ...seen('') }, ...claudeCandidates().map(([id, name]) => ({ id, name, efforts: CLAUDE_EFFORTS, ...seen(id) }))]

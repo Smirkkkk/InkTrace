@@ -779,6 +779,7 @@
  "行号": "Zeilennummer",
  "行楷": "Xingkai",
  "衬线（像正文）": "Serifen (wie der Text)",
+ "要重新检测你电脑上的模型，请重启电脑上的 agent": "Um die Modelle auf Ihrem Computer neu zu prüfen, starten Sie dort den Agent neu",
  "角色不对": "Ungültige Rolle",
  "解压后超过 300 MB": "Entpackt größer als 300 MB",
  "警告": "Warnung",

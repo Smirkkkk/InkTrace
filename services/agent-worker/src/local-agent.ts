@@ -2,8 +2,10 @@
  * A person's own agent, on their computer: it signs in with their agent token,
  * tells the server which models this machine has (every 20 seconds), and works
  * only on the tasks they send to "my computer". Used by `npm run agent` and by
- * the desktop app, which runs it in the background.
+ * the desktop app, which runs it in the background. "Detect again" in the model
+ * menu reaches it too: the server asks, it checks its models anew and reports.
  */
+import { execFileSync } from 'node:child_process'
 import { hostname } from 'node:os'
 import { createSources } from '@inktrace/models'
 import { runLoop } from './loop'
@@ -20,24 +22,53 @@ export interface LocalAgentOptions {
 
 export class TokenRefused extends Error {}
 
+/** The name people know their computer by: on a Mac its own name, not a network's name for it (a VPN gives one like d-172-…) */
+export function computerName() {
+  if (process.platform === 'darwin') {
+    try {
+      const name = execFileSync('/usr/sbin/scutil', ['--get', 'ComputerName'], { encoding: 'utf8', timeout: 3000, stdio: ['ignore', 'pipe', 'ignore'] }).trim()
+      if (name) return name.slice(0, 80)
+    } catch {
+      /* no name set */
+    }
+  }
+  return hostname()
+}
+
 /** Runs until `stopping()`; throws TokenRefused when the server no longer accepts the token. */
 export async function runLocalAgent(o: LocalAgentOptions) {
   const server = o.server.replace(/\/+$/, '')
-  const api = httpApi(server, o.token)
-  const runtime = yjsRuntime(server.replace(/^http/, 'ws') + '/v1/rooms')
-  // which models this computer can use; Claude models are checked once, in the background
+  const host = computerName()
+  // which models this computer can use; Claude models are checked in the background, again when Claude Code updates
   const models = createSources({ probe: true })
-  const checkIn = async () => {
-    const sources = (await models.list()).map(({ id, kind, name, vendor, available, detail, efforts, models: ms }) => ({ id, kind, name, vendor, available, detail, efforts, models: ms }))
+  const checkIn = async (rescanned?: string) => {
+    const sources = (await models.list()).map(({ id, kind, name, vendor, available, detail, efforts, models: ms, checking }) => ({ id, kind, name, vendor, available, detail, efforts, models: ms, ...(checking ? { checking } : {}) }))
     const r = await fetch(server + '/v1/agent/heartbeat', {
       method: 'POST',
       headers: { authorization: 'Bearer ' + o.token, 'content-type': 'application/json' },
-      body: JSON.stringify({ host: hostname(), sources }),
+      body: JSON.stringify({ host, sources, can_rescan: true, ...(rescanned ? { rescanned } : {}) }),
     })
     if (r.status === 401) throw new TokenRefused('the token was refused: make a new one in the avatar menu → My connections')
     if (!r.ok) throw new Error(`check-in failed: ${r.status}`)
+    const j = (await r.json().catch(() => null)) as { rescan?: unknown } | null
+    if (typeof j?.rescan === 'string') rescan(j.rescan)
     return sources
   }
+  // "detect again": check every model anew, say so meanwhile, and report when done
+  let rescanning = false
+  const rescan = (id: string) => {
+    if (rescanning) return
+    rescanning = true
+    o.log('checking which models this computer can use')
+    const done = models.list(true)
+    checkIn().catch(() => {})
+    done
+      .then(() => checkIn(id))
+      .catch((err) => o.log('check-in failed', { err: String((err as Error)?.message ?? err) }))
+      .finally(() => (rescanning = false))
+  }
+  const api = httpApi(server, o.token, { onClaim: (reply) => typeof reply.rescan === 'string' && rescan(reply.rescan) })
+  const runtime = yjsRuntime(server.replace(/^http/, 'ws') + '/v1/rooms')
   const report = (err: unknown) => {
     const message = String((err as Error)?.message ?? err)
     o.status?.({ state: 'error', code: err instanceof TokenRefused ? 'token_refused' : 'unreachable', message })
@@ -48,9 +79,9 @@ export async function runLocalAgent(o: LocalAgentOptions) {
   for (;;) {
     try {
       const found = await checkIn()
-      o.log(`connected to ${server} as ${hostname()}`)
+      o.log(`connected to ${server} as ${host}`)
       for (const s of found) o.log(`  ${s.available ? '✓' : '·'} ${s.name}${s.available ? '' : ' (' + s.detail + ')'}`)
-      o.status?.({ state: 'connected', host: hostname(), sources: found.map((s) => ({ name: s.name, available: s.available, detail: s.detail })) })
+      o.status?.({ state: 'connected', host, sources: found.map((s) => ({ name: s.name, available: s.available, detail: s.detail })) })
       break
     } catch (err) {
       const message = report(err)
@@ -65,7 +96,7 @@ export async function runLocalAgent(o: LocalAgentOptions) {
     () =>
       checkIn()
         .then((found) => {
-          if (down) o.status?.({ state: 'connected', host: hostname(), sources: found.map((s) => ({ name: s.name, available: s.available, detail: s.detail })) })
+          if (down) o.status?.({ state: 'connected', host, sources: found.map((s) => ({ name: s.name, available: s.available, detail: s.detail })) })
           down = false
         })
         .catch((err) => {

@@ -5,7 +5,7 @@ import path from 'node:path'
 import { createSources, parseChoice, type Runner } from '../src'
 
 /** a fake home with `claude` and `codex` on its PATH, and a runner that records calls */
-function setup(reply: (cmd: string, args: string[], input?: string) => { code: number; stdout: string; stderr?: string; answer?: string }, extra: { probe?: boolean } = {}) {
+function setup(reply: (cmd: string, args: string[], input?: string) => { code: number; stdout: string; stderr?: string; answer?: string }, extra: { probe?: boolean; cacheMs?: number } = {}) {
   const home = mkdtempSync(path.join(tmpdir(), 'inktrace-models-'))
   const bin = path.join(home, 'bin')
   for (const name of ['claude', 'codex']) {
@@ -128,6 +128,40 @@ describe('model sources', () => {
     expect(codex.models[1].efforts).toEqual(['', 'low', 'ultra'])
     // efforts belong to each model
     await expect(sources.complete('codex', { model: 'gpt-5.6-luna', effort: 'ultra', system: '', prompt: '', schema })).rejects.toMatchObject({ code: 'bad_request' })
+  })
+
+  it('checks the Claude models again when Claude Code updates', async () => {
+    let version = '2.1.104 (Claude Code)'
+    let probes = 0
+    const { sources } = setup((cmd, args) => {
+      if (args[0] === '--version') return { code: 0, stdout: version }
+      if (cmd === 'claude') {
+        probes++
+        const m = args.includes('--model') ? args[args.indexOf('--model') + 1] : ''
+        if (m === 'claude-opus-5-5' && version.startsWith('2.1.104')) return { code: 0, stdout: JSON.stringify({ is_error: true, result: 'API Error: 400 Claude Code 2.1.104 does not support this model; version 2.1.280 or newer is required.' }) }
+        return { code: 0, stdout: JSON.stringify({ is_error: false, result: 'OK', modelUsage: { [m || 'claude-opus-5-5']: {} } }) }
+      }
+      return { code: 1, stdout: '' }
+    }, { probe: true, cacheMs: 0 })
+    const claude = async (fresh = false) => (await sources.list(fresh)).find((x) => x.id === 'claude-code')!
+    const opus = async () => (await claude()).models.find((m) => m.id === 'claude-opus-5-5')
+    expect((await claude(true)).models.find((m) => m.id === 'claude-opus-5-5')).toMatchObject({ available: false, needs: '2.1.280' })
+    const first = probes
+
+    // updated: the old answer is not shown, and the models are checked again without being asked
+    version = '2.1.326 (Claude Code)'
+    const during = await claude()
+    expect(during.checking).toBe(true)
+    expect(during.models.find((m) => m.id === 'claude-opus-5-5')?.available).toBeUndefined()
+    for (let i = 0; i < 100 && (await claude()).checking; i++) await new Promise((r) => setTimeout(r, 10))
+    expect(await opus()).toMatchObject({ available: true })
+    expect(probes).toBeGreaterThan(first)
+
+    // the same version is not checked again until someone asks
+    const second = probes
+    await sources.list()
+    await sources.list()
+    expect(probes).toBe(second)
   })
 
   it('talks to Ollama on this server', async () => {

@@ -1,6 +1,6 @@
 [package]
 name = "inktrace-desktop"
-version = "0.1.1"
+version = "0.1.2"
 description = "InkTrace desktop app: the InkTrace window, and the agent running in the background with this computer's models"
 edition = "2021"
 license = "AGPL-3.0-only"

@@ -158,4 +158,40 @@ describe('the agent on my computer', () => {
     await call('/v1/me/agent/token', {}, me)
     expect((await fetch(base + '/v1/worker/claim', { method: 'POST', headers: { authorization: 'Bearer ' + mine } })).status).toBe(401)
   })
+
+  it('"detect again" reaches the agent on the computer, and keeps "needs a newer Claude Code"', async () => {
+    const me = await person('己')
+    const docId = await sample(me)
+    const token = (await call('/v1/me/agent/token', {}, me)).body.token as string
+    const beat = async (body: Record<string, unknown>) =>
+      (await fetch(base + '/v1/agent/heartbeat', { method: 'POST', headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json' }, body: JSON.stringify({ host: 'laptop', ...body }) })).json()
+    const stale = { ...LOCAL, models: [{ id: '', name: '' }, { id: 'm1', name: 'M1', available: false, detail: 'too old', needs: '2.1.280' }, { id: 'm2', name: 'M2', needs: '1; rm -rf' }] }
+    const local = async (fresh = false) => (await call(`/v1/docs/${docId}/agent${fresh ? '?fresh=1' : ''}`, undefined, me)).body.mine.local
+
+    // an agent that can't be asked (an older one): nothing is requested, the page says to restart it
+    await beat({ sources: [stale] })
+    let agent = await local(true)
+    expect(agent).toMatchObject({ can_rescan: false, rescanning: false })
+    expect(agent.sources[0].models[1]).toMatchObject({ available: false, needs: '2.1.280' })
+    expect(agent.sources[0].models[2].needs).toBeUndefined()
+
+    // one that can: the request goes out once, with its next claim
+    expect(await beat({ sources: [stale], can_rescan: true })).toEqual({ ok: true })
+    expect(await local(true)).toMatchObject({ can_rescan: true, rescanning: true })
+    let asked = ''
+    const api = httpApi(base, token, { onClaim: (r) => void (typeof r.rescan === 'string' && (asked = r.rescan)) })
+    await api.claim()
+    expect(asked).toMatch(/^r/)
+    expect((await beat({ sources: [{ ...stale, checking: true }], can_rescan: true })).rescan).toBeUndefined()
+    agent = await local(true)
+    expect(agent.rescanning).toBe(true)
+    expect(agent.sources[0].checking).toBe(true)
+
+    // it reports back with the same request: done, with what it found
+    await beat({ sources: [LOCAL], can_rescan: true, rescanned: asked })
+    agent = await local()
+    expect(agent.rescanning).toBe(false)
+    expect(agent.sources[0].checking).toBeUndefined()
+    expect(agent.sources[0].models[1]).toEqual({ id: 'm1', name: 'M1' })
+  })
 })

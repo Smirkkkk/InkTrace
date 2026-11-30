@@ -88,7 +88,8 @@ interface AgentInfo {
   can_change: boolean
   /** this person's own: the agent on their computer, and their API keys */
   mine?: {
-    local: { online: boolean; host: string | null; sources: AgentSource[] } | null
+    /** rescanning: "detect again" reached it and it is still checking; can_rescan: it can be asked (older agents can't) */
+    local: { online: boolean; host: string | null; sources: AgentSource[]; rescanning?: boolean; can_rescan?: boolean } | null
     keys: Array<{ id: string; provider: string; name: string; vendor: string; last4: string; models: AgentSource['models'] }>
   }
 }
@@ -1854,11 +1855,14 @@ export async function renderWorkspace(app: HTMLElement, projectId: string, docPa
     renderChat()
     renderIssues()
     clearTimeout(agentRetry)
-    if (agentInfo?.sources.some((s) => s.checking) && !disposed)
+    // while models are being checked (here or on the person's computer), look again until the answer is in
+    const loc = agentInfo?.mine?.local
+    const localBusy = !!loc?.online && (!!loc.rescanning || loc.sources.some((s) => s.checking))
+    if ((localBusy || agentInfo?.sources.some((s) => s.checking)) && !disposed)
       agentRetry = window.setTimeout(async () => {
         await loadAgent()
         if (!app.querySelector<HTMLElement>('#model-menu')?.hidden) renderModelMenu()
-      }, 6000)
+      }, localBusy ? 2500 : 6000)
   }
   // which model: each person's own (the agent on their computer, their keys) or the server's; remembered in this browser
   const PICK = 'inktrace.agentModel'
@@ -1868,7 +1872,7 @@ export async function renderWorkspace(app: HTMLElement, projectId: string, docPa
     if (!agentInfo) return []
     const out: MenuSource[] = []
     const loc = agentInfo.mine?.local
-    if (loc?.online) for (const s of loc.sources) out.push({ ...s, id: 'local:' + s.id, group: 'local' })
+    if (loc?.online) for (const s of loc.sources) out.push({ ...s, id: 'local:' + s.id, group: 'local', checking: s.checking || (!!loc.rescanning && s.id === 'claude-code') })
     for (const k of agentInfo.mine?.keys ?? []) out.push({ id: 'key:' + k.id, kind: 'local', name: k.name, vendor: k.vendor, available: true, detail: '····' + k.last4, models: k.models, efforts: [''], group: 'key' })
     for (const s of agentInfo.sources) out.push({ ...s, group: 'server' })
     return out
@@ -2018,6 +2022,8 @@ export async function renderWorkspace(app: HTMLElement, projectId: string, docPa
       b.querySelector('.m-t')!.textContent = tr('正在检测这个账户能用哪些模型…')
       await loadAgent(true)
       renderModelMenu()
+      const loc = agentInfo?.mine?.local
+      if (loc?.online && !loc.can_rescan) toast(tr('要重新检测你电脑上的模型，请重启电脑上的 agent'))
     } else if (act === 'default') {
       const c = shown()
       if (!c) return

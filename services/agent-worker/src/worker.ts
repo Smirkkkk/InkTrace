@@ -206,7 +206,8 @@ export async function finish(api: WorkerApi, task: WorkerTask, status: string, r
   return { status: res.status, report }
 }
 
-export function httpApi(serverUrl: string, token: string): WorkerApi {
+/** `onClaim` sees the whole reply to each claim: the server can ask a person's agent to look at its models again */
+export function httpApi(serverUrl: string, token: string, hooks: { onClaim?: (reply: Record<string, unknown>) => void } = {}): WorkerApi {
   const call = async (path: string, body?: unknown) => {
     const r = await fetch(serverUrl + path, {
       method: body === undefined ? 'GET' : 'POST',
@@ -218,7 +219,11 @@ export function httpApi(serverUrl: string, token: string): WorkerApi {
     return j
   }
   return {
-    claim: async () => (await call('/v1/worker/claim', {})).task,
+    claim: async () => {
+      const reply = await call('/v1/worker/claim', {})
+      hooks.onClaim?.(reply)
+      return reply.task
+    },
     propose: async (taskId, epoch, edits, revises) => call(`/v1/tasks/${taskId}/proposals`, { task_epoch: epoch, edits, revises: revises ?? null }),
     say: async (taskId, text) => void (await call(`/v1/tasks/${taskId}/say`, { text })),
     proposal: async (id) => (await call(`/v1/proposals/${encodeURIComponent(id)}`)).proposal,
