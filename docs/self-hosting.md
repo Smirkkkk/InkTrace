@@ -106,7 +106,8 @@ All settings live in `.env`.
 | `INKTRACE_LLM_BASE_URL`, `INKTRACE_LLM_API_KEY`, `INKTRACE_LLM_NAME` | | any OpenAI-compatible server (vLLM, SGLang, LM Studio) |
 | `INKTRACE_DEV_LOGIN` | off | name-only login for local demos and tests; never on a shared server |
 | `INKTRACE_TRUST_PROXY` | off | `1` behind a reverse proxy on the same machine: client addresses come from `X-Forwarded-For` |
-| `INKTRACE_REGISTRATION` | `open` | `invite`: sign-up only through an invite link; `closed`: no sign-up. The first account can always register |
+| `INKTRACE_REGISTRATION` | `open` | `invite`: sign-up only with an invite code or a project's invite link; `closed`: no sign-up. The first account can always register |
+| `INKTRACE_ADMINS` | | more logins, comma-separated, that may make invite codes; the first account always can |
 
 ## The agent's model
 
@@ -134,7 +135,7 @@ The agent sends the relevant files, or the selected passage, only when someone a
 
 For other people to use InkTrace you need a server of your own, a domain name, and HTTPS. Browsers only allow the camera on HTTPS, so signing needs it too.
 
-**One command.** On a fresh Ubuntu 24.04 server, as root, `scripts/deploy/setup-server.sh` does all of the steps below: packages, TeX Live with every language pack, pandoc, the face check, matplotlib for figures, a database, systemd services, Caddy with HTTPS, a firewall and nightly backups. It sets sign-up to invite-only: the first account is yours, everyone else joins through a project's invite link. The server offers no model of its own: people use their keys or their computers. `INKTRACE_SERVER_AGENT=1` also installs Claude Code for everyone to use.
+**One command.** On a fresh Ubuntu 24.04 server, as root, `scripts/deploy/setup-server.sh` does all of the steps below: packages, TeX Live with every language pack, pandoc, the face check, matplotlib for figures, a database, systemd services, Caddy with HTTPS, a firewall and nightly backups. It sets sign-up to invite-only: the first account is yours, and everyone else signs up with an invite code you make (avatar menu → **Invite codes**) or a project's invite link. The server offers no model of its own: people use their keys or their computers. `INKTRACE_SERVER_AGENT=1` also installs Claude Code for everyone to use.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/XuweiyiChen/InkTrace/main/scripts/deploy/setup-server.sh -o setup.sh

@@ -66,4 +66,41 @@ describe('invite-only registration', () => {
     const guest = await call('/v1/auth/register', person('guest', link.token))
     expect(guest.status).toBe(200)
   })
+
+  it('lets people in with a sign-up code from the admin, as many as the code allows', async () => {
+    const owner = (await call('/v1/auth/login', { login: 'owner', password: 'secret123x' })).body.token
+    const guest = (await call('/v1/auth/login', { login: 'guest', password: 'secret123x' })).body.token
+    // the first account is the admin; someone who joined later is not
+    expect((await call('/v1/me', undefined, owner)).body.admin).toBe(true)
+    expect((await call('/v1/me', undefined, guest)).body.admin).toBe(false)
+    expect((await call('/v1/admin/codes', undefined, guest)).status).toBe(403)
+    expect((await call('/v1/admin/codes', { count: 3 }, guest)).status).toBe(403)
+
+    const made = (await call('/v1/admin/codes', { count: 2, uses: 2, note: 'lab' }, owner)).body
+    expect(made.registration).toBe('invite')
+    expect(made.made).toHaveLength(2)
+    expect(made.made[0]).toMatch(/^[2-9A-HJ-NP-Z]{5}-[2-9A-HJ-NP-Z]{5}$/)
+    const [a, b] = made.made as string[]
+    // typed loosely: lower case, no dash, spaces around
+    expect((await call('/v1/auth/register', { ...person('coder1'), code: a.toLowerCase().replace('-', '') })).status).toBe(200)
+    expect((await call('/v1/auth/register', { ...person('coder2'), code: ` ${a} ` })).status).toBe(200)
+    const third = await call('/v1/auth/register', { ...person('coder3'), code: a })
+    expect(third.status).toBe(403)
+    expect(third.body.error).toMatch(/invite code/i)
+    // a sign-up that fails for another reason gives the place back
+    expect((await call('/v1/auth/register', { ...person('coder1'), code: b })).status).toBe(409)
+    const codes = (await call('/v1/admin/codes', undefined, owner)).body.codes as any[]
+    const ca = codes.find((c) => c.code === a)
+    expect(ca).toMatchObject({ uses: 2, max_uses: 2, note: 'lab', revoked_at: null, expires_at: null })
+    expect(ca.used_by.map((u: any) => u.login).sort()).toEqual(['coder1', 'coder2'])
+    expect(codes.find((c) => c.code === b).uses).toBe(0)
+
+    await call(`/v1/admin/codes/${b}/revoke`, {}, owner)
+    expect((await call('/v1/auth/register', { ...person('coder4'), code: b })).status).toBe(403)
+    const [c] = (await call('/v1/admin/codes', { count: 1, days: 7 }, owner)).body.made
+    expect((await call('/v1/admin/codes', undefined, owner)).body.codes.find((x: any) => x.code === c).expires_at > new Date().toISOString()).toBe(true)
+    // guessing codes is throttled
+    for (let i = 0; i < 30; i++) await call('/v1/auth/register', { ...person('guess' + i), code: 'AAAAA-AAAAA' })
+    expect((await call('/v1/auth/register', { ...person('guessx'), code: c })).status).toBe(429)
+  })
 })

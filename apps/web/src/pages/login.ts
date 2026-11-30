@@ -4,7 +4,8 @@ import { bindLangSelect, langSelect, tr } from '../i18n'
 
 type Mode = 'login' | 'register'
 
-export function renderLogin(app: HTMLElement, done: () => void, message = '', mode: Mode = 'login', invite: string | null = null) {
+/** `invite`: a project's invite link was opened; `code`: a sign-up link with the code in it */
+export function renderLogin(app: HTMLElement, done: () => void, message = '', mode: Mode = 'login', invite: string | null = null, code: string | null = null) {
   app.innerHTML = `
   <div class="login-wrap">
     <section class="login-art">
@@ -29,7 +30,9 @@ export function renderLogin(app: HTMLElement, done: () => void, message = '', mo
         <h2>${mode === 'login' ? tr('登录 InkTrace') : tr('创建账户')}</h2>
         <p class="muted small">${mode === 'login' ? tr('用用户名或邮箱登录。') : tr('请用真实姓名：签字、盖章和修改记录都会显示它。')}</p>
         ${mode === 'register'
-            ? `<label class="lbl" for="name">${tr('真实姓名')}</label>
+            ? `${invite ? '' : `<div class="code-field"${code ? '' : ' hidden'}><label class="lbl" for="code">${tr('邀请码')}</label>
+               <input class="field mono" id="code" maxlength="20" placeholder="ABCDE-FGHJK" spellcheck="false" autocapitalize="characters" autocomplete="off" value="${esc(code ?? '')}"></div>`}
+               <label class="lbl" for="name">${tr('真实姓名')}</label>
                <input class="field" id="name" autocomplete="name" maxlength="40" required placeholder="${tr('例如：李安')}">
                <label class="lbl" for="login">${tr('用户名')}</label>
                <input class="field" id="login" autocomplete="username" maxlength="32" required placeholder="${tr('小写字母、数字，3 到 32 位')}" spellcheck="false" autocapitalize="off">
@@ -51,15 +54,21 @@ export function renderLogin(app: HTMLElement, done: () => void, message = '', mo
   </div>`
   bindLangSelect(app)
   const $ = <T extends HTMLElement = HTMLInputElement>(s: string) => app.querySelector<T>(s)
-  app.querySelectorAll<HTMLButtonElement>('[data-mode]').forEach((b) => (b.onclick = () => renderLogin(app, done, '', b.dataset.mode as Mode, invite)))
-  // invite-only servers: sign-up comes through an invite link (the very first account excepted)
+  const val0 = (id: string) => $(id)?.value ?? ''
+  app.querySelectorAll<HTMLButtonElement>('[data-mode]').forEach((b) => (b.onclick = () => renderLogin(app, done, '', b.dataset.mode as Mode, invite, code)))
+  // invite-only servers: sign-up with a code from the admin or through a project's invite link (the very first account excepted)
   api<{ registration: string; first: boolean }>('/v1/auth/config')
     .then((c) => {
       if (c.registration === 'open' || c.first || invite) return
-      app.querySelector<HTMLElement>('[data-mode="register"]')?.remove()
-      if (mode === 'register') return renderLogin(app, done, message, 'login', invite)
       const foot = app.querySelector<HTMLElement>('.auth-foot')
-      foot?.insertAdjacentHTML('beforebegin', `<p class="muted small">${c.registration === 'closed' ? tr('这台服务器不开放注册，请联系管理员。') : tr('这台服务器只接受受邀注册：请打开项目所有者发给你的邀请链接再注册。')}</p>`)
+      if (c.registration === 'closed') {
+        app.querySelector<HTMLElement>('[data-mode="register"]')?.remove()
+        if (mode === 'register') return renderLogin(app, done, message, 'login', invite)
+        return foot?.insertAdjacentHTML('beforebegin', `<p class="muted small">${tr('这台服务器不开放注册，请联系管理员。')}</p>`)
+      }
+      app.querySelector<HTMLElement>('.code-field')?.removeAttribute('hidden')
+      if (mode === 'register' && !code && document.activeElement === $('#name') && !val0('#name')) $('#code')?.focus()
+      foot?.insertAdjacentHTML('beforebegin', `<p class="muted small">${tr('这台服务器只接受受邀注册：请填写邀请码，或打开项目所有者发给你的邀请链接。')}</p>`)
     })
     .catch(() => {})
   $('#' + (mode === 'register' ? 'name' : 'login'))!.focus()
@@ -75,7 +84,7 @@ export function renderLogin(app: HTMLElement, done: () => void, message = '', mo
       const r =
         mode === 'login'
           ? await api('/v1/auth/login', { login: val('#login').trim(), password: val('#password') })
-          : await api('/v1/auth/register', { name: val('#name').trim(), login: val('#login').trim(), email: val('#email').trim(), password: val('#password'), ...(invite ? { invite } : {}) })
+          : await api('/v1/auth/register', { name: val('#name').trim(), login: val('#login').trim(), email: val('#email').trim(), password: val('#password'), ...(invite ? { invite } : val('#code').trim() ? { code: val('#code').trim() } : {}) })
       auth.save(r.token, r.user)
       done()
     } catch (e2) {

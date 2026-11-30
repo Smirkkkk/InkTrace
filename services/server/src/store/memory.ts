@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto'
 import type { Receipt } from '@inktrace/document-core'
 import type {
   Invite,
+  SignupCode,
   GithubLink,
   UserGithub,
   AgentToken,
@@ -69,10 +70,11 @@ export class MemoryStore implements Store {
     const u = this.users.get(id)
     return u ? { id: u.id, name: u.name } : null
   }
-  async createAccount(a: { id: string; login: string; name: string; email: string | null; password_hash: string }) {
+  async createAccount(a: { id: string; login: string; name: string; email: string | null; password_hash: string; signup_code?: string | null }) {
     for (const u of this.users.values()) if (u.login === a.login || (a.email && u.email === a.email)) return null
     const u = { ...this.blank(a.id, a.name), login: a.login, email: a.email, password_hash: a.password_hash }
     this.users.set(u.id, u)
+    if (a.signup_code) this.codeOf.set(u.id, a.signup_code)
     return { ...u }
   }
   async getAccount(id: string) {
@@ -85,6 +87,9 @@ export class MemoryStore implements Store {
   }
   async countAccounts() {
     return [...this.users.values()].filter((u) => u.password_hash).length
+  }
+  async firstAccountId() {
+    return [...this.users.values()].find((u) => u.password_hash)?.id ?? null
   }
   async setPassword(id: string, hash: string) {
     const u = this.users.get(id)
@@ -177,6 +182,31 @@ export class MemoryStore implements Store {
   async countInviteUse(id: string) {
     const r = this.invites.find((x) => x.id === id)
     if (r) r.uses++
+  }
+  codes: Array<Omit<SignupCode, 'used_by'>> = []
+  codeOf = new Map<string, string>() // user id -> the code it signed up with
+  async createSignupCodes(codes: Array<{ code: string; note: string | null; max_uses: number; created_by: string; expires_at: string | null }>) {
+    for (const c of codes) this.codes.unshift({ ...c, uses: 0, created_at: now(), revoked_at: null })
+  }
+  async listSignupCodes() {
+    return this.codes.map((c) => ({
+      ...c,
+      used_by: [...this.codeOf].filter(([, code]) => code === c.code).map(([id]) => ({ id, name: this.users.get(id)?.name ?? '', login: this.users.get(id)?.login ?? null })),
+    }))
+  }
+  async claimSignupCode(code: string) {
+    const c = this.codes.find((x) => x.code === code)
+    if (!c || c.revoked_at || (c.expires_at && c.expires_at < now()) || c.uses >= c.max_uses) return false
+    c.uses++
+    return true
+  }
+  async releaseSignupCode(code: string) {
+    const c = this.codes.find((x) => x.code === code)
+    if (c && c.uses > 0) c.uses--
+  }
+  async revokeSignupCode(code: string) {
+    const c = this.codes.find((x) => x.code === code)
+    if (c && !c.revoked_at) c.revoked_at = now()
   }
 
   async createDocument(d: Omit<DocumentRow, 'created_at' | 'updated_at'>) {

@@ -8,6 +8,8 @@ Register with your **real name**: it appears on everything you write and sign. Y
 
 The avatar menu (top right) holds **Enroll your face** (needed before you can sign), the **language** picker, **Change password** and **Sign out**. The language follows your browser until you pick one.
 
+**Invite codes.** On an invite-only server (the usual setup), people sign up with an invite code or a project's invite link. The server's admin (the first account) finds **Invite codes** in the avatar menu: choose how many, how many accounts each code may make, how long they last and a note, then copy a code or its sign-up link (it opens sign-up with the code filled in). The list shows who signed up with each code; a revoked code stops working, and accounts already made with it stay.
+
 **As a desktop app.** In Chrome or Edge, choose **Install as a desktop app** in the avatar menu (or the install icon in the address bar). InkTrace then opens in its own window, with its own icon in the Dock or Start menu, on macOS, Windows and Linux. In Safari, choose **File → Add to Dock**. It is the same app on the same server, so there is nothing else to download or update.
 
 ## Projects

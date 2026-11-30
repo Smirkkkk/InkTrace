@@ -41,6 +41,7 @@ const app = createApp(store, {
   allowPrivateModels: process.env.INKTRACE_ALLOW_PRIVATE_MODELS === '1',
   githubClientId: process.env.INKTRACE_GITHUB_CLIENT_ID || null,
   registration: process.env.INKTRACE_REGISTRATION === 'invite' || process.env.INKTRACE_REGISTRATION === 'closed' ? process.env.INKTRACE_REGISTRATION : 'open',
+  admins: (process.env.INKTRACE_ADMINS ?? '').split(',').filter(Boolean),
 })
 // face verification for signing: needs scripts/setup-face.sh, then INKTRACE_FACE_PYTHON and INKTRACE_FACE_MODELS
 if (process.env.INKTRACE_FACE_PYTHON && process.env.INKTRACE_FACE_MODELS) {

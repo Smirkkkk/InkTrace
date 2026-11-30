@@ -2,7 +2,7 @@
 import { randomUUID } from 'node:crypto'
 import pg from 'pg'
 import type { Receipt } from '@inktrace/document-core'
-import type { Invite, GithubLink, UserGithub, NewProposal, Proposal, ProposalStatus, AgentToken, UserKey, UserKeyView, 
+import type { Invite, SignupCode, GithubLink, UserGithub, NewProposal, Proposal, ProposalStatus, AgentToken, UserKey, UserKeyView, 
   ActorRow,
   ActorView,
   DocumentRow,
@@ -257,6 +257,17 @@ create table if not exists agent_tokens (
   revoked_at timestamptz
 );
 create index if not exists agent_tokens_user_idx on agent_tokens(user_id);
+create table if not exists signup_codes (
+  code text primary key,
+  note text,
+  max_uses integer not null default 1,
+  uses integer not null default 0,
+  created_by text references users(id),
+  created_at timestamptz not null default now(),
+  expires_at timestamptz,
+  revoked_at timestamptz
+);
+alter table users add column if not exists signup_code text;
 `
 
 const iso = (v: unknown) => (v instanceof Date ? v.toISOString() : (v as string | null))
@@ -303,9 +314,9 @@ export class PgStore implements Store {
   private toAccount(r: any): Account {
     return { ...r, face_enrolled_at: iso(r.face_enrolled_at), created_at: iso(r.created_at)! }
   }
-  async createAccount(a: { id: string; login: string; name: string; email: string | null; password_hash: string }) {
+  async createAccount(a: { id: string; login: string; name: string; email: string | null; password_hash: string; signup_code?: string | null }) {
     try {
-      const r = await this.pool.query(`insert into users(id, name, login, email, password_hash) values ($1,$2,$3,$4,$5) returning *`, [a.id, a.name, a.login, a.email, a.password_hash])
+      const r = await this.pool.query(`insert into users(id, name, login, email, password_hash, signup_code) values ($1,$2,$3,$4,$5,$6) returning *`, [a.id, a.name, a.login, a.email, a.password_hash, a.signup_code ?? null])
       return this.toAccount(r.rows[0])
     } catch (err: any) {
       if (err?.code === '23505') return null
@@ -322,6 +333,9 @@ export class PgStore implements Store {
   }
   async countAccounts() {
     return Number((await this.pool.query(`select count(*) as n from users where password_hash is not null`)).rows[0].n)
+  }
+  async firstAccountId() {
+    return (await this.pool.query(`select id from users where password_hash is not null order by created_at, id limit 1`)).rows[0]?.id ?? null
   }
   async setPassword(id: string, hash: string) {
     await this.pool.query(`update users set password_hash = $2 where id = $1`, [id, hash])
@@ -418,6 +432,31 @@ export class PgStore implements Store {
   }
   async countInviteUse(id: string) {
     await this.pool.query(`update project_invites set uses = uses + 1 where id = $1`, [id])
+  }
+  async createSignupCodes(codes: Array<{ code: string; note: string | null; max_uses: number; created_by: string; expires_at: string | null }>) {
+    for (const c of codes)
+      await this.pool.query(`insert into signup_codes(code, note, max_uses, created_by, expires_at) values ($1,$2,$3,$4,$5)`, [c.code, c.note, c.max_uses, c.created_by, c.expires_at])
+  }
+  async listSignupCodes(): Promise<SignupCode[]> {
+    const r = await this.pool.query(
+      `select c.*, coalesce(json_agg(json_build_object('id', u.id, 'name', u.name, 'login', u.login) order by u.created_at) filter (where u.id is not null), '[]') as used_by
+         from signup_codes c left join users u on u.signup_code = c.code
+        group by c.code order by c.created_at desc, c.code limit 1000`,
+    )
+    return r.rows.map((x) => ({ ...x, max_uses: Number(x.max_uses), uses: Number(x.uses), created_at: iso(x.created_at)!, expires_at: iso(x.expires_at), revoked_at: iso(x.revoked_at) }))
+  }
+  async claimSignupCode(code: string) {
+    const r = await this.pool.query(
+      `update signup_codes set uses = uses + 1 where code = $1 and revoked_at is null and (expires_at is null or expires_at > now()) and uses < max_uses returning code`,
+      [code],
+    )
+    return !!r.rowCount
+  }
+  async releaseSignupCode(code: string) {
+    await this.pool.query(`update signup_codes set uses = uses - 1 where code = $1 and uses > 0`, [code])
+  }
+  async revokeSignupCode(code: string) {
+    await this.pool.query(`update signup_codes set revoked_at = now() where code = $1 and revoked_at is null`, [code])
   }
 
   async createDocument(d: Omit<DocumentRow, 'created_at' | 'updated_at'>) {

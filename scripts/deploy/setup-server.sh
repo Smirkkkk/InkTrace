@@ -187,7 +187,7 @@ INKTRACE_SANDBOX=$SANDBOX
 INKTRACE_FACE_PYTHON=$HOME_DIR/face/venv/bin/python
 INKTRACE_FACE_MODELS=$HOME_DIR/face/models
 INKTRACE_FIGURE_PYTHON=$HOME_DIR/figures/venv/bin/python
-# behind Caddy on this machine; sign-up only through invite links (the first account excepted)
+# behind Caddy on this machine; sign-up only with an invite code or invite link (the first account excepted)
 INKTRACE_TRUST_PROXY=1
 INKTRACE_REGISTRATION=invite
 EOF
@@ -287,7 +287,8 @@ InkTrace is set up.
   Address:      https://$DOMAIN   (the certificate arrives within a minute once DNS points here)
   Server up:    $ok
   First step:   open the address and register: the first account is yours. Everyone else
-                joins through an invite link from a project's Share button.
+                signs up with an invite code you make (avatar menu -> Invite codes)
+                or through an invite link from a project's Share button.
   The agent:    each person adds their own API key, or runs the agent on their computer
                 (avatar menu -> My connections). With INKTRACE_SERVER_AGENT=1, sign the
                 server's Claude Code in once:  sudo -iu inktrace claude   (then /login)

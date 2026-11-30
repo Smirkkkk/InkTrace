@@ -737,6 +737,22 @@ html:has(.ws), html:has(.ws) body { overflow: clip; height: 100%; }
 .gh-go { display: flex; gap: 8px; align-items: center; }
 .gh-go .field { flex: 1; min-width: 0; }
 .gh-foot { margin: 0; text-align: right; font-size: 12px; }
+
+/* ---- sign-up codes */
+.codes { display: grid; gap: 10px; min-width: min(560px, 82vw); }
+.codes.busy { opacity: .6; pointer-events: none; }
+.codes p { margin: 0; }
+.code-form { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+.codes-head { display: flex; justify-content: flex-end; }
+.code-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 4px; max-height: 46vh; overflow: auto; }
+.code-list li { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 6px 8px; border-radius: 8px; border: 1px solid transparent; }
+.code-list li.new { border-color: rgba(59, 255, 176, .4); background: var(--ok-soft); }
+.code-list .code { font: 600 13.5px/1 var(--mono); letter-spacing: .06em; color: var(--yellow); user-select: all; }
+.code-list .muted { flex: 1 1 160px; min-width: 0; }
+.code-done summary { cursor: pointer; }
+.code-done .code-list { margin-top: 6px; opacity: .75; }
+.login-form .field.mono { font-family: var(--mono); letter-spacing: .06em; }
+@media (max-width: 560px) { .code-form { grid-template-columns: 1fr; } }
 .cmd.big { font-size: 20px; letter-spacing: .18em; text-align: center; color: var(--yellow); }
 
 /* ---- figure editor: the picture on top, then data, look and series */

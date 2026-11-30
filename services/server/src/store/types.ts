@@ -65,6 +65,20 @@ export interface Invite {
   uses: number
 }
 
+/** A sign-up code on an invite-only server: made by the server's admin, good for `max_uses` new accounts. */
+export interface SignupCode {
+  code: string
+  note: string | null
+  max_uses: number
+  uses: number
+  /** the accounts made with it */
+  used_by: Array<{ id: string; name: string; login: string | null }>
+  created_by: string | null
+  created_at: string
+  expires_at: string | null
+  revoked_at: string | null
+}
+
 export interface ProjectListItem extends ProjectRow {
   role: Role | null
   owner_name: string | null
@@ -313,11 +327,13 @@ export interface Store {
   upsertUser(name: string): Promise<User>
   getUser(id: string): Promise<User | null>
 
-  createAccount(a: { id: string; login: string; name: string; email: string | null; password_hash: string }): Promise<Account | null>
+  createAccount(a: { id: string; login: string; name: string; email: string | null; password_hash: string; signup_code?: string | null }): Promise<Account | null>
   getAccount(id: string): Promise<Account | null>
   getAccountByLogin(login: string): Promise<Account | null>
   /** accounts that log in with a password */
   countAccounts(): Promise<number>
+  /** the first account with a password: whoever set the server up */
+  firstAccountId(): Promise<string | null>
   setPassword(id: string, hash: string): Promise<void>
   setFace(id: string, f: { embedding: number[]; photo: string }): Promise<void>
   createAuthSession(s: { id: string; user_id: string; expires_at: string }): Promise<void>
@@ -343,6 +359,15 @@ export interface Store {
   listInvites(projectId: string): Promise<Invite[]>
   revokeInvite(projectId: string, id: string): Promise<void>
   countInviteUse(id: string): Promise<void>
+
+  createSignupCodes(codes: Array<{ code: string; note: string | null; max_uses: number; created_by: string; expires_at: string | null }>): Promise<void>
+  /** newest first */
+  listSignupCodes(): Promise<SignupCode[]>
+  /** take one use of a code; false when it is unknown, revoked, expired or used up */
+  claimSignupCode(code: string): Promise<boolean>
+  /** give a use back (the account could not be made after all) */
+  releaseSignupCode(code: string): Promise<void>
+  revokeSignupCode(code: string): Promise<void>
 
   createDocument(d: Omit<DocumentRow, 'created_at' | 'updated_at'>): Promise<DocumentRow>
   getDocument(id: string): Promise<DocumentRow | null>

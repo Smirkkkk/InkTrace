@@ -85,6 +85,8 @@ export interface AppConfig {
   trustProxy?: boolean
   /** who may create an account: anyone (default), only people holding an invite link, or nobody; the first account always may */
   registration?: 'open' | 'invite' | 'closed'
+  /** logins that may manage sign-up codes, besides the first account */
+  admins?: string[]
   /** let people's keys point at plain-HTTP or private addresses (a lab's own model server); off on a public server */
   allowPrivateModels?: boolean
   /** GitHub's API for a person's token; tests pass a stand-in */
@@ -927,6 +929,52 @@ export function createApp(store: Store, cfg: AppConfig) {
   const registration = cfg.registration ?? 'open'
   on('GET', '/v1/auth/config', async () => ({ dev_login: !!cfg.devLogin, registration, first: registration !== 'open' && (await store.countAccounts()) === 0 }))
 
+  // ---- the server's admins: the first account (whoever set the server up), and the logins in cfg.admins
+  const admins = new Set((cfg.admins ?? []).map((s) => s.trim().toLowerCase()).filter(Boolean))
+  async function isAdmin(uid: string) {
+    if (uid === (await store.firstAccountId())) return true
+    if (!admins.size) return false
+    const a = await store.getAccount(uid)
+    return !!a?.login && admins.has(a.login)
+  }
+  async function admin(ctx: Ctx) {
+    const u = await user(ctx)
+    if (!(await isAdmin(u.uid))) throw new HttpError(403, L('只有这台服务器的管理员可以管理邀请码'))
+    return u
+  }
+  // sign-up codes: 10 letters and digits that are hard to mix up, shown as ABCDE-FGHJK (50 random bits)
+  const CODE_CHARS = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ'
+  const newCode = () => {
+    const c = [...randomBytes(10)].map((b) => CODE_CHARS[b & 31]).join('')
+    return c.slice(0, 5) + '-' + c.slice(5)
+  }
+  const codeOf = (raw: string) => {
+    const c = raw.toUpperCase().replace(/[\s-]/g, '')
+    return /^[2-9A-HJ-NP-Z]{10}$/.test(c) ? c.slice(0, 5) + '-' + c.slice(5) : null
+  }
+  on('GET', '/v1/admin/codes', async (ctx) => {
+    await admin(ctx)
+    return { registration, codes: await store.listSignupCodes() }
+  })
+  on('POST', '/v1/admin/codes', async (ctx) => {
+    const u = await admin(ctx)
+    const body = (await ctx.body()) ?? {}
+    const count = Math.min(50, Math.max(1, Math.round(Number(body.count) || 1)))
+    const uses = Math.min(1000, Math.max(1, Math.round(Number(body.uses) || 1)))
+    const days = Math.min(365, Math.max(0, Math.round(Number(body.days) || 0)))
+    const note = String(body.note ?? '').trim().slice(0, 80) || null
+    const made = Array.from({ length: count }, newCode)
+    const expires_at = days ? new Date(Date.now() + days * 86400_000).toISOString() : null
+    await store.createSignupCodes(made.map((code) => ({ code, note, max_uses: uses, created_by: u.uid, expires_at })))
+    return { made, registration, codes: await store.listSignupCodes() }
+  })
+  on('POST', '/v1/admin/codes/:code/revoke', async (ctx) => {
+    await admin(ctx)
+    const code = codeOf(ctx.params.code)
+    if (code) await store.revokeSignupCode(code)
+    return { registration, codes: await store.listSignupCodes() }
+  })
+
   on('POST', '/v1/auth/register', async (ctx) => {
     const body = (await ctx.body()) ?? {}
     const login = String(body.login ?? '').trim().toLowerCase()
@@ -938,14 +986,31 @@ export function createApp(store: Store, cfg: AppConfig) {
     if (email && !EMAIL_RE.test(email)) throw new HttpError(400, L('邮箱格式不对'))
     if (password.length < 8 || password.length > 200 || !/[a-zA-Z]/.test(password) || !/\d/.test(password)) throw new HttpError(400, L('密码至少 8 位，需要同时包含字母和数字'))
     if (password.toLowerCase().includes(login)) throw new HttpError(400, L('密码不能包含用户名'))
-    // on a public server: the first account (the person setting it up), then only people someone invited
+    // on a public server: the first account (the person setting it up), then only people someone invited:
+    // with a project's invite link, or with a sign-up code from the server's admin
+    let code: string | null = null
     if (registration !== 'open' && (await store.countAccounts()) > 0) {
       if (registration === 'closed') throw new HttpError(403, L('这台服务器不开放注册，请联系管理员。'))
-      if (!body.invite) throw new HttpError(403, L('这台服务器只接受受邀注册：请打开项目所有者发给你的邀请链接再注册。'))
-      await liveInvite(String(body.invite))
+      if (body.invite) await liveInvite(String(body.invite))
+      else if (String(body.code ?? '').trim()) {
+        const keys = ['ip:code:' + clientIp(ctx.req)]
+        if (throttled(keys)) throw new HttpError(429, L('尝试次数太多，请 15 分钟后再试'))
+        code = codeOf(String(body.code))
+        if (!code || !(await store.claimSignupCode(code))) {
+          noteFailure(keys)
+          throw new HttpError(403, L('邀请码不对，或者已经用完、过期、被撤销了'))
+        }
+      } else throw new HttpError(403, L('这台服务器只接受受邀注册：请填写邀请码，或打开项目所有者发给你的邀请链接。'))
     }
-    const acct = await store.createAccount({ id: rid('u'), login, name, email, password_hash: await hashPassword(password) })
-    if (!acct) throw new HttpError(409, L('这个用户名或邮箱已经注册过了'))
+    const hash = await hashPassword(password)
+    const acct = await store.createAccount({ id: rid('u'), login, name, email, password_hash: hash, signup_code: code }).catch(async (err) => {
+      if (code) await store.releaseSignupCode(code)
+      throw err
+    })
+    if (!acct) {
+      if (code) await store.releaseSignupCode(code)
+      throw new HttpError(409, L('这个用户名或邮箱已经注册过了'))
+    }
     log('account created', { uid: acct.id })
     return { token: await startSession(acct.id, acct.name), user: { id: acct.id, name: acct.name, login } }
   })
@@ -996,7 +1061,7 @@ export function createApp(store: Store, cfg: AppConfig) {
   on('GET', '/v1/me', async (ctx) => {
     const u = await user(ctx)
     const a = await store.getAccount(u.uid)
-    return { id: u.uid, name: a?.name ?? u.name, login: a?.login ?? null, email: a?.email ?? null, face_enrolled: !!a?.face_embedding, face_enrolled_at: a?.face_enrolled_at ?? null }
+    return { id: u.uid, name: a?.name ?? u.name, login: a?.login ?? null, email: a?.email ?? null, face_enrolled: !!a?.face_embedding, face_enrolled_at: a?.face_enrolled_at ?? null, admin: await isAdmin(u.uid) }
   })
 
   // ---- projects
