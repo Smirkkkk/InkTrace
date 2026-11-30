@@ -18,6 +18,7 @@ The avatar menu (top right) holds **Enroll your face** (needed before you can si
 | --- | --- |
 | Sample project | A short paper split over several files, for trying the agent |
 | Upload… | A Word file (`.docx`, converted to LaTeX), a LaTeX project (`.zip`) or a single `.tex` |
+| Import from GitHub… | A repository, or one folder of it, linked so you can keep pulling and pushing (see [GitHub](#github)) |
 | Contract (sample), Bid (sample) | Documents with signature and seal blanks, for trying signing |
 | Blank project | One `main.tex`, set up for your interface language: document class, fonts and compiler |
 
@@ -43,6 +44,26 @@ Edits save as you type, and everyone sees everyone's cursor. Two seconds after y
 
 **Download** gives you the PDF, Word (converted from LaTeX), the LaTeX source as a `.zip`, or the imported original.
 
+## Figures
+
+A figure is a folder `figures/<name>/` with two files: `data.json`, the data and how it looks, and `plot.py`, the Python (matplotlib) that draws it. InkTrace runs `plot.py` and puts the result in `figures/<name>/<name>.pdf`. Because both are ordinary files, people edit them together, the agent can propose changes to them, and history, review and GitHub see every change.
+
+**Make one** with the chart button above the file list. Pick a name and a kind (line, scatter, bar, stacked bar, area), and paste your data from Excel or as CSV, first row the column names; leave it empty to start from sample data.
+
+**Edit it.** Opening `data.json` opens the figure editor. The preview is `plot.py`'s own output, rebuilt a moment after each change, so it is exactly what the paper gets.
+
+- On the picture: double-click the title, an axis name or a legend entry to retype it (LaTeX math like `$\alpha$` works); hover the empty spot to add one. Drag the legend to move it. Drag a data point to change its value; for a scatter plot, both values. Hover a point to read it.
+- **Data:** a table that works like a spreadsheet. Enter moves down and adds a row at the end; paste a block from Excel into any cell; rename a column in its header (series follow); **Paste table…** or **Import CSV…** replaces the data. Dots in the header show which columns are drawn.
+- **Style:** the kind, title, both axes (column, name, linear or log, range), size (one column, two columns, square, or inches), font (serif like the text, or sans) and size, a color palette (colorblind-friendly, Tableau, grey), legend and grid.
+- **Series:** each line or bar set: its column, name, color, marker, line style, error bars from another column, hide, reorder, remove.
+- ⌘/Ctrl-Z undoes your own figure changes. **plot.py** and **data.json** open the files as code; the **Chart / Code** switch above the editor goes back.
+
+**Put it in the text** with **Insert into text**: a `figure` environment with `\includegraphics`, after the paragraph you were last in, and `\usepackage{graphicx}` if the project lacks it. Write the `\caption`.
+
+**Anything the editor doesn't do**, do in `plot.py`: it is yours to change, and InkTrace runs it as it is. It must read `data.json` and save `<name>.pdf` next to itself; the editor keeps working for what it reads. Before every compile, figures whose files changed are rebuilt. If one fails, the log says which and why, with **Hand to agent**.
+
+**Ask the agent** for a figure: "plot accuracy per epoch, ours 62.1, 70.3, 75.8, baseline 58.4, 64.0, 67.9". It writes both files, InkTrace builds its version before using it, and if the build fails the agent gets the error and fixes it. It uses only numbers you gave it or that are in the project. New files are created directly; changes to existing text, like the `\includegraphics`, follow the review mode.
+
 ## Working with the agent
 
 The agent lives in the chat under the editor. The whole project shares one conversation, so everyone sees what was asked and by whom.
@@ -54,7 +75,13 @@ Tell it what you want in your own words, in any interface language:
 - In the **Log**, **Hand to agent** next to an error or a warning group asks it to fix that. If it can't be fixed in the source (a package missing on the server, a harmless warning), the agent says so instead.
 - Find and replace still works without a model: `method → framework`, `Replace “method” with “framework”`. Commands, comments and arguments like `\label{…}` and `\cite{…}` are never touched.
 
-**Which model.** The chip above the input shows the model and where the text goes: **text goes to Anthropic** for Claude Code, **to OpenAI** for Codex, **stays on the server** for a local model. Click it to switch: every model the server has is listed by its exact version (for Claude Code: Fable 5.2, Opus 5.5, Sonnet 5.5, Haiku 5.5 and the previous ones; for Codex: the models in its own catalog), with the reasoning efforts that model has. Models your account can't use are greyed out with the reason, and the default shows which model it really is. Your pick applies to your own requests and is remembered in your browser; the project owner can also **make it the project default** for everyone who hasn't picked. The agent gets no tools: it sees the files sent to it and answers with exact edits.
+**Which model.** The agent uses your own model, set up in **My connections** (avatar menu):
+
+- **The agent on your computer.** Install Node 22 and sign in to Claude Code (or Codex, or run Ollama) on your own machine, clone InkTrace and run `npm install`. In **My connections**, **Create connection token**, then run the command shown there (`npm run agent -- --server … --token …`). While it runs, requests you send to "my computer" go to that machine, use its models, and come back as edits. The token reaches only your own tasks; making a new one replaces it.
+- **Your API key**: Anthropic, OpenAI, OpenRouter, or any OpenAI-compatible service. The key is checked by listing its models, kept encrypted on the server, used only for your requests, and never shown again.
+- **The server's models**, if your server offers them (a signed-in Claude Code, Codex, Ollama).
+
+The chip above the input shows the model and where the text goes (**text goes to Anthropic**, **to OpenAI**, **from your computer**, **stays on the server**). Click it to switch: models are grouped as **My computer**, **My keys** and **Server**, by exact version (for Claude Code: Fable 5.2, Opus 5.5, Sonnet 5.5, Haiku 5.5 and earlier), with the reasoning efforts each has. Models you can't use are greyed out with the reason. Your pick applies to your own requests; with none, your computer is used if it is connected, then your first key, then the project or server default. The agent gets no tools: it sees the files sent to it and answers with exact edits.
 
 **Two modes**, switched above the input:
 
@@ -113,6 +140,19 @@ The **Signing log** shows each event with person, time, face-match score and doc
 | Viewer | read and download |
 
 **Delete** moves a project to the **Trash** and closes it for every member. Signing records are kept. Owners restore projects from **Trash**. Members who aren't owners can **Leave project** instead.
+
+## GitHub
+
+A project can follow a GitHub repository: one branch, and optionally one folder of it. Everyone who may edit the project can sync, like collaborators on the repository.
+
+1. **Connect your GitHub account** in **My connections**: paste a token, or **Sign in with GitHub** if your server offers it. A fine-grained token needs the repositories you sync with **Contents: read and write**; a classic token needs `repo`. It is kept encrypted and used only for syncing.
+2. **Link the project**: **GitHub** in the top bar (owners), then the repository (`owner/name` or its address), a branch (the default branch if empty) and a folder (the whole repository if empty). You need write access to it. If the repository already has files, they are pulled in first.
+3. **Pull** brings GitHub's new commits in. Files changed only on GitHub are taken as they are; files changed on both sides are merged line by line. Where both changed the same lines, InkTrace keeps its own lines and lists the file as a conflict: look at it (**Locate**), then **Keep this side** or **Use GitHub's**.
+4. **Push** sends what changed here as one commit, with your message. The commit lists who wrote in InkTrace since the last push and the agent tasks. If GitHub has new commits, pull first; push waits until conflicts are settled.
+
+The GitHub button shows a dot when there is something to pull or push, orange for conflicts. Members without a GitHub account of their own sync with the account of the person who linked the project; the commit says who pushed. Pulls appear in **History**, and text pulled from GitHub is marked "from GitHub" in the author colors.
+
+To start from a repository instead, use **New project → Import from GitHub…**.
 
 ## Languages
 

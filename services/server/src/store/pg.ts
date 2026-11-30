@@ -2,7 +2,7 @@
 import { randomUUID } from 'node:crypto'
 import pg from 'pg'
 import type { Receipt } from '@inktrace/document-core'
-import type { Invite, NewProposal, Proposal, ProposalStatus, 
+import type { Invite, GithubLink, UserGithub, NewProposal, Proposal, ProposalStatus, AgentToken, UserKey, UserKeyView, 
   ActorRow,
   ActorView,
   DocumentRow,
@@ -201,6 +201,15 @@ create table if not exists project_invites (
   uses integer not null default 0
 );
 create index if not exists project_invites_project_idx on project_invites(project_id);
+alter table documents add column if not exists github jsonb;
+create table if not exists user_github (
+  user_id text primary key references users(id),
+  secret text not null,
+  login text not null,
+  gh_id bigint not null,
+  name text,
+  created_at timestamptz not null default now()
+);
 alter table documents add column if not exists agent_model text;
 alter table documents add column if not exists agent_effort text;
 create table if not exists proposals (
@@ -225,6 +234,29 @@ create table if not exists proposals (
   created_at timestamptz not null default now()
 );
 create index if not exists proposals_doc_idx on proposals(doc_id, status);
+create table if not exists user_keys (
+  id text primary key,
+  user_id text not null references users(id),
+  provider text not null,
+  label text not null default '',
+  base_url text,
+  secret text not null,
+  last4 text not null,
+  models jsonb not null default '[]',
+  created_at timestamptz not null default now()
+);
+create index if not exists user_keys_user_idx on user_keys(user_id);
+create table if not exists agent_tokens (
+  id text primary key,
+  user_id text not null references users(id),
+  token_hash text not null unique,
+  host text,
+  sources jsonb not null default '[]',
+  created_at timestamptz not null default now(),
+  last_seen_at timestamptz,
+  revoked_at timestamptz
+);
+create index if not exists agent_tokens_user_idx on agent_tokens(user_id);
 `
 
 const iso = (v: unknown) => (v instanceof Date ? v.toISOString() : (v as string | null))
@@ -407,6 +439,24 @@ export class PgStore implements Store {
   async setDocumentState(id: string, state: DocumentRow['state']) {
     await this.pool.query(`update documents set state = $2, updated_at = now() where id = $1`, [id, state])
   }
+  async setDocumentGithub(id: string, link: GithubLink | null) {
+    await this.pool.query(`update documents set github = $2 where id = $1`, [id, link ? JSON.stringify(link) : null])
+  }
+  async setUserGithub(g: Omit<UserGithub, 'created_at'>) {
+    await this.pool.query(
+      `insert into user_github(user_id, secret, login, gh_id, name) values ($1,$2,$3,$4,$5)
+       on conflict (user_id) do update set secret = excluded.secret, login = excluded.login, gh_id = excluded.gh_id, name = excluded.name, created_at = now()`,
+      [g.user_id, g.secret, g.login, g.gh_id, g.name],
+    )
+  }
+  async getUserGithub(userId: string) {
+    const r = await this.pool.query(`select * from user_github where user_id = $1`, [userId])
+    const x = r.rows[0]
+    return x ? ({ ...x, gh_id: Number(x.gh_id), created_at: x.created_at instanceof Date ? x.created_at.toISOString() : x.created_at } as UserGithub) : null
+  }
+  async deleteUserGithub(userId: string) {
+    await this.pool.query(`delete from user_github where user_id = $1`, [userId])
+  }
   async setDocumentAgent(id: string, model: string | null, effort: string | null) {
     await this.pool.query(`update documents set agent_model = $2, agent_effort = $3 where id = $1`, [id, model, effort])
   }
@@ -521,18 +571,21 @@ export class PgStore implements Store {
     const r = await this.pool.query(`select * from tasks where doc_id = $1 order by created_at desc limit 100`, [docId])
     return r.rows.map(toTask)
   }
-  async claimTask() {
+  async claimTask(filter: { local?: boolean; userId?: string } = {}) {
     try {
       const r = await this.pool.query(
         `update tasks set status = 'running', updated_at = now()
           where id = (
             select t.id from tasks t
              where t.status = 'queued'
+               and coalesce(t.params->>'source', '') ${filter.local ? "= 'local'" : "<> 'local'"}
+               and ($1::text is null or t.created_by = $1)
                and not exists (select 1 from tasks r where r.doc_id = t.doc_id and r.status = 'running')
              order by t.created_at
              for update skip locked
              limit 1)
           returning *`,
+        [filter.userId ?? null],
       )
       return r.rows[0] ? toTask(r.rows[0]) : null
     } catch (e: any) {
@@ -636,5 +689,53 @@ export class PgStore implements Store {
       [id, patch.status, patch.decided_by !== undefined, patch.decided_by ?? null, patch.comment !== undefined, patch.comment ?? null, patch.op_id !== undefined, patch.op_id ?? null],
     )
     return this.getProposal(id)
+  }
+
+  private toKeyView = ({ secret: _s, ...r }: any): UserKeyView => ({ ...r, models: r.models ?? [], created_at: r.created_at instanceof Date ? r.created_at.toISOString() : r.created_at })
+  async addUserKey(k: Omit<UserKey, 'created_at'>) {
+    const r = await this.pool.query(
+      `insert into user_keys(id, user_id, provider, label, base_url, secret, last4, models) values ($1,$2,$3,$4,$5,$6,$7,$8) returning *`,
+      [k.id, k.user_id, k.provider, k.label, k.base_url, k.secret, k.last4, JSON.stringify(k.models)],
+    )
+    return this.toKeyView(r.rows[0])
+  }
+  async listUserKeys(userId: string) {
+    return (await this.pool.query(`select * from user_keys where user_id = $1 order by created_at`, [userId])).rows.map(this.toKeyView)
+  }
+  async getUserKey(id: string) {
+    const r = await this.pool.query(`select * from user_keys where id = $1`, [id])
+    return r.rows[0] ? ({ ...this.toKeyView(r.rows[0]), secret: r.rows[0].secret } as UserKey) : null
+  }
+  async setUserKeyModels(id: string, models: UserKey['models']) {
+    await this.pool.query(`update user_keys set models = $2 where id = $1`, [id, JSON.stringify(models)])
+  }
+  async deleteUserKey(userId: string, id: string) {
+    await this.pool.query(`delete from user_keys where id = $1 and user_id = $2`, [id, userId])
+  }
+  private toAgentToken = (r: any): AgentToken => {
+    const iso = (v: any) => (v instanceof Date ? v.toISOString() : v ?? null)
+    return { ...r, sources: r.sources ?? [], created_at: iso(r.created_at), last_seen_at: iso(r.last_seen_at), revoked_at: iso(r.revoked_at) }
+  }
+  async createAgentToken(t: { id: string; user_id: string; token_hash: string }) {
+    await this.revokeAgentTokens(t.user_id)
+    const r = await this.pool.query(`insert into agent_tokens(id, user_id, token_hash) values ($1,$2,$3) returning *`, [t.id, t.user_id, t.token_hash])
+    return this.toAgentToken(r.rows[0])
+  }
+  async findAgentToken(tokenHash: string) {
+    const r = await this.pool.query(`select * from agent_tokens where token_hash = $1`, [tokenHash])
+    return r.rows[0] ? this.toAgentToken(r.rows[0]) : null
+  }
+  async agentTokenOf(userId: string) {
+    const r = await this.pool.query(`select * from agent_tokens where user_id = $1 and revoked_at is null order by created_at desc limit 1`, [userId])
+    return r.rows[0] ? this.toAgentToken(r.rows[0]) : null
+  }
+  async seenAgentToken(id: string, p: { host?: string | null; sources?: unknown[] }) {
+    await this.pool.query(
+      `update agent_tokens set last_seen_at = now(), host = case when $2 then $3 else host end, sources = case when $4 then $5::jsonb else sources end where id = $1`,
+      [id, p.host !== undefined, p.host ?? null, p.sources !== undefined, JSON.stringify(p.sources ?? [])],
+    )
+  }
+  async revokeAgentTokens(userId: string) {
+    await this.pool.query(`update agent_tokens set revoked_at = now() where user_id = $1 and revoked_at is null`, [userId])
   }
 }

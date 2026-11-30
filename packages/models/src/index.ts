@@ -533,3 +533,127 @@ export function createSources(opts: SourcesOptions = {}): ModelSources {
 
   return { list, resolve, complete }
 }
+
+// ---------------------------------------------------------------- a person's own key
+
+export type KeyProvider = 'anthropic' | 'openai' | 'openrouter' | 'compatible'
+
+export interface ProviderKey {
+  provider: KeyProvider
+  apiKey: string
+  /** for 'compatible': the server's address, ending in /v1 */
+  baseUrl?: string | null
+}
+
+export const PROVIDERS: Record<KeyProvider, { name: string; vendor: string; base: string }> = {
+  anthropic: { name: 'Anthropic API', vendor: 'Anthropic', base: 'https://api.anthropic.com' },
+  openai: { name: 'OpenAI API', vendor: 'OpenAI', base: 'https://api.openai.com/v1' },
+  openrouter: { name: 'OpenRouter', vendor: 'OpenRouter', base: 'https://openrouter.ai/api/v1' },
+  compatible: { name: 'OpenAI-compatible', vendor: '', base: '' },
+}
+
+/** Who receives the text with this key: the company, or the host of a custom server ('' when it is this machine). */
+export function keyVendor(k: Pick<ProviderKey, 'provider' | 'baseUrl'>) {
+  if (k.provider !== 'compatible') return PROVIDERS[k.provider].vendor
+  try {
+    const h = new URL(k.baseUrl ?? '').hostname
+    return ['localhost', '127.0.0.1', '::1', '[::1]'].includes(h) ? '' : h
+  } catch {
+    return ''
+  }
+}
+
+const baseOf = (k: ProviderKey) => (k.provider === 'compatible' ? String(k.baseUrl ?? '') : PROVIDERS[k.provider].base).replace(/\/+$/, '')
+
+/** Claude models that decline some requests on safety grounds can fall back server-side to another model. */
+const FALLBACK_MODELS = /^claude-(fable-5-[12]|opus-5-5|opus-5|sonnet-5-5)$/
+
+/** The models a key can use, newest first; chat models only for OpenAI. */
+export async function listKeyModels(k: ProviderKey, http: typeof fetch = fetch): Promise<ModelChoice[]> {
+  if (k.provider === 'anthropic') {
+    const { default: Anthropic } = await import('@anthropic-ai/sdk')
+    const client = new Anthropic({ apiKey: k.apiKey, maxRetries: 1, timeout: 20_000, fetch: http })
+    const out: ModelChoice[] = []
+    try {
+      for await (const m of client.models.list()) out.push({ id: m.id, name: m.display_name || claudeName(m.id), efforts: CLAUDE_EFFORTS })
+    } catch (err) {
+      throw keyError(err)
+    }
+    return out
+  }
+  const r = await http(baseOf(k) + '/models', { headers: { authorization: 'Bearer ' + k.apiKey }, signal: AbortSignal.timeout(20_000) }).catch((e) => {
+    throw new ModelError(`cannot reach ${baseOf(k)}: ${String((e as Error).message)}`, 'unreachable')
+  })
+  if (r.status === 401 || r.status === 403) throw new ModelError('the key was refused', 'auth')
+  if (!r.ok) throw new ModelError(`${baseOf(k)}/models answered ${r.status}`, 'model_error')
+  const ids: string[] = ((await r.json()) as any).data?.map((m: any) => String(m.id)) ?? []
+  const chat = k.provider === 'openai' ? ids.filter((id) => /^(gpt-|o\d|chatgpt)/.test(id) && !/(audio|realtime|tts|transcribe|search|image|embedding|instruct)/.test(id)) : ids
+  return chat.sort().reverse().map((id) => ({ id, name: id, efforts: k.provider === 'openai' ? ['', 'low', 'medium', 'high'] : [] }))
+}
+
+function keyError(err: unknown): ModelError {
+  const status = (err as { status?: number })?.status
+  if (status === 401 || status === 403) return new ModelError('the key was refused', 'auth')
+  if (status === 429) return new ModelError('rate limited by the provider; try again in a moment', 'rate_limited')
+  if (status === 404) return new ModelError('this model is not available with this key', 'unavailable')
+  const msg = (err as Error)?.message ?? String(err)
+  return new ModelError(msg.slice(0, 300), 'model_error')
+}
+
+/** One call with a person's own key: JSON that fits the schema, parsed. */
+export async function completeWithKey(k: ProviderKey, req: CompleteRequest, http: typeof fetch = fetch): Promise<CompleteResult> {
+  const started = Date.now()
+  const model = req.model ?? ''
+  if (!model || !SAFE.test(model)) throw new ModelError('choose a model', 'bad_request')
+  if (k.provider === 'anthropic') {
+    const { default: Anthropic } = await import('@anthropic-ai/sdk')
+    const client = new Anthropic({ apiKey: k.apiKey, maxRetries: 2, timeout: req.timeoutMs ?? 600_000, fetch: http })
+    const effort = req.effort && ['low', 'medium', 'high', 'xhigh', 'max'].includes(req.effort) ? (req.effort as 'low' | 'medium' | 'high' | 'xhigh' | 'max') : undefined
+    const params = {
+      model,
+      max_tokens: 64_000,
+      system: req.system,
+      messages: [{ role: 'user' as const, content: req.prompt }],
+      output_config: { format: { type: 'json_schema' as const, schema: req.schema }, ...(effort ? { effort } : {}) },
+    }
+    let msg
+    try {
+      // streamed: long answers would otherwise hit request timeouts
+      msg = FALLBACK_MODELS.test(model)
+        ? await client.beta.messages.stream({ ...params, betas: ['server-side-fallback-2026-07-01'], fallbacks: 'default' }, { signal: req.signal }).finalMessage()
+        : await client.messages.stream(params, { signal: req.signal }).finalMessage()
+    } catch (err) {
+      throw keyError(err)
+    }
+    if (msg.stop_reason === 'refusal') throw new ModelError('the model declined this request', 'refused')
+    if (msg.stop_reason === 'max_tokens') throw new ModelError('the answer was too long', 'too_long')
+    const blocks = msg.content as ReadonlyArray<{ type: string; text?: string }>
+    const text = blocks.map((b) => (b.type === 'text' ? b.text ?? '' : '')).join('')
+    const data = tryJson(text)
+    if (data == null) throw new ModelError('the answer was not JSON', 'bad_answer')
+    return { data, ms: Date.now() - started }
+  }
+  const body: Record<string, unknown> = {
+    model,
+    messages: [
+      { role: 'system', content: req.system },
+      { role: 'user', content: req.prompt },
+    ],
+    response_format: { type: 'json_schema', json_schema: { name: 'answer', strict: true, schema: req.schema } },
+  }
+  if (req.effort) body.reasoning_effort = req.effort
+  const signal = req.signal ? AbortSignal.any([req.signal, AbortSignal.timeout(req.timeoutMs ?? 600_000)]) : AbortSignal.timeout(req.timeoutMs ?? 600_000)
+  let r: Response
+  try {
+    r = await http(baseOf(k) + '/chat/completions', { method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer ' + k.apiKey }, body: JSON.stringify(body), signal })
+  } catch (err) {
+    if ((err as Error)?.name === 'TimeoutError') throw new ModelError('the model took too long', 'timeout')
+    throw new ModelError(String((err as Error)?.message ?? err), 'unreachable')
+  }
+  const j: any = await r.json().catch(() => ({}))
+  if (r.status === 401 || r.status === 403) throw new ModelError('the key was refused', 'auth')
+  if (!r.ok) throw new ModelError(String(j.error?.message ?? j.error ?? r.status).slice(0, 300), r.status === 429 ? 'rate_limited' : 'model_error')
+  const data = tryJson(j.choices?.[0]?.message?.content)
+  if (data == null) throw new ModelError('the answer was not JSON', 'bad_answer')
+  return { data, ms: Date.now() - started }
+}

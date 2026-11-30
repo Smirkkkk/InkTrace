@@ -17,7 +17,8 @@
     "build:web": "npm -w @inktrace/web run build",
     "dev:server": "npm -w @inktrace/server run dev",
     "dev:worker": "npm -w @inktrace/agent-worker run dev",
-    "dev:web": "npm -w @inktrace/web run dev"
+    "dev:web": "npm -w @inktrace/web run dev",
+    "agent": "node --import tsx services/agent-worker/src/local.ts"
   },
   "devDependencies": {
     "@types/node": "^22.10.0",

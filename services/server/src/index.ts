@@ -31,12 +31,15 @@ const app = createApp(store, {
   assetsDir: fileURLToPath(new URL('../assets', import.meta.url)),
   webRoot: existsSync(webRoot) ? webRoot : null,
   texBin: process.env.INKTRACE_TEXLIVE_BIN || null,
+  figurePython: process.env.INKTRACE_FIGURE_PYTHON || null,
   pandoc: process.env.INKTRACE_PANDOC || 'pandoc',
   sandbox: process.env.INKTRACE_SANDBOX === 'none' ? 'none' : process.env.INKTRACE_SANDBOX === 'bwrap' ? 'bwrap' : undefined,
   devLogin: process.env.INKTRACE_DEV_LOGIN === '1',
   compileTimeoutMs: Number(process.env.INKTRACE_COMPILE_TIMEOUT || 0) * 1000 || undefined,
   models,
   trustProxy: process.env.INKTRACE_TRUST_PROXY === '1',
+  allowPrivateModels: process.env.INKTRACE_ALLOW_PRIVATE_MODELS === '1',
+  githubClientId: process.env.INKTRACE_GITHUB_CLIENT_ID || null,
   registration: process.env.INKTRACE_REGISTRATION === 'invite' || process.env.INKTRACE_REGISTRATION === 'closed' ? process.env.INKTRACE_REGISTRATION : 'open',
 })
 // face verification for signing: needs scripts/setup-face.sh, then INKTRACE_FACE_PYTHON and INKTRACE_FACE_MODELS

@@ -9,15 +9,18 @@
 #   1. packages: PostgreSQL, bubblewrap (the LaTeX sandbox), Caddy (HTTPS), Node 22, pandoc
 #   2. InkTrace in /opt/inktrace/app, run by the user `inktrace`
 #   3. TeX Live 2026 in /opt/texlive (about 3 GB; 15 to 40 minutes), language packs, ACM fonts
-#   4. the face check for signing (OpenCV and two small models)
+#   4. the face check for signing (OpenCV and two small models), and matplotlib for figures
 #   5. a database, and .env with fresh secrets (invite-only sign-up, behind the proxy)
 #   6. systemd services, Caddy in front, a firewall letting in only SSH, HTTP and HTTPS
 #   7. a nightly backup of the database and files to /opt/inktrace/backups
-#   8. Claude Code for the agent; you sign it in once afterwards
+#   8. the agent's models: each person brings their own (an API key, or the agent on their
+#      computer), so the server pays for nothing. INKTRACE_SERVER_AGENT=1 also installs
+#      Claude Code here for everyone to use; you sign it in once afterwards.
 #
 # Options (environment): INKTRACE_REPO, INKTRACE_BRANCH, INKTRACE_TZ (time zone printed
 # under signatures), TEXLIVE_MIRROR, INKTRACE_SOURCE (copy a local checkout instead of
-# cloning, for tests), INKTRACE_TEX_SMALL=1 (a small TeX Live, for tests).
+# cloning, for tests), INKTRACE_TEX_SMALL=1 (a small TeX Live, for tests),
+# INKTRACE_SERVER_AGENT=1 (the server offers its own Claude Code to everyone).
 set -euo pipefail
 
 DOMAIN=${1:-}
@@ -28,6 +31,7 @@ APP=$HOME_DIR/app
 TL=/opt/texlive
 PANDOC_VERSION=${PANDOC_VERSION:-3.14}
 TEX_SMALL=${INKTRACE_TEX_SMALL:-0}
+SERVER_AGENT=${INKTRACE_SERVER_AGENT:-0}
 COLLECTIONS="basic bibtexextra binextra fontsrecommended langarabic langchinese langcjk langcyrillic langenglish langeuropean langfrench langgerman langgreek langitalian langjapanese langkorean langother langportuguese langspanish latex latexextra latexrecommended luatex mathscience pictures plaingeneric xetex"
 [ "$TEX_SMALL" = 1 ] && COLLECTIONS="basic latex latexrecommended fontsrecommended luatex xetex"
 
@@ -59,7 +63,7 @@ step "1/8 system packages"
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -q
 apt-get install -y -q ca-certificates curl git openssl postgresql bubblewrap caddy ufw cron \
-  python3 python3-venv perl wget xz-utils fontconfig unzip
+  python3 python3-venv perl wget xz-utils fontconfig unzip fonts-noto-cjk
 
 if ! node --version 2>/dev/null | grep -q '^v22\.'; then
   note "Node 22 from nodejs.org (checksum verified)"
@@ -150,9 +154,10 @@ fi
 note "$("$TLBIN/tex" --version | head -1)"
 
 # ------------------------------------------------------------------ 4. face check
-step "4/8 face check for signing"
-mkdir -p "$HOME_DIR/face" && chown inktrace: "$HOME_DIR/face"
+step "4/8 face check for signing, figures"
+mkdir -p "$HOME_DIR/face" "$HOME_DIR/figures" && chown inktrace: "$HOME_DIR/face" "$HOME_DIR/figures"
 as_app "bash '$APP/scripts/setup-face.sh' '$HOME_DIR/face'"
+as_app "bash '$APP/scripts/setup-figures.sh' '$HOME_DIR/figures'"
 
 # ------------------------------------------------------------------ 5. database and .env
 step "5/8 database and .env"
@@ -181,11 +186,13 @@ INKTRACE_PANDOC=$(command -v pandoc)
 INKTRACE_SANDBOX=$SANDBOX
 INKTRACE_FACE_PYTHON=$HOME_DIR/face/venv/bin/python
 INKTRACE_FACE_MODELS=$HOME_DIR/face/models
+INKTRACE_FIGURE_PYTHON=$HOME_DIR/figures/venv/bin/python
 # behind Caddy on this machine; sign-up only through invite links (the first account excepted)
 INKTRACE_TRUST_PROXY=1
 INKTRACE_REGISTRATION=invite
-INKTRACE_AGENT_MODEL=claude-code
 EOF
+  # the agent's models: people's own, unless this server offers Claude Code to everyone
+  if [ "$SERVER_AGENT" = 1 ]; then echo "INKTRACE_AGENT_MODEL=claude-code" >> "$ENV"; else echo "INKTRACE_AGENT_MODELS=off" >> "$ENV"; fi
   [ -n "${INKTRACE_TZ:-}" ] && echo "INKTRACE_TZ=$INKTRACE_TZ" >> "$ENV"
   umask 022
   chown inktrace: "$ENV"
@@ -193,6 +200,8 @@ EOF
   note "wrote $ENV (mode 600)"
 else
   note "$ENV exists; leaving it alone"
+  # added in later versions
+  grep -q '^INKTRACE_FIGURE_PYTHON=' "$ENV" || echo "INKTRACE_FIGURE_PYTHON=$HOME_DIR/figures/venv/bin/python" >> "$ENV"
 fi
 mkdir -p "$HOME_DIR/data" && chown inktrace: "$HOME_DIR/data" && chmod 700 "$HOME_DIR/data"
 
@@ -259,11 +268,15 @@ EOF
 chmod 755 /etc/cron.daily/inktrace-backup
 
 # ------------------------------------------------------------------ 8. Claude Code
-step "8/8 Claude Code for the agent"
-if ! as_app "command -v claude >/dev/null"; then
-  as_app "curl -fsSL https://claude.ai/install.sh | bash" || note "could not install Claude Code; install it by hand as the user inktrace"
+step "8/8 the agent's models"
+if [ "$SERVER_AGENT" = 1 ]; then
+  if ! as_app "command -v claude >/dev/null"; then
+    as_app "curl -fsSL https://claude.ai/install.sh | bash" || note "could not install Claude Code; install it by hand as the user inktrace"
+  fi
+  as_app "command -v claude >/dev/null && claude --version" || true
+else
+  note "people bring their own: an API key, or the agent on their computer (avatar menu -> my models and keys)"
 fi
-as_app "command -v claude >/dev/null && claude --version" || true
 
 # ------------------------------------------------------------------ done
 ok=no
@@ -275,8 +288,9 @@ InkTrace is set up.
   Server up:    $ok
   First step:   open the address and register: the first account is yours. Everyone else
                 joins through an invite link from a project's Share button.
-  The agent:    sign Claude Code in once, as the service user:
-                  sudo -iu inktrace claude        (then type /login and follow the link)
+  The agent:    each person adds their own API key, or runs the agent on their computer
+                (avatar menu -> my models and keys). With INKTRACE_SERVER_AGENT=1, sign the
+                server's Claude Code in once:  sudo -iu inktrace claude   (then /login)
   Logs:         journalctl -u inktrace-server -f    (and -u inktrace-worker)
   Update:       sudo bash $0 $DOMAIN     (pulls the latest InkTrace and restarts)
   Backups:      $HOME_DIR/backups, nightly; copy them off this machine too.

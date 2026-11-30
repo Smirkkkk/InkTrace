@@ -1,5 +1,6 @@
 /** Account menu: who you are, face enrollment, password, logout. */
 import { installApp, installedApp } from './install'
+import { myModelsDialog } from './mymodels'
 import { api, auth, ApiError } from './api'
 import { captureFace } from './camera'
 import { ago, esc, icon, initials, modal, toast, toggleMenu, userColor } from './ui'
@@ -103,6 +104,7 @@ export function accountButton(host: HTMLElement, go: (p: string) => void, opts: 
       <div class="m-sep"></div>
       <button data-a="face">${icon('camera')}<span><span class="m-t">${m?.face_enrolled ? tr('重新登记人脸') : tr('登记本人人脸')}</span><span class="m-d">${m?.face_enrolled ? `${tr('已登记 · {0}', esc(ago(m.face_enrolled_at!)))}` : tr('签字、盖章前必须登记')}</span></span></button>
       <div class="acct-lang">${icon('globe')}${langSelect('field lang-select sm')}</div>
+      <button data-a="models">${icon('key')}<span><span class="m-t">${tr('我的连接')}</span><span class="m-d">${tr('agent 用的模型和 key，以及 GitHub')}</span></span></button>
       <button data-a="password">${icon('lock')}<span><span class="m-t">${tr('修改密码')}</span></span></button>
       ${installedApp() ? '' : `<button data-a="install">${icon('download')}<span><span class="m-t">${tr('安装为桌面应用')}</span><span class="m-d">${tr('单独的窗口和图标，像普通软件一样从程序坞或开始菜单打开')}</span></span></button>`}
       <div class="m-sep"></div>
@@ -123,6 +125,7 @@ export function accountButton(host: HTMLElement, go: (p: string) => void, opts: 
     menu.hidden = true
     if (a === 'face') await enrollFace()
     if (a === 'password') passwordDialog()
+    if (a === 'models') myModelsDialog()
     if (a === 'install') {
       const r = await installApp()
       if (r === 'manual') toast(tr('这个浏览器不能直接安装：Chrome 或 Edge 里点地址栏右侧的“安装”图标；Safari 里选“文件 → 添加到程序坞”。'), 'info', 9000)

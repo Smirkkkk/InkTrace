@@ -57,7 +57,9 @@ The tests replay hundreds of random interleavings of agent and human edits and c
 
 ## The agent and its model
 
-The agent worker claims one task at a time. Find and replace needs no model. Any other request becomes an `edit` task: the worker puts the request, the selected passage or the compile message, and as many project files as fit into one prompt, and asks the model for JSON: a short reply and a list of edits, each an exact `find` → `replace` in one file. Models come from `packages/models`: a signed-in Claude Code or Codex run with no tools, or Ollama or an OpenAI-compatible server. Edits that don't match the text, or fall outside a selection, are dropped.
+The agent worker claims one task at a time. Find and replace needs no model. Any other request becomes an `edit` task: the worker puts the request, the selected passage or the compile message, and as many project files as fit into one prompt, and asks the model for JSON: a short reply and a list of edits, each an exact `find` → `replace` in one file. Models come from `packages/models`: a signed-in Claude Code or Codex run with no tools, Ollama, an OpenAI-compatible server, or a person's own API key. Edits that don't match the text, or fall outside a selection, are dropped. The answer can also hold new files (a figure's `data.json` and `plot.py`); they are created as operations with receipts, and a revert deletes them again.
+
+Where a task runs depends on its model. Tasks for a person's key run on the server's worker, which fetches the key (sealed with AES-256-GCM under a key derived from the server secret) only while that task runs. Tasks for "my computer" wait for that person's own worker: `npm run agent` on their machine, signed in with a personal token whose hash is stored. It claims only that person's tasks, uses the models that machine has, and reports them in a heartbeat.
 
 ## Review
 
@@ -66,6 +68,19 @@ In review mode the worker writes nothing. It hands the edits to the server, whic
 - **Accept** is one server-side write under a fresh session of the agent task, with a receipt, exactly like a direct agent write; the proposal records who accepted it. So authorship, the PDF hover, stop and revert work the same for reviewed and direct edits.
 - **Reject with a comment** starts a `revise` task: the model sees its old proposal, the comment and the paragraph as it is now, and proposes again. The new proposal replaces pending ones it overlaps.
 - **Stop** and **Revert** discard proposals that were not decided.
+
+## Figures
+
+A figure is a folder `figures/<name>/` with `data.json` (columns, rows, and the look) and `plot.py`, both ordinary text in the shared document. The server builds a figure by copying the folder into a job directory and running `python plot.py` in the same bubblewrap sandbox as LaTeX, with a matplotlib environment bound read-only. Builds are cached by the hash of the folder's files. The standard `plot.py` also writes a PNG preview and the layout: where the title, labels, legend and every data point landed, in fractions of the figure, plus the axes' limits and scales.
+
+The figure editor sends its current `data.json` to be built, so the preview is the real output, and uses the layout to make the picture editable: a dragged point is turned back into a value through the axes' scale, a dragged legend into anchor coordinates. Every change is a minimal line edit to `data.json` in the Yjs document, so collaboration, authorship, review and GitHub treat figures like any text. Before each compile the server rebuilds figures whose files changed and writes the PDF into the project (one system write per figure, only when the bytes differ; the PDF metadata has no dates, so the same input gives the same file). When the agent touches a figure, the worker builds its version before handing the edits over, and sends a failure back to the model, twice at most.
+
+## GitHub
+
+A project can follow one branch of a GitHub repository, optionally one folder of it, through GitHub's REST API with a person's token; nothing is cloned. Files are compared by git blob hash, so only changes travel. The link stores the commit last synced and each file's hash at that commit.
+
+- **Pull** compares GitHub's tree, the project, and the last synced hashes. Files GitHub changed alone are taken; files both changed are merged line by line (a three-way merge over a Myers diff), and lines both sides changed keep InkTrace's version and are listed as conflicts. All of it is one system write, applied as line edits so untouched lines keep their authors.
+- **Push** refuses while there are conflicts or when GitHub moved since the last sync. It uploads the changed files as blobs, builds a tree on top of the last one, commits with the pusher as author (their GitHub identity when they connected one) and a message listing who wrote and which agent tasks ran, and moves the branch forward only (never a force push).
 
 ## Compiling
 

@@ -1,5 +1,5 @@
 import http from 'node:http'
-import { createHash, createHmac, randomBytes, scrypt, timingSafeEqual } from 'node:crypto'
+import { createCipheriv, createDecipheriv, createHash, createHmac, hkdfSync, randomBytes, scrypt, timingSafeEqual } from 'node:crypto'
 import { createReadStream, existsSync } from 'node:fs'
 import { mkdir, readdir, readFile, stat, unlink, writeFile } from 'node:fs/promises'
 import path from 'node:path'
@@ -26,6 +26,14 @@ import {
   isTextPath,
   listFiles,
   mainFile,
+  entries,
+  deleteFile,
+  merge3,
+  lineEdits,
+  FIGURE_DIR,
+  figureNameOk,
+  figureNames,
+  figurePaths,
   normalizePath,
   outline,
   planRevert,
@@ -40,15 +48,16 @@ import {
   wordHunks,
 } from '@inktrace/document-core'
 import * as Y from 'yjs'
-import { effortsOf, type ModelSources } from '@inktrace/models'
+import { PROVIDERS, effortsOf, keyVendor, listKeyModels, type KeyProvider, type ModelSources } from '@inktrace/models'
 import { BlobStore, mimeOf } from './blobs'
+import { GitHubError, deviceStart, devicePoll, gitBlobSha, github, repoName, type GitHub } from './github'
 import { Rooms, type Room } from './room'
-import { TexToolchain, type CompileResult } from './tex'
+import { TexToolchain, type CompileResult, type FigureBuild } from './tex'
 import { texLang } from './texlang'
 import { type Intent, asksForHelp, parseIntent } from './intent'
 import { L, LocalMsg, MsgError, render, requestLang } from './i18n'
 import { MATCH_THRESHOLD, checkPhoto, cosine, type FaceVerifier } from './face'
-import { ROLES, type NewProposal, type Proposal, type SignatureRow, type DocumentRow, type ProjectRow, type Role, type SessionKind, type SessionRow, type Store, type Task, type TaskStatus } from './store/types'
+import { ROLES, type NewProposal, type Proposal, type SignatureRow, type DocumentRow, type GithubLink, type ProjectRow, type Role, type SessionKind, type SessionRow, type Store, type Task, type TaskStatus } from './store/types'
 
 export interface AppConfig {
   secret: string
@@ -63,6 +72,8 @@ export interface AppConfig {
   compileTimeoutMs?: number
   texBin?: string | null
   pandoc?: string
+  /** Python with matplotlib, for figures (scripts/setup-figures.sh) */
+  figurePython?: string | null
   sandbox?: 'bwrap' | 'none'
   /** name-only login for tests and local demos; off in production */
   devLogin?: boolean
@@ -74,6 +85,12 @@ export interface AppConfig {
   trustProxy?: boolean
   /** who may create an account: anyone (default), only people holding an invite link, or nobody; the first account always may */
   registration?: 'open' | 'invite' | 'closed'
+  /** let people's keys point at plain-HTTP or private addresses (a lab's own model server); off on a public server */
+  allowPrivateModels?: boolean
+  /** GitHub's API for a person's token; tests pass a stand-in */
+  github?: (token: string) => GitHub
+  /** an OAuth app's client id (device flow on): people sign in to GitHub instead of pasting a token */
+  githubClientId?: string | null
   log?: (msg: string, extra?: Record<string, unknown>) => void
 }
 
@@ -245,6 +262,7 @@ export function createApp(store: Store, cfg: AppConfig) {
       dataDir: cfg.dataDir,
       assetsDir: cfg.assetsDir,
       compileTimeoutMs: cfg.compileTimeoutMs,
+      figurePython: cfg.figurePython ?? null,
       log,
     })
   let server!: http.Server
@@ -347,8 +365,44 @@ export function createApp(store: Store, cfg: AppConfig) {
     }
     return { uid: p.uid as string, name: p.name as string, sid: (p.sid as string | undefined) ?? null }
   }
-  const worker = (ctx: Ctx) => {
-    if (!isWorker(ctx.req)) throw new HttpError(401, 'worker token required')
+  /**
+   * Who is working as the agent: the server's own worker (the server's tasks),
+   * or a person's agent on their own computer, signed in with their personal
+   * agent token (only that person's tasks for "my computer").
+   */
+  type AgentCtx = { global: true } | { global: false; uid: string; tokenId: string }
+  const agentHash = (t: string) => createHash('sha256').update('agent:' + t).digest('hex')
+  async function agentOf(ctx: Ctx): Promise<AgentCtx> {
+    if (isWorker(ctx.req)) return { global: true }
+    const t = bearer(ctx.req)
+    if (t && t.startsWith('itk_')) {
+      const row = await store.findAgentToken(agentHash(t))
+      if (row && !row.revoked_at) return { global: false, uid: row.user_id, tokenId: row.id }
+    }
+    throw new HttpError(401, 'worker token required')
+  }
+  async function agentTask(ctx: Ctx, taskId: string) {
+    const a = await agentOf(ctx)
+    const t = await taskOr404(taskId)
+    const local = t.params.source === 'local'
+    if (a.global ? local : !(local && t.created_by === a.uid)) throw new HttpError(403, 'not a task for this agent')
+    return { a, t }
+  }
+  const LOCAL_ONLINE_MS = 90_000
+
+  // a person's own API keys, sealed with a key derived from the server's secret
+  const keyBox = Buffer.from(hkdfSync('sha256', cfg.secret, 'inktrace', 'user-keys', 32))
+  const seal = (plain: string) => {
+    const iv = randomBytes(12)
+    const c = createCipheriv('aes-256-gcm', keyBox, iv)
+    const body = Buffer.concat([c.update(plain, 'utf8'), c.final()])
+    return Buffer.concat([iv, c.getAuthTag(), body]).toString('base64')
+  }
+  const unseal = (box: string) => {
+    const b = Buffer.from(box, 'base64')
+    const d = createDecipheriv('aes-256-gcm', keyBox, b.subarray(0, 12))
+    d.setAuthTag(b.subarray(12, 28))
+    return Buffer.concat([d.update(b.subarray(28)), d.final()]).toString('utf8')
   }
 
   // ---------------------------------------------------------------- helpers
@@ -368,6 +422,15 @@ export function createApp(store: Store, cfg: AppConfig) {
   /** The caller's access to a document; the agent worker (worker token) passes where `worker` is set. */
   async function onDoc(ctx: Ctx, docId: string, need: Need, opts: { query?: boolean; worker?: boolean } = {}): Promise<{ u: UserCtx | null; role: Role; doc: DocumentRow }> {
     if (opts.worker && isWorker(ctx.req)) return { u: null, role: 'owner', doc: await docOr404(docId) }
+    // a person's own agent reads what that person may read
+    if (opts.worker && bearer(ctx.req)?.startsWith('itk_')) {
+      const a = await agentOf(ctx)
+      if (!a.global) {
+        const doc = await docOr404(docId)
+        const u = { uid: a.uid, name: '', sid: null }
+        return { u, role: await projectAccess(u, doc.project_id, need), doc }
+      }
+    }
     const u = await user(ctx, opts.query)
     const doc = await docOr404(docId)
     return { u, role: await projectAccess(u, doc.project_id, need), doc }
@@ -569,6 +632,7 @@ export function createApp(store: Store, cfg: AppConfig) {
           const e = fileById(doc, f.fileId)
           if (e?.text) applyEditsToYText(e.text, f.edits)
         }
+        for (const f of plan.removeFiles) deleteFile(doc, f.fileId)
       })
       await room.flush()
     } finally {
@@ -579,6 +643,7 @@ export function createApp(store: Store, cfg: AppConfig) {
       restoredChars: plan.restoredChars,
       files: plan.files.length,
       paths: plan.files.map((f) => f.path),
+      removed_files: plan.removeFiles.map((f) => f.path),
       interleaved: plan.interleaved,
       unsupported: plan.unsupported,
     }
@@ -725,7 +790,7 @@ export function createApp(store: Store, cfg: AppConfig) {
       await store.addChat({ id: rid('m'), doc_id: doc.id, role: 'user', user_id: u.uid, text: comment, task_id: null })
       const ex = excerpt(comment, 40)
       const orig = await store.getTask(p.task_id)
-      const same = orig?.params.source ? { choice: `${orig.params.source}${orig.params.model ? ':' + orig.params.model : ''}`, effort: (orig.params.effort as string) || null } : null
+      const same = orig?.params.source ? { choice: choiceOf(orig.params), effort: (orig.params.effort as string) || null } : null
       const task = await createModelTask(doc, u, 'revise', { proposal_id: p.id, comment, excerpt: ex, lang, mode: 'review' }, String(L('按意见重改：{0}', ex)), pick ?? same)
       if (task) await say(L('收到你对“{0}”的意见，我按意见重新提议这一处。', excerpt(p.before || p.after, 30)), task.id)
       else await say(L('已记下你的意见。服务器上现在没有可用的模型，agent 不能按意见重写；你可以直接改这一处。'), null)
@@ -734,37 +799,103 @@ export function createApp(store: Store, cfg: AppConfig) {
   }
 
   /** The model a person picked for their request (`source` or `source:model`, and an effort); refused when it is not available. */
-  async function pickOf(body: any): Promise<{ choice: string; effort: string | null } | null> {
-    const choice = typeof body?.model === 'string' && body.model.trim() ? body.model.trim() : null
-    if (!choice || !models) return null
+  /** A server model a person or owner chose (`source` or `source:model`); refused when it is not available. */
+  async function checkServerChoice(choice: string, effort: string | null) {
+    if (!models) throw new HttpError(400, L('这台服务器不提供模型：在头像菜单「我的连接」里加一把自己的 key，或者在你的电脑上启动 agent。'))
     const i = choice.indexOf(':')
     const [src, model] = i < 0 ? [choice, ''] : [choice.slice(0, i), choice.slice(i + 1)]
     const s = (await models.list()).find((x) => x.id === src)
     if (!s?.available) throw new HttpError(400, L('这个模型来源现在不可用'))
     const m = s.models.find((x) => x.id === model)
     if (m?.available === false) throw new HttpError(400, m.needs ? L('需要更新 Claude Code 到 {0} 或更新的版本', m.needs) : L('这个账户用不了这个模型：{0}', m.detail ?? m.name))
-    const effort = typeof body.effort === 'string' && body.effort ? body.effort : null
     if (effort && !effortsOf(s, model).includes(effort)) throw new HttpError(400, L('这个模型没有这个思考强度'))
-    return { choice, effort }
+    return { s, model, title: m?.name || model }
+  }
+  /** what a request asked for: `local:<source>:<model>`, `key:<id>:<model>`, or a server model */
+  const pickOf = (body: any): { choice: string; effort: string | null } | null => {
+    const choice = typeof body?.model === 'string' && body.model.trim() ? body.model.trim().slice(0, 200) : null
+    return choice ? { choice, effort: typeof body.effort === 'string' && body.effort ? body.effort.slice(0, 20) : null } : null
   }
 
-  /** A task for the model: the one the person picked, else the document's default, else the server's. Null when there is none. */
-  async function createModelTask(doc: DocumentRow, u: UserCtx, kind: 'edit' | 'revise', params: Record<string, unknown>, title: string, pick: { choice: string; effort: string | null } | null = null) {
-    const m = models ? await models.resolve(pick?.choice ?? doc.agent_model ?? null).catch(() => null) : null
+  interface Resolved {
+    where: 'server' | 'key' | 'local'
+    source: string
+    model: string
+    model_title: string
+    model_name: string
+    vendor: string
+    effort: string
+    key_id?: string
+    local_source?: string
+    host?: string | null
+  }
+  const localOnline = (t: { last_seen_at: string | null } | null) => !!t?.last_seen_at && Date.now() - Date.parse(t.last_seen_at) < LOCAL_ONLINE_MS
+  const splitChoice = (choice: string, prefix: string) => {
+    const rest = choice.slice(prefix.length)
+    const i = rest.indexOf(':')
+    return i < 0 ? [rest, ''] : [rest.slice(0, i), rest.slice(i + 1)]
+  }
+
+  /** A choice, checked against what this person has: their computer's agent, their keys, the server's models. */
+  async function resolveChoice(u: UserCtx, choice: string, effort: string | null): Promise<Resolved> {
+    if (choice.startsWith('local:')) {
+      const [src, model] = splitChoice(choice, 'local:')
+      const tok = await store.agentTokenOf(u.uid)
+      if (!localOnline(tok)) throw new HttpError(400, L('你电脑上的 agent 现在没有连上：在电脑上启动它，再发一次。'))
+      const s = (tok!.sources as any[]).find((x) => x.id === src && x.available)
+      if (!s) throw new HttpError(400, L('你的电脑上没有这个模型来源'))
+      const m = (s.models as any[]).find((x) => x.id === model)
+      if (m?.available === false) throw new HttpError(400, L('这个账户用不了这个模型：{0}', m.detail ?? m.name))
+      const efforts: string[] = m?.efforts ?? s.efforts ?? []
+      return { where: 'local', source: 'local', local_source: src, host: tok!.host, model, model_title: m?.name || model, model_name: s.name, vendor: s.vendor, effort: effort && efforts.includes(effort) ? effort : '' }
+    }
+    if (choice.startsWith('key:')) {
+      const [id, wanted] = splitChoice(choice, 'key:')
+      const k = await store.getUserKey(id)
+      if (!k || k.user_id !== u.uid) throw new HttpError(400, L('这把 key 已经删除了'))
+      const model = wanted || k.models[0]?.id || ''
+      const m = k.models.find((x) => x.id === model)
+      if (!model || (!m && k.provider !== 'compatible')) throw new HttpError(400, L('这把 key 用不了这个模型'))
+      const efforts = m?.efforts ?? []
+      return { where: 'key', source: 'key', key_id: k.id, model, model_title: m?.name || model, model_name: PROVIDERS[k.provider].name + (k.label ? ' · ' + k.label : ''), vendor: keyVendor(k), effort: effort && efforts.includes(effort) ? effort : '' }
+    }
+    const { s, model, title } = await checkServerChoice(choice, effort)
+    return { where: 'server', source: s.id, model, model_title: title, model_name: s.name, vendor: s.vendor, effort: effort && effortsOf(s, model).includes(effort) ? effort : '' }
+  }
+
+  /** Nothing picked: this person's own computer, then their first key, then the project's or the server's default. */
+  async function defaultChoice(doc: DocumentRow, u: UserCtx): Promise<Resolved | null> {
+    const tok = await store.agentTokenOf(u.uid)
+    if (localOnline(tok)) {
+      const s = (tok!.sources as any[]).find((x) => x.available)
+      if (s) return resolveChoice(u, `local:${s.id}`, null).catch(() => null)
+    }
+    const k = (await store.listUserKeys(u.uid))[0]
+    if (k?.models.length) return resolveChoice(u, `key:${k.id}:${k.models[0].id}`, null).catch(() => null)
+    const m = models ? await models.resolve(doc.agent_model ?? null).catch(() => null) : null
     if (!m) return null
-    const effort = pick ? pick.effort ?? '' : doc.agent_effort ?? ''
-    const title_ = m.source.models.find((x) => x.id === m.model)?.name || m.model
+    return { where: 'server', source: m.source.id, model: m.model, model_title: m.source.models.find((x) => x.id === m.model)?.name || m.model, model_name: m.source.name, vendor: m.source.vendor, effort: doc.agent_effort && effortsOf(m.source, m.model).includes(doc.agent_effort) ? doc.agent_effort : '' }
+  }
+
+  /** A task for a model: the one the person picked, else their own, else the project's or the server's. Null when there is none at all. */
+  async function createModelTask(doc: DocumentRow, u: UserCtx, kind: 'edit' | 'revise', params: Record<string, unknown>, title: string, pick: { choice: string; effort: string | null } | null = null) {
+    const r = pick ? await resolveChoice(u, pick.choice, pick.effort) : await defaultChoice(doc, u)
+    if (!r) return null
+    const { where, source, model, model_title, model_name, vendor, effort, key_id, local_source, host } = r
     return store.createTask({
       id: rid('t'),
       doc_id: doc.id,
       kind,
       title: excerpt(title, 80),
-      params: { ...params, user_name: u.name, source: m.source.id, model: m.model, model_title: title_, effort: effortsOf(m.source, m.model).includes(effort) ? effort : '', model_name: m.source.name, vendor: m.source.vendor },
+      params: { ...params, user_name: u.name, where, source, model, model_title, model_name, vendor, effort, ...(key_id ? { key_id } : {}), ...(local_source ? { local_source, host: host ?? null } : {}) },
       status: 'queued',
       epoch: 1,
       created_by: u.uid,
     })
   }
+  /** the choice that made a task, to ask the same model again */
+  const choiceOf = (p: Record<string, unknown>) =>
+    p.where === 'key' ? `key:${p.key_id}:${p.model ?? ''}` : p.where === 'local' ? `local:${p.local_source}:${p.model ?? ''}` : `${p.source}${p.model ? ':' + p.model : ''}`
   const modelLabel = (t: Task) => `${String(t.params.model_name ?? '')}${t.params.model ? ' · ' + String(t.params.model_title || t.params.model) : ''}`
 
   const compileView = (docId: string, r: CompileResult | null, lang: string) =>
@@ -1109,7 +1240,7 @@ export function createApp(store: Store, cfg: AppConfig) {
       if (role !== 'owner') throw new HttpError(403, L('只有项目所有者可以选择 agent 用的模型：它决定文字发到哪里'))
       const choice = body.agent_model === undefined ? docRow.agent_model ?? null : body.agent_model ? String(body.agent_model) : null
       const effort = body.agent_effort === undefined ? docRow.agent_effort ?? null : body.agent_effort ? String(body.agent_effort) : null
-      if (choice) await pickOf({ model: choice, effort })
+      if (choice) await checkServerChoice(choice, effort)
       await store.setDocumentAgent(docRow.id, choice, effort)
       if (body.compiler === undefined && body.main === undefined) return { agent_model: choice, agent_effort: effort }
     }
@@ -1141,7 +1272,7 @@ export function createApp(store: Store, cfg: AppConfig) {
     const title = await taskTitles(doc.id, ctx.lang)
     const accepted = await acceptedBy(doc.id)
     const opOf = new Map((await store.listSessions(doc.id)).map((s) => [s.id, s.op_id]))
-    const actors = (await store.listActors(doc.id)).map((a) => ({ ...a, task_title: title(a.task_id, a.task_title), chars: chars.get(a.client_id) ?? 0, accepted_by: accepted.get(opOf.get(a.session_id) ?? '') ?? null }))
+    const actors = (await store.listActors(doc.id)).map((a) => ({ ...a, task_title: title(a.task_id, a.task_title), chars: chars.get(a.client_id) ?? 0, accepted_by: accepted.get(opOf.get(a.session_id) ?? '') ?? null, github: !!opOf.get(a.session_id)?.startsWith('gh:') }))
     return { actors }
   })
 
@@ -1176,12 +1307,110 @@ export function createApp(store: Store, cfg: AppConfig) {
     return { files: room.activity() }
   })
 
+  // ---------------------------------------------------------------- figures
+  // A figure is a folder figures/<name>/ with data.json (data and look) and
+  // plot.py (the code); its PDF, figures/<name>/<name>.pdf, is generated.
+  // A preview builds from what the editor or the agent has, even before it is
+  // written; the PDF in the project is brought up to date before each compile
+  // and when the editor saves.
+  const figCache = new Map<string, FigureBuild>()
+  /** The files of a figure's folder (all but its PDF), with unsaved texts over them. */
+  async function figureInputs(y: Y.Doc, name: string, texts: Record<string, unknown> = {}) {
+    const prefix = `${FIGURE_DIR}/${name}/`
+    const out = new Map<string, Buffer>()
+    for (const e of entries(y)) {
+      if (!e.path.startsWith(prefix) || e.path === figurePaths(name).pdf) continue
+      const rel = e.path.slice(prefix.length)
+      if (e.text) out.set(rel, Buffer.from(e.text.toString(), 'utf8'))
+      else if (e.blob && e.blob.bytes <= 20 * 1024 * 1024) out.set(rel, await blobs.get(e.blob.sha256))
+    }
+    for (const [rel, t] of Object.entries(texts)) if (typeof t === 'string' && normalizePath(rel) === rel && t.length < 2_000_000) out.set(rel, Buffer.from(t, 'utf8'))
+    return [...out].sort((a, b) => (a[0] < b[0] ? -1 : 1)).map(([p, bytes]) => ({ path: p, bytes }))
+  }
+  async function buildFigure(name: string, files: Array<{ path: string; bytes: Buffer }>, preview: boolean) {
+    const h = createHash('sha256').update(name)
+    for (const f of files) h.update('\0' + f.path + '\0').update(f.bytes)
+    const key = h.digest('hex')
+    const hit = figCache.get(key + ':p') ?? (preview ? null : figCache.get(key))
+    if (hit) return hit
+    const b = await tex.buildFigure(name, files, { preview })
+    while (figCache.size > 300) figCache.delete(figCache.keys().next().value!)
+    figCache.set(preview ? key + ':p' : key, b)
+    return b
+  }
+  /** Put a built PDF in the project (one system write), if it differs from the one there. */
+  async function saveFigurePdf(room: Room, name: string, pdf: Buffer, uid: string | null) {
+    const p = figurePaths(name).pdf
+    const put = await blobs.put(pdf)
+    const cur = fileByPath(room.doc, p)
+    if (cur?.text || cur?.blob?.sha256 === put.sha256) return false
+    const sess = await newSession(room.docId, 'system', uid, null, 'fig:' + name)
+    try {
+      room.applyAs(sess, (y) => {
+        const e = fileByPath(y, p)
+        const ref = { sha256: put.sha256, bytes: put.bytes, mime: 'application/pdf' }
+        if (e) e.map.set('blob', ref)
+        else createBlobFile(y, p, ref)
+      })
+      await room.flush()
+    } finally {
+      await revoke(room, [sess.id])
+    }
+    return true
+  }
+  /** Bring every figure's PDF up to date; the ones that failed are kept for the compile's messages. */
+  async function syncFigures(room: Room, uid: string | null) {
+    const failed: Array<{ name: string; log: string }> = []
+    if (!tex.figuresReady) return failed
+    for (const name of figureNames(entries(room.doc).map((e) => e.path))) {
+      const b = await buildFigure(name, await figureInputs(room.doc, name), false)
+      if (b.ok && b.pdf) await saveFigurePdf(room, name, b.pdf, uid)
+      else failed.push({ name, log: b.log })
+    }
+    return failed
+  }
+  /** A failed figure as a compile message: the last line Python printed, at the line of plot.py it names. */
+  const figureIssue = (f: { name: string; log: string }, lang: string) => {
+    const lines = f.log.trim().split('\n').filter((l) => l.trim())
+    const at = [...f.log.matchAll(/File "[^"]*plot\.py", line (\d+)/g)].pop()
+    return { level: 'error' as const, file: figurePaths(f.name).plot, line: at ? Number(at[1]) : null, message: render(L('图 {0} 没有生成：{1}', f.name, (lines[lines.length - 1] ?? '').slice(0, 500)), lang) }
+  }
+
+  on('POST', '/v1/docs/:docId/figures/:name/build', async (ctx) => {
+    // anyone in the project sees a figure; only those who may edit build it from their own unsaved text, or save it
+    const { u, doc, role } = await onDoc(ctx, ctx.params.docId, 'view', { worker: true })
+    const editor = NEED.edit.includes(role)
+    const name = ctx.params.name
+    if (!figureNameOk(name)) throw new HttpError(404, L('没有这个图'))
+    const { room } = await readyRoom(doc.id)
+    const body = (await ctx.body()) ?? {}
+    const texts = editor && body.texts && typeof body.texts === 'object' ? (body.texts as Record<string, unknown>) : {}
+    const files = await figureInputs(room.doc, name, texts)
+    if (!files.some((f) => f.path === 'plot.py')) throw new HttpError(404, L('没有这个图：{0} 不存在', figurePaths(name).plot))
+    const b = await buildFigure(name, files, body.preview !== false)
+    let saved = false
+    // the PDF in the project follows the project's own files, never unsaved text
+    if (body.save && editor && b.ok && b.pdf) {
+      const mine = await figureInputs(room.doc, name)
+      if (mine.length === files.length && mine.every((f, i) => f.path === files[i].path && f.bytes.equals(files[i].bytes))) saved = await saveFigurePdf(room, name, b.pdf, u?.uid ?? null)
+    }
+    const issue = b.ok ? null : figureIssue({ name, log: b.log }, ctx.lang)
+    return { ok: b.ok, log: b.log, line: issue?.line ?? null, png: b.png ? b.png.toString('base64') : null, layout: b.layout, ms: b.ms, saved, pdf: figurePaths(name).pdf, ready: tex.figuresReady }
+  })
+
   // ---- compile and exports
   on('POST', '/v1/docs/:docId/compile', async (ctx) => {
-    await onDoc(ctx, ctx.params.docId, 'view')
+    const { u } = await onDoc(ctx, ctx.params.docId, 'view')
     const { doc, room } = await readyRoom(ctx.params.docId)
+    const failed = await syncFigures(room, u!.uid).catch((err) => (log('figures failed', { docId: doc.id, err: String(err?.message ?? err) }), []))
     const res = await tex.compile(doc.id, snapshot(room.doc), blobs)
-    return { compile: compileView(doc.id, res, ctx.lang), revision: room.seq }
+    const view = compileView(doc.id, res, ctx.lang)!
+    if (failed.length) {
+      view.issues = [...failed.map((f) => figureIssue(f, ctx.lang)), ...view.issues]
+      view.errors += failed.length
+      view.ok = false
+    }
+    return { compile: view, revision: room.seq }
   })
 
   on('GET', '/v1/docs/:docId/compile', async (ctx) => {
@@ -1220,6 +1449,7 @@ export function createApp(store: Store, cfg: AppConfig) {
   on('GET', '/v1/docs/:docId/export/pdf', async (ctx): Promise<FileReply> => {
     await onDoc(ctx, ctx.params.docId, 'view', { query: true })
     const { doc, room } = await readyRoom(ctx.params.docId)
+    await syncFigures(room, null).catch(() => [])
     const r = await tex.compile(doc.id, snapshot(room.doc), blobs)
     if (!r.pdf) throw new HttpError(422, L('编译没有生成 PDF：') + (r.issues.find((i) => i.level === 'error')?.message ?? ''))
     return { __file: { path: r.pdf, name: `${doc.title}.pdf`, type: 'application/pdf' } }
@@ -1319,6 +1549,535 @@ export function createApp(store: Store, cfg: AppConfig) {
     }
     return { acct, score, img, ext, sha: sha256(img) }
   }
+
+  // ---- a person's own models: API keys, and the agent on their computer
+  const publicHttps = (raw: string) => {
+    try {
+      const x = new URL(raw)
+      const h = x.hostname.replace(/^\[|\]$/g, '')
+      if (cfg.allowPrivateModels) return x.protocol === 'https:' || x.protocol === 'http:'
+      if (x.protocol !== 'https:' || h === 'localhost' || /\.(local|internal|lan|home)$/.test(h)) return false
+      return !/^(127\.|10\.|0\.|169\.254\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|::1$|fc|fd|fe80)/i.test(h)
+    } catch {
+      return false
+    }
+  }
+  const keyView = (k: Awaited<ReturnType<typeof store.listUserKeys>>[number]) => ({ id: k.id, provider: k.provider, label: k.label, base_url: k.base_url, last4: k.last4, models: k.models, created_at: k.created_at, name: PROVIDERS[k.provider].name, vendor: keyVendor(k) })
+
+  on('GET', '/v1/me/keys', async (ctx) => {
+    const u = await user(ctx)
+    return { keys: (await store.listUserKeys(u.uid)).map(keyView) }
+  })
+  on('POST', '/v1/me/keys', async (ctx) => {
+    const u = await user(ctx)
+    const body = (await ctx.body()) ?? {}
+    const provider = String(body.provider ?? '') as KeyProvider
+    if (!(provider in PROVIDERS)) throw new HttpError(400, L('不支持的服务商'))
+    const apiKey = String(body.key ?? '').trim()
+    if (apiKey.length < 8 || apiKey.length > 500 || /\s/.test(apiKey)) throw new HttpError(400, L('key 看起来不对'))
+    const baseUrl = provider === 'compatible' ? String(body.base_url ?? '').trim().replace(/\/+$/, '') : null
+    if (baseUrl !== null && !publicHttps(baseUrl)) throw new HttpError(400, L('请填写服务的公网 HTTPS 地址，例如 https://example.org/v1'))
+    if ((await store.listUserKeys(u.uid)).length >= 10) throw new HttpError(400, L('最多存 10 把 key'))
+    let found
+    try {
+      found = await listKeyModels({ provider, apiKey, baseUrl })
+    } catch (err) {
+      throw new HttpError(400, L('这把 key 用不了：{0}', String((err as Error)?.message ?? err)))
+    }
+    const wanted = String(body.models ?? '').split(/[\s,]+/).filter(Boolean).slice(0, 40)
+    let list = wanted.length ? found.filter((m) => wanted.includes(m.id)) : found
+    // a custom server may not list everything it serves
+    if (provider === 'compatible') for (const w of wanted) if (!list.some((m) => m.id === w)) list.push({ id: w, name: w })
+    list = list.slice(0, 40)
+    if (!list.length) throw new HttpError(400, L('这把 key 下没有可用的模型'))
+    const row = await store.addUserKey({ id: rid('k'), user_id: u.uid, provider, label: String(body.label ?? '').trim().slice(0, 40), base_url: baseUrl, secret: seal(apiKey), last4: apiKey.slice(-4), models: list })
+    log('user key added', { uid: u.uid, provider })
+    return { key: keyView(row) }
+  })
+  on('POST', '/v1/me/keys/:id/delete', async (ctx) => {
+    const u = await user(ctx)
+    await store.deleteUserKey(u.uid, ctx.params.id)
+    return { keys: (await store.listUserKeys(u.uid)).map(keyView) }
+  })
+
+  const agentView = (t: Awaited<ReturnType<typeof store.agentTokenOf>>) => (t ? { online: localOnline(t), host: t.host, created_at: t.created_at, last_seen_at: t.last_seen_at, sources: t.sources } : null)
+  on('GET', '/v1/me/agent', async (ctx) => {
+    const u = await user(ctx)
+    return { agent: agentView(await store.agentTokenOf(u.uid)) }
+  })
+  /** A token for the agent on this person's computer; shown once, and it replaces any earlier one. */
+  on('POST', '/v1/me/agent/token', async (ctx) => {
+    const u = await user(ctx)
+    const token = 'itk_' + randomBytes(24).toString('base64url')
+    const row = await store.createAgentToken({ id: rid('a'), user_id: u.uid, token_hash: agentHash(token) })
+    log('agent token issued', { uid: u.uid })
+    return { token, agent: agentView(row) }
+  })
+  on('POST', '/v1/me/agent/revoke', async (ctx) => {
+    const u = await user(ctx)
+    await store.revokeAgentTokens(u.uid)
+    return { agent: null }
+  })
+
+  // ---------------------------------------------------------------- GitHub
+  // A project can follow a GitHub repository (one branch, maybe one folder of
+  // it). Pull brings GitHub's commits in, merged line by line with what was
+  // written here; push sends what changed here back as one commit. Everyone
+  // who may edit the project can sync, like collaborators on the repository:
+  // with their own GitHub account if they connected one, else with the account
+  // of the person who linked the project.
+  const gh = cfg.github ?? ((token: string) => github(token))
+  const ghShaOf = new Map<string, string>() // a stored blob's sha256 → its git hash
+  const ghPath = (link: GithubLink, p: string) => (link.dir ? link.dir + '/' + p : p)
+  /** a repository path as a project path; null for paths outside the folder or not synced */
+  const fromGh = (link: GithubLink, p: string) => {
+    const q = link.dir ? (p.startsWith(link.dir + '/') ? p.slice(link.dir.length + 1) : null) : p
+    if (q === null || /^\.git(hub)?\//.test(q)) return null
+    return normalizePath(q) === q ? q : null
+  }
+  const GH_MAX_FILE = 50 * 1024 * 1024
+  const ghFail = (err: unknown): never => {
+    if (err instanceof HttpError) throw err
+    if (err instanceof GitHubError) {
+      if (err.status === 401) throw new HttpError(400, L('GitHub 不认这个 token 了：请在头像菜单「我的连接」里重新连接 GitHub'))
+      if (err.status === 403 || err.status === 404) throw new HttpError(400, L('GitHub 拒绝了：{0}（仓库不存在，或 token 没有这个仓库的权限）', err.message))
+      throw new HttpError(502, L('GitHub 出错：{0}', err.message))
+    }
+    throw err
+  }
+
+  /** Whose GitHub account to sync with: the person's own, else the linker's. */
+  async function ghAccount(uid: string, link: GithubLink | null) {
+    const own = await store.getUserGithub(uid)
+    if (own) return { api: gh(unseal(own.secret)), own: true, acct: own }
+    if (link && link.by !== uid) {
+      const by = await store.getUserGithub(link.by)
+      if (by) return { api: gh(unseal(by.secret)), own: false, acct: by }
+    }
+    return null
+  }
+
+  interface LocalFile {
+    id: string
+    sha: string
+    text: string | null
+    sha256: string | null
+  }
+  /** The project's files with their git hashes. */
+  async function localFiles(room: Room): Promise<Map<string, LocalFile>> {
+    const out = new Map<string, LocalFile>()
+    for (const e of entries(room.doc)) {
+      if (e.text) {
+        const text = e.text.toString()
+        out.set(e.path, { id: e.id, sha: gitBlobSha(Buffer.from(text, 'utf8')), text, sha256: null })
+      } else if (e.blob) {
+        let sha = ghShaOf.get(e.blob.sha256)
+        if (!sha) {
+          sha = gitBlobSha(await blobs.get(e.blob.sha256))
+          ghShaOf.set(e.blob.sha256, sha)
+        }
+        out.set(e.path, { id: e.id, sha, text: null, sha256: e.blob.sha256 })
+      }
+    }
+    return out
+  }
+  async function localBytes(f: LocalFile) {
+    return f.text !== null ? Buffer.from(f.text, 'utf8') : await blobs.get(f.sha256!)
+  }
+  /** The files of a commit, as project paths. */
+  async function remoteFiles(api: GitHub, link: GithubLink, tree: string) {
+    const out = new Map<string, { sha: string; size: number }>()
+    for (const e of await api.files(link.repo, tree)) {
+      const p = fromGh(link, e.path)
+      if (p && e.size <= GH_MAX_FILE) out.set(p, { sha: e.sha, size: e.size })
+    }
+    if (out.size > MAX_FILES) throw new HttpError(413, L('文件太多（超过 {0} 个）', MAX_FILES))
+    return out
+  }
+
+  /**
+   * Bring GitHub's branch in. Where only GitHub changed a file, GitHub's
+   * version is taken; where both sides changed it, the two are merged by line,
+   * and lines both changed keep InkTrace's version, listed as conflicts.
+   */
+  async function ghPull(doc: DocumentRow, uid: string) {
+    const link = doc.github!
+    const acct = await ghAccount(uid, link)
+    if (!acct) throw new HttpError(400, L('请先在头像菜单「我的连接」里连接 GitHub'))
+    const api = acct.api
+    const head = await api.head(link.repo, link.branch)
+    const room = (await readyRoom(doc.id)).room
+    if (!head || head.sha === link.sha) {
+      await store.setDocumentGithub(doc.id, { ...link, synced_at: new Date().toISOString() })
+      return { changed: 0, conflicts: link.conflicts, sha: link.sha }
+    }
+    const remote = await remoteFiles(api, link, head.tree)
+    const local = await localFiles(room)
+    const base = link.base
+    const textOfSha = async (sha: string) => {
+      const b = await api.blob(link.repo, sha)
+      return { bytes: b, text: asText(b) }
+    }
+    type Step =
+      | { kind: 'text'; path: string; id: string | null; base: string | null; theirs: string }
+      | { kind: 'blob'; path: string; id: string | null; bytes: Buffer }
+      | { kind: 'delete'; path: string; id: string }
+      | { kind: 'conflict'; path: string }
+    const steps: Step[] = []
+    for (const p of new Set([...remote.keys(), ...local.keys(), ...Object.keys(base)])) {
+      const r = remote.get(p)?.sha
+      const l = local.get(p)
+      const b = base[p]
+      if (r === l?.sha || r === b) continue // the same on both sides, or GitHub didn't change it
+      if (!r) {
+        // gone on GitHub: delete it here too, unless it was changed here
+        if (l && l.sha === b) steps.push({ kind: 'delete', path: p, id: l.id })
+        continue
+      }
+      const got = await textOfSha(r)
+      const asTextFile = l ? l.text !== null : isTextPath(p) && got.text !== null
+      if (asTextFile && got.text !== null) {
+        let baseText: string | null = null
+        if (l && l.sha === b) baseText = l.text
+        else if (b) baseText = (await textOfSha(b)).text
+        steps.push({ kind: 'text', path: p, id: l?.id ?? null, base: baseText, theirs: got.text })
+      } else if (!l || l.sha === b) steps.push({ kind: 'blob', path: p, id: l?.id ?? null, bytes: got.bytes })
+      else steps.push({ kind: 'conflict', path: p })
+    }
+    const stored = new Map<string, { sha256: string; bytes: number }>()
+    for (const s of steps) if (s.kind === 'blob') stored.set(s.path, await blobs.put(s.bytes))
+    const conflicts = new Map(link.conflicts.map((c) => [c.path, c]))
+    let changed = 0
+    if (steps.length) {
+      const sess = await newSession(doc.id, 'system', uid, null, 'gh:pull:' + head.sha)
+      try {
+        room.applyAs(sess, (y) => {
+          for (const s of steps) {
+            const e = s.kind === 'conflict' ? null : s.id ? fileById(y, s.id) : fileByPath(y, s.path)
+            if (s.kind === 'delete') {
+              if (e) deleteFile(y, e.id)
+              conflicts.delete(s.path)
+              changed++
+            } else if (s.kind === 'blob') {
+              const ref = { ...stored.get(s.path)!, mime: mimeOf(s.path) }
+              if (e) e.map.set('blob', ref)
+              else createBlobFile(y, s.path, ref)
+              changed++
+            } else if (s.kind === 'text') {
+              if (!e?.text) {
+                createTextFile(y, s.path, s.theirs)
+                changed++
+                continue
+              }
+              const now = e.text.toString()
+              const m = s.base !== null ? merge3(s.base, now, s.theirs) : now === s.theirs ? { text: now, conflicts: 0, at: [] } : { text: now, conflicts: 1, at: [{ line: 1 }] }
+              const edits = lineEdits(now, m.text)
+              if (edits.length) {
+                applyEditsToYText(e.text, edits)
+                changed++
+              }
+              if (m.conflicts) conflicts.set(s.path, { path: s.path, lines: m.at.map((a) => a.line) })
+              else conflicts.delete(s.path)
+            } else conflicts.set(s.path, { path: s.path, lines: [] })
+          }
+        })
+        await room.flush()
+      } finally {
+        await revoke(room, [sess.id])
+      }
+    }
+    const next: GithubLink = { ...link, sha: head.sha, base: Object.fromEntries([...remote].map(([p, r]) => [p, r.sha])), synced_at: new Date().toISOString(), conflicts: [...conflicts.values()] }
+    await store.setDocumentGithub(doc.id, next)
+    log('github pull', { docId: doc.id, repo: link.repo, changed, conflicts: next.conflicts.length })
+    return { changed, conflicts: next.conflicts, sha: head.sha }
+  }
+
+  /** Who wrote here since the last sync, for the commit message. */
+  async function ghCredits(doc: DocumentRow, since: string | null, lang: string) {
+    const title = await taskTitles(doc.id, lang)
+    const people = new Set<string>()
+    const tasks = new Set<string>()
+    for (const h of await store.history(doc.id, 500)) {
+      if (since && h.last_at <= since) continue
+      if (h.op_id?.startsWith('gh:')) continue
+      if (h.kind === 'agent' && h.task_id) tasks.add(title(h.task_id, h.task_title) ?? h.task_id)
+      else if ((h.kind === 'human' || h.kind === 'system') && h.user_name) people.add(h.user_name)
+    }
+    return { people: [...people], tasks: [...tasks] }
+  }
+
+  /** Send what changed here to GitHub as one commit on the branch. */
+  async function ghPush(doc: DocumentRow, u: UserCtx, message: string, lang: string) {
+    const link = doc.github!
+    if (link.conflicts.length) throw new HttpError(409, L('还有 {0} 个文件的冲突没处理，处理完再推送', link.conflicts.length))
+    const acct = await ghAccount(u.uid, link)
+    if (!acct) throw new HttpError(400, L('请先在头像菜单「我的连接」里连接 GitHub'))
+    const api = acct.api
+    let head = await api.head(link.repo, link.branch)
+    if ((head?.sha ?? null) !== link.sha) throw new HttpError(409, L('GitHub 上有新的提交，请先拉取'))
+    const room = (await readyRoom(doc.id)).room
+    const local = await localFiles(room)
+    const changes: Array<{ path: string; file: LocalFile | null }> = []
+    for (const [p, f] of local) if (link.base[p] !== f.sha) changes.push({ path: p, file: f })
+    for (const p of Object.keys(link.base)) if (!local.has(p)) changes.push({ path: p, file: null })
+    if (!changes.length) return { pushed: false, sha: link.sha, files: 0 }
+
+    const credits = await ghCredits(doc, link.pushed_at ?? null, lang)
+    const subject = message.trim().split('\n')[0].slice(0, 200) || 'Update from InkTrace'
+    const body = [
+      credits.people.length ? 'Written in InkTrace by: ' + credits.people.join(', ') : '',
+      credits.tasks.length ? 'Agent tasks: ' + credits.tasks.join('; ') : '',
+      acct.own ? '' : `Pushed by ${u.name || 'a collaborator'} through ${acct.acct.login}'s link`,
+    ].filter(Boolean)
+    const msg = body.length ? `${subject}\n\n${body.join('\n')}` : subject
+    const author = acct.own ? { name: acct.acct.name || acct.acct.login, email: `${acct.acct.gh_id}+${acct.acct.login}@users.noreply.github.com` } : undefined
+
+    let pending = changes
+    if (!head) {
+      // an empty repository takes its first file through the contents API
+      const first = pending.find((c) => c.file)!
+      try {
+        await api.createBlob(link.repo, Buffer.from(''))
+      } catch (err) {
+        if (!(err instanceof GitHubError && err.status === 409)) throw err
+        await api.firstFile(link.repo, link.branch, ghPath(link, first.path), await localBytes(first.file!), subject)
+        head = await api.head(link.repo, link.branch)
+        pending = pending.filter((c) => c !== first)
+      }
+    }
+    const tree: Array<{ path: string; sha: string | null }> = []
+    for (const c of pending) {
+      if (!c.file) {
+        if (head) tree.push({ path: ghPath(link, c.path), sha: null })
+        continue
+      }
+      tree.push({ path: ghPath(link, c.path), sha: await api.createBlob(link.repo, await localBytes(c.file)) })
+    }
+    let sha = head?.sha ?? null
+    if (tree.length || !head) {
+      const t = await api.createTree(link.repo, head?.tree ?? null, tree)
+      sha = await api.createCommit(link.repo, { message: msg, tree: t, parents: head ? [head.sha] : [], author })
+      try {
+        await api.setBranch(link.repo, link.branch, sha, !!head)
+      } catch (err) {
+        if (err instanceof GitHubError && (err.status === 422 || err.status === 409)) throw new HttpError(409, L('GitHub 上有新的提交，请先拉取'))
+        throw err
+      }
+    }
+    const at = new Date().toISOString()
+    const next: GithubLink = { ...link, sha, base: Object.fromEntries([...local].map(([p, f]) => [p, f.sha])), synced_at: at, pushed_at: at }
+    await store.setDocumentGithub(doc.id, next)
+    log('github push', { docId: doc.id, repo: link.repo, files: changes.length })
+    return { pushed: true, sha, files: changes.length }
+  }
+
+  async function ghView(doc: DocumentRow, uid: string) {
+    const link = doc.github ?? null
+    const mine = await store.getUserGithub(uid)
+    const me = mine ? { login: mine.login, name: mine.name } : null
+    if (!link) return { link: null, me, device: !!cfg.githubClientId }
+    const by = await store.getUserGithub(link.by)
+    const out: Record<string, unknown> = {
+      link: { repo: link.repo, branch: link.branch, dir: link.dir, sha: link.sha, synced_at: link.synced_at, conflicts: link.conflicts, by_login: by?.login ?? null, url: `https://github.com/${link.repo}/tree/${encodeURIComponent(link.branch)}${link.dir ? '/' + link.dir : ''}` },
+      me,
+      device: !!cfg.githubClientId,
+    }
+    try {
+      const room = (await readyRoom(doc.id)).room
+      const local = await localFiles(room)
+      let changes = 0
+      for (const [p, f] of local) if (link.base[p] !== f.sha) changes++
+      for (const p of Object.keys(link.base)) if (!local.has(p)) changes++
+      out.local_changes = changes
+      const acct = await ghAccount(uid, link)
+      out.can_sync = !!acct
+      if (acct) {
+        const head = await acct.api.head(link.repo, link.branch)
+        out.remote_moved = (head?.sha ?? null) !== link.sha
+        out.remote_sha = head?.sha ?? null
+      }
+    } catch (err) {
+      out.error = err instanceof GitHubError ? err.message : String((err as Error)?.message ?? err)
+    }
+    return out
+  }
+
+  on('GET', '/v1/me/github', async (ctx) => {
+    const u = await user(ctx)
+    const g = await store.getUserGithub(u.uid)
+    return { github: g ? { login: g.login, name: g.name, created_at: g.created_at } : null, device: !!cfg.githubClientId }
+  })
+  async function connectGithub(uid: string, token: string) {
+    let who
+    try {
+      who = await gh(token).user()
+    } catch (err) {
+      if (err instanceof GitHubError && err.status === 401) throw new HttpError(400, L('GitHub 不认这个 token'))
+      return ghFail(err)
+    }
+    await store.setUserGithub({ user_id: uid, secret: seal(token), login: who.login, gh_id: who.id, name: who.name })
+    log('github connected', { uid })
+    return { github: { login: who.login, name: who.name } }
+  }
+  on('POST', '/v1/me/github', async (ctx) => {
+    const u = await user(ctx)
+    const token = String(((await ctx.body()) ?? {}).token ?? '').trim()
+    if (token.length < 20 || token.length > 300 || /\s/.test(token)) throw new HttpError(400, L('token 看起来不对'))
+    return connectGithub(u.uid, token)
+  })
+  on('POST', '/v1/me/github/disconnect', async (ctx) => {
+    const u = await user(ctx)
+    await store.deleteUserGithub(u.uid)
+    return { github: null }
+  })
+  // signing in with GitHub (device flow): the code is shown here, entered on github.com
+  const devices = new Map<string, { uid: string; code: string; until: number }>()
+  on('POST', '/v1/me/github/device', async (ctx) => {
+    const u = await user(ctx)
+    if (!cfg.githubClientId) throw new HttpError(404, L('这台服务器没有配置“用 GitHub 登录”，请粘贴 token'))
+    const d = await deviceStart(cfg.githubClientId).catch(ghFail)
+    const handle = rid('g')
+    for (const [k, v] of devices) if (v.until < Date.now()) devices.delete(k)
+    devices.set(handle, { uid: u.uid, code: d.device_code, until: Date.now() + d.expires_in * 1000 })
+    return { handle, user_code: d.user_code, verification_uri: d.verification_uri, interval: d.interval, expires_in: d.expires_in }
+  })
+  on('POST', '/v1/me/github/device/poll', async (ctx) => {
+    const u = await user(ctx)
+    const handle = String(((await ctx.body()) ?? {}).handle ?? '')
+    const d = devices.get(handle)
+    if (!d || d.uid !== u.uid || d.until < Date.now()) throw new HttpError(410, L('这个代码过期了，请重新开始'))
+    const token = await devicePoll(cfg.githubClientId!, d.code).catch(ghFail)
+    if (!token) return { pending: true }
+    devices.delete(handle)
+    return connectGithub(u.uid, token)
+  })
+
+  on('GET', '/v1/docs/:docId/github', async (ctx) => {
+    const { u, doc } = await onDoc(ctx, ctx.params.docId, 'view')
+    return ghView(doc, u!.uid)
+  })
+  on('POST', '/v1/docs/:docId/github/link', async (ctx) => {
+    const { u, doc } = await onDoc(ctx, ctx.params.docId, 'own')
+    const body = (await ctx.body()) ?? {}
+    const repo = repoName(String(body.repo ?? ''))
+    if (!repo) throw new HttpError(400, L('请填写仓库，例如 owner/name 或 https://github.com/owner/name'))
+    const dirRaw = String(body.dir ?? '').trim().replace(/^\/+|\/+$/g, '')
+    const dir = dirRaw ? normalizePath(dirRaw) : ''
+    if (dir === null) throw new HttpError(400, L('文件夹路径不对'))
+    const own = await store.getUserGithub(u!.uid)
+    if (!own) throw new HttpError(400, L('请先在头像菜单「我的连接」里连接 GitHub'))
+    const api = gh(unseal(own.secret))
+    const info = await api.repo(repo).catch(ghFail)
+    if (!info.can_push) throw new HttpError(403, L('你的 GitHub 账号对 {0} 没有写权限', repo))
+    const branch = String(body.branch ?? '').trim() || info.default_branch
+    if (!/^[A-Za-z0-9._\/-]{1,200}$/.test(branch) || branch.includes('..')) throw new HttpError(400, L('分支名不对'))
+    return withLock('gh:' + doc.id, async () => {
+      const link: GithubLink = { repo, branch, dir, by: u!.uid, sha: null, base: {}, synced_at: null, pushed_at: new Date().toISOString(), conflicts: [] }
+      await store.setDocumentGithub(doc.id, link)
+      log('github linked', { docId: doc.id, repo })
+      const pulled = await ghPull((await store.getDocument(doc.id))!, u!.uid).catch(ghFail)
+      return { pulled, ...(await ghView((await store.getDocument(doc.id))!, u!.uid)) }
+    })
+  })
+  on('POST', '/v1/docs/:docId/github/unlink', async (ctx) => {
+    const { u, doc } = await onDoc(ctx, ctx.params.docId, 'own')
+    await store.setDocumentGithub(doc.id, null)
+    return ghView((await store.getDocument(doc.id))!, u!.uid)
+  })
+  const linked = (doc: DocumentRow) => {
+    if (!doc.github) throw new HttpError(400, L('这个项目还没有连接 GitHub 仓库'))
+    return doc
+  }
+  on('POST', '/v1/docs/:docId/github/pull', async (ctx) => {
+    const { u, doc } = await onDoc(ctx, ctx.params.docId, 'edit')
+    return withLock('gh:' + doc.id, async () => {
+      const pulled = await ghPull(linked((await store.getDocument(doc.id))!), u!.uid).catch(ghFail)
+      return { pulled, ...(await ghView((await store.getDocument(doc.id))!, u!.uid)) }
+    })
+  })
+  on('POST', '/v1/docs/:docId/github/push', async (ctx) => {
+    const { u, doc } = await onDoc(ctx, ctx.params.docId, 'edit')
+    const body = (await ctx.body()) ?? {}
+    return withLock('gh:' + doc.id, async () => {
+      const pushed = await ghPush(linked((await store.getDocument(doc.id))!), u!, String(body.message ?? ''), ctx.lang).catch(ghFail)
+      return { pushed, ...(await ghView((await store.getDocument(doc.id))!, u!.uid)) }
+    })
+  })
+  /** Settle a conflicted file: keep what is here, or take GitHub's version. */
+  on('POST', '/v1/docs/:docId/github/resolve', async (ctx) => {
+    const { u, doc } = await onDoc(ctx, ctx.params.docId, 'edit')
+    const body = (await ctx.body()) ?? {}
+    const p = String(body.path ?? '')
+    return withLock('gh:' + doc.id, async () => {
+      const d = linked((await store.getDocument(doc.id))!)
+      const link = d.github!
+      if (!link.conflicts.some((c) => c.path === p)) throw new HttpError(404, L('这个文件没有冲突'))
+      if (body.take === 'theirs' && link.base[p]) {
+        const acct = await ghAccount(u!.uid, link)
+        if (!acct) throw new HttpError(400, L('请先在头像菜单「我的连接」里连接 GitHub'))
+        const bytes = await acct.api.blob(link.repo, link.base[p]).catch(ghFail)
+        const text = asText(bytes)
+        const room = (await readyRoom(d.id)).room
+        const put = text === null ? await blobs.put(bytes) : null
+        const sess = await newSession(d.id, 'system', u!.uid, null, 'gh:take:' + link.sha)
+        try {
+          room.applyAs(sess, (y) => {
+            const e = fileByPath(y, p)
+            if (e?.text && text !== null) applyEditsToYText(e.text, lineEdits(e.text.toString(), text))
+            else if (e && put) e.map.set('blob', { ...put, mime: mimeOf(p) })
+            else if (!e) text !== null ? createTextFile(y, p, text) : createBlobFile(y, p, { ...put!, mime: mimeOf(p) })
+          })
+          await room.flush()
+        } finally {
+          await revoke(room, [sess.id])
+        }
+      }
+      await store.setDocumentGithub(d.id, { ...link, conflicts: link.conflicts.filter((c) => c.path !== p) })
+      return ghView((await store.getDocument(d.id))!, u!.uid)
+    })
+  })
+
+  /** A new project from a GitHub repository (or one folder of it), linked to it. */
+  on('POST', '/v1/projects/github', async (ctx) => {
+    const u = await user(ctx)
+    const body = (await ctx.body()) ?? {}
+    const repo = repoName(String(body.repo ?? ''))
+    if (!repo) throw new HttpError(400, L('请填写仓库，例如 owner/name 或 https://github.com/owner/name'))
+    const dirRaw = String(body.dir ?? '').trim().replace(/^\/+|\/+$/g, '')
+    const dir = dirRaw ? normalizePath(dirRaw) : ''
+    if (dir === null) throw new HttpError(400, L('文件夹路径不对'))
+    const own = await store.getUserGithub(u.uid)
+    if (!own) throw new HttpError(400, L('请先在头像菜单「我的连接」里连接 GitHub'))
+    const api = gh(unseal(own.secret))
+    const info = await api.repo(repo).catch(ghFail)
+    const branch = String(body.branch ?? '').trim() || info.default_branch
+    const head = await api.head(repo, branch).catch(ghFail)
+    if (!head) throw new HttpError(400, L('这个分支还没有任何提交'))
+    const link: GithubLink = { repo, branch, dir, by: u.uid, sha: head.sha, base: {}, synced_at: new Date().toISOString(), pushed_at: new Date().toISOString(), conflicts: [] }
+    const remote = await remoteFiles(api, link, head.tree).catch(ghFail)
+    if (!remote.size) throw new HttpError(400, L('这个仓库（文件夹）里没有文件'))
+    const files: ProjectFiles = { texts: [], blobs: [], main: null, compiler: 'pdflatex', warnings: [] }
+    let total = 0
+    for (const [p, r] of remote) {
+      total += r.size
+      if (total > 300 * 1024 * 1024) throw new HttpError(413, L('仓库超过 300 MB'))
+      const bytes = await api.blob(repo, r.sha).catch(ghFail)
+      const text = isTextPath(p) ? asText(bytes) : null
+      if (text !== null) files.texts.push({ path: p, text })
+      else files.blobs.push({ path: p, bytes })
+      link.base[p] = r.sha
+    }
+    const main = pickMain(files.texts)
+    files.main = main?.path ?? null
+    if (main) files.compiler = guessCompiler(main.text)
+    const title = cleanName(String(body.title ?? '')) || repo.split('/')[1]
+    const project = await store.createProject({ id: rid('p'), title, owner_id: u.uid })
+    await store.addMember({ project_id: project.id, user_id: u.uid, role: 'owner', added_by: u.uid })
+    const document = await createWorkspace(project, files, u.uid, null, title)
+    await store.setDocumentGithub(document.id, link)
+    log('github import', { docId: document.id, repo, files: remote.size })
+    return { project: await store.getProject(project.id), document }
+  })
 
   on('POST', '/v1/me/face', async (ctx) => {
     const u = await user(ctx)
@@ -1592,15 +2351,18 @@ export function createApp(store: Store, cfg: AppConfig) {
         }
       } else if (intent.kind === 'sign') {
         reply = await say(L('签字和盖章不能由 agent 代办：必须由本人在“签署”里刷脸确认后亲自签。我做的每一处修改也都记在指派我的人名下。'))
-      } else if (models && !asksForHelp(text)) {
-        const t = await createModelTask(doc, u, 'edit', { instruction: text, mode, lang: ctx.lang, scope: scopeOf(room, body.scope), issue: issueOf(body.issue) }, text, await pickOf(body))
-        if (!t) reply = await say(L('这台服务器上现在没有可用的模型（Claude Code、Codex 或 Ollama），我只能查找替换。管理员在服务器上登录其中一个之后就能用。'))
+      } else if (!asksForHelp(text)) {
+        const t = await createModelTask(doc, u, 'edit', { instruction: text, mode, lang: ctx.lang, scope: scopeOf(room, body.scope), issue: issueOf(body.issue) }, text, pickOf(body))
+        if (!t) reply = await say(L('还没有可用的模型：在头像菜单「我的连接」里加一把自己的 key，或者在你的电脑上启动 agent。在那之前我只能查找替换，例如“方法 → 分析框架”。'))
         else {
           const how = mode === 'review' ? L('改动会先作为提议标在源稿里，等你逐处审阅。') : L('改动会直接写进源稿，你可以随时停止或撤回。')
-          const where = t.params.vendor ? L('相关的文字会发给 {0}。', String(t.params.vendor)) : L('模型在这台服务器上运行，文字不出服务器。')
+          const local = t.params.where === 'local'
+          const where = t.params.vendor
+            ? local ? L('相关的文字会从你的电脑发给 {0}。', String(t.params.vendor)) : L('相关的文字会发给 {0}。', String(t.params.vendor))
+            : local ? L('模型在你自己的电脑上运行。') : L('模型在这台服务器上运行，文字不出服务器。')
           reply = await say(L('好的，我请 {0} 来做。{1}{2}', modelLabel(t), how, where), t.id)
         }
-      } else if (models) {
+      } else if (await defaultChoice(doc, u)) {
         reply = await say(
           L('你可以直接用自己的话让我改，比如：\n· 把摘要压缩到 150 词\n· 修复日志里的这条警告\n· 方法 → 分析框架（查找替换）\n先选中一段文字，就只改那一段。输入框上方的开关决定改动先给你审阅，还是直接写进源稿。随时可以说“停止”或“撤回”。'),
         )
@@ -1690,7 +2452,7 @@ export function createApp(store: Store, cfg: AppConfig) {
     const u = (await onDoc(ctx, p.doc_id, 'edit')).u!
     const body = (await ctx.body()) ?? {}
     const comment = String(body.comment ?? '').trim().slice(0, 2000) || null
-    return rejectProposal(u, p.id, comment, ctx.lang, comment ? await pickOf(body) : null)
+    return rejectProposal(u, p.id, comment, ctx.lang, comment ? pickOf(body) : null)
   })
 
   /** Accept or reject several at once: a sentence, a task, everything. */
@@ -1718,9 +2480,15 @@ export function createApp(store: Store, cfg: AppConfig) {
     return { results, done: results.filter((r) => r.ok).length, failed: results.filter((r) => !r.ok).length }
   })
 
-  /** The model sources this server has, and the one this document uses. */
+  /** The model sources this server has, this person's own (their computer, their keys), and the one this document uses. */
   on('GET', '/v1/docs/:docId/agent', async (ctx) => {
-    const { doc, role } = await onDoc(ctx, ctx.params.docId, 'view')
+    const { doc, role, u } = await onDoc(ctx, ctx.params.docId, 'view')
+    const tok = await store.agentTokenOf(u!.uid)
+    const keys = await store.listUserKeys(u!.uid)
+    const mine = {
+      local: tok ? { online: localOnline(tok), host: tok.host, last_seen_at: tok.last_seen_at, sources: tok.sources } : null,
+      keys: keys.map((k) => ({ id: k.id, provider: k.provider, name: PROVIDERS[k.provider].name + (k.label ? ' · ' + k.label : ''), vendor: keyVendor(k), last4: k.last4, models: k.models })),
+    }
     const list = models ? await models.list(ctx.query.get('fresh') === '1') : []
     const cur = models ? await models.resolve(doc.agent_model ?? null).catch(() => null) : null
     return {
@@ -1729,12 +2497,13 @@ export function createApp(store: Store, cfg: AppConfig) {
       effort: doc.agent_effort ?? '',
       current: cur ? { source: cur.source.id, name: cur.source.name, vendor: cur.source.vendor, model: cur.model } : null,
       can_change: role === 'owner',
+      mine,
     }
   })
 
   // ---- worker
   on('POST', '/v1/tasks/:taskId/proposals', async (ctx) => {
-    worker(ctx)
+    await agentTask(ctx, ctx.params.taskId)
     const body = (await ctx.body()) ?? {}
     return onTask(ctx.params.taskId, async () => {
       const t = await taskOr404(ctx.params.taskId)
@@ -1748,8 +2517,7 @@ export function createApp(store: Store, cfg: AppConfig) {
 
   /** The agent's own words in the project chat (a model's reply, in the language it was asked in). */
   on('POST', '/v1/tasks/:taskId/say', async (ctx) => {
-    worker(ctx)
-    const t = await taskOr404(ctx.params.taskId)
+    const { t } = await agentTask(ctx, ctx.params.taskId)
     const body = (await ctx.body()) ?? {}
     const text = String(body.text ?? '').trim().slice(0, 6000)
     if (!text) throw new HttpError(400, L('消息需要 1 到 2000 个字符'))
@@ -1757,12 +2525,47 @@ export function createApp(store: Store, cfg: AppConfig) {
   })
 
   on('POST', '/v1/worker/claim', async (ctx) => {
-    worker(ctx)
-    return { task: await store.claimTask() }
+    const a = await agentOf(ctx)
+    if (!a.global) await store.seenAgentToken(a.tokenId, {})
+    return { task: await store.claimTask(a.global ? { local: false } : { local: true, userId: a.uid }) }
+  })
+
+  /** A person's agent checks in: which computer, and which models it has there. */
+  on('POST', '/v1/agent/heartbeat', async (ctx) => {
+    const a = await agentOf(ctx)
+    if (a.global) throw new HttpError(400, 'the server worker does not check in')
+    const body = (await ctx.body()) ?? {}
+    const sources = (Array.isArray(body.sources) ? body.sources : []).slice(0, 10).map((s: any) => ({
+      id: String(s?.id ?? '').slice(0, 40),
+      kind: s?.kind === 'local' ? 'local' : 'agent',
+      name: String(s?.name ?? '').slice(0, 60),
+      vendor: String(s?.vendor ?? '').slice(0, 60),
+      available: !!s?.available,
+      detail: String(s?.detail ?? '').slice(0, 200),
+      efforts: (Array.isArray(s?.efforts) ? s.efforts : []).map(String).slice(0, 10),
+      models: (Array.isArray(s?.models) ? s.models : []).slice(0, 40).map((m: any) => ({
+        id: String(m?.id ?? '').slice(0, 120),
+        name: String(m?.name ?? '').slice(0, 80),
+        ...(Array.isArray(m?.efforts) ? { efforts: m.efforts.map(String).slice(0, 10) } : {}),
+        ...(typeof m?.available === 'boolean' ? { available: m.available } : {}),
+        ...(m?.detail ? { detail: String(m.detail).slice(0, 200) } : {}),
+      })),
+    }))
+    await store.seenAgentToken(a.tokenId, { host: String(body.host ?? '').slice(0, 80) || null, sources })
+    return { ok: true }
+  })
+
+  /** The key for a task that uses a person's own key: only to the server's worker, only while it runs. */
+  on('GET', '/v1/tasks/:taskId/credential', async (ctx) => {
+    const { a, t } = await agentTask(ctx, ctx.params.taskId)
+    if (!a.global || t.params.source !== 'key' || t.status !== 'running') throw new HttpError(403, 'no credential for this task')
+    const k = await store.getUserKey(String(t.params.key_id ?? ''))
+    if (!k || k.user_id !== t.created_by) throw new HttpError(404, L('这把 key 已经删除了'))
+    return { provider: k.provider, apiKey: unseal(k.secret), baseUrl: k.base_url }
   })
 
   on('POST', '/v1/tasks/:taskId/ops', async (ctx) => {
-    worker(ctx)
+    await agentTask(ctx, ctx.params.taskId)
     const body = (await ctx.body()) ?? {}
     const opId = String(body.op_id ?? '')
     if (!opId) throw new HttpError(400, 'op_id required')
@@ -1779,8 +2582,7 @@ export function createApp(store: Store, cfg: AppConfig) {
   })
 
   on('POST', '/v1/tasks/:taskId/ops/:opId/commit', async (ctx) => {
-    worker(ctx)
-    const t = await taskOr404(ctx.params.taskId)
+    const { t } = await agentTask(ctx, ctx.params.taskId)
     const body = (await ctx.body()) ?? {}
     const sid = String(body.session_id ?? '')
     const s = await store.getSession(sid)
@@ -1817,8 +2619,7 @@ export function createApp(store: Store, cfg: AppConfig) {
   })
 
   on('POST', '/v1/tasks/:taskId/progress', async (ctx) => {
-    worker(ctx)
-    const t = await taskOr404(ctx.params.taskId)
+    const { t } = await agentTask(ctx, ctx.params.taskId)
     const body = (await ctx.body()) ?? {}
     const patch: Parameters<Store['updateTask']>[1] = {}
     if (body.progress) patch.progress = body.progress

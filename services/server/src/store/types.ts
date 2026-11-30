@@ -84,6 +84,8 @@ export interface DocumentRow {
   /** the agent's model for this document (`source` or `source:model`) and its reasoning effort; null: the server's default */
   agent_model?: string | null
   agent_effort?: string | null
+  /** the GitHub repository this project syncs with */
+  github?: GithubLink | null
   created_at: string
   updated_at: string
 }
@@ -244,6 +246,62 @@ export interface Proposal {
 
 export type NewProposal = Omit<Proposal, 'status' | 'comment' | 'decided_by' | 'decided_by_name' | 'decided_at' | 'op_id' | 'created_at'>
 
+/** A person's own API key for the agent. `secret` is encrypted (AES-256-GCM) and never leaves the server except to the agent worker. */
+export interface UserKey {
+  id: string
+  user_id: string
+  provider: 'anthropic' | 'openai' | 'openrouter' | 'compatible'
+  label: string
+  base_url: string | null
+  secret: string
+  last4: string
+  /** the models the key could use when it was checked */
+  models: Array<{ id: string; name: string; efforts?: string[] }>
+  created_at: string
+}
+export type UserKeyView = Omit<UserKey, 'secret'>
+
+/** A project linked to a GitHub repository: a branch, and optionally a folder in it. */
+export interface GithubLink {
+  repo: string
+  branch: string
+  /** the folder in the repository that holds the project ('' for the top) */
+  dir: string
+  /** who linked it: their GitHub token is used when the person syncing has none */
+  by: string
+  /** the commit last synced, and each project file's git blob hash at that commit */
+  sha: string | null
+  base: Record<string, string>
+  synced_at: string | null
+  /** the last push (or the link): the commit message credits who wrote here since */
+  pushed_at?: string | null
+  /** files where both sides changed the same lines at the last pull; InkTrace's lines were kept */
+  conflicts: Array<{ path: string; lines: number[] }>
+}
+
+/** A person's GitHub token (sealed) and who it belongs to. */
+export interface UserGithub {
+  user_id: string
+  secret: string
+  login: string
+  gh_id: number
+  name: string | null
+  created_at: string
+}
+
+/** A person's agent running on their own computer: it signs in with this token (only its hash is stored). */
+export interface AgentToken {
+  id: string
+  user_id: string
+  token_hash: string
+  host: string | null
+  /** the models that computer reported, the last time it checked in */
+  sources: unknown[]
+  created_at: string
+  last_seen_at: string | null
+  revoked_at: string | null
+}
+
 export interface StoredReceipt extends Receipt {
   reverted_at?: string | null
 }
@@ -291,6 +349,10 @@ export interface Store {
   listDocuments(projectId: string): Promise<DocumentRow[]>
   setDocumentState(id: string, state: DocState): Promise<void>
   setDocumentAgent(id: string, model: string | null, effort: string | null): Promise<void>
+  setDocumentGithub(id: string, link: GithubLink | null): Promise<void>
+  setUserGithub(g: Omit<UserGithub, 'created_at'>): Promise<void>
+  getUserGithub(userId: string): Promise<UserGithub | null>
+  deleteUserGithub(userId: string): Promise<void>
 
   createSession(s: Omit<SessionRow, 'created_at' | 'revoked_at'>): Promise<SessionRow>
   getSession(id: string): Promise<SessionRow | null>
@@ -310,8 +372,7 @@ export interface Store {
   createTask(t: Pick<Task, 'id' | 'doc_id' | 'kind' | 'title' | 'params' | 'status' | 'epoch' | 'created_by'>): Promise<Task>
   getTask(id: string): Promise<Task | null>
   listTasks(docId: string): Promise<Task[]>
-  /** Oldest queued task whose document has no running task; marks it running. */
-  claimTask(): Promise<Task | null>
+  /** Oldest queued task whose document has no running task; marks it running. `local`: tasks for a person's own computer (`userId`: theirs) or, false, for the server's worker. */
   updateTask(id: string, patch: Partial<Pick<Task, 'status' | 'epoch' | 'progress' | 'report' | 'revert_report' | 'reverted_at'>>): Promise<Task | null>
 
   getReceipt(opId: string): Promise<StoredReceipt | null>
@@ -322,6 +383,21 @@ export interface Store {
   /** Project conversation with the agent, oldest first (the last `limit`). */
   addChat(m: Pick<ChatMessage, 'id' | 'doc_id' | 'role' | 'user_id' | 'text' | 'task_id'> & { i18n?: Msg | null }): Promise<ChatMessage>
   listChat(docId: string, limit?: number): Promise<ChatMessage[]>
+
+  addUserKey(k: Omit<UserKey, 'created_at'>): Promise<UserKeyView>
+  listUserKeys(userId: string): Promise<UserKeyView[]>
+  getUserKey(id: string): Promise<UserKey | null>
+  setUserKeyModels(id: string, models: UserKey['models']): Promise<void>
+  deleteUserKey(userId: string, id: string): Promise<void>
+
+  /** a new token revokes the person's earlier ones */
+  createAgentToken(t: { id: string; user_id: string; token_hash: string }): Promise<AgentToken>
+  findAgentToken(tokenHash: string): Promise<AgentToken | null>
+  /** the person's live token, if any */
+  agentTokenOf(userId: string): Promise<AgentToken | null>
+  seenAgentToken(id: string, p: { host?: string | null; sources?: unknown[] }): Promise<void>
+  revokeAgentTokens(userId: string): Promise<void>
+  claimTask(filter?: { local?: boolean; userId?: string }): Promise<Task | null>
 
   addProposals(rows: NewProposal[]): Promise<Proposal[]>
   getProposal(id: string): Promise<Proposal | null>

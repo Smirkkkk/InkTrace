@@ -16,7 +16,7 @@
  * \input{} or \begin{} is never touched.
  */
 import * as Y from 'yjs'
-import { fileById, paragraphRange, protectedMask, type Receipt } from '@inktrace/document-core'
+import { createTextFile, fileById, fileByPath, paragraphRange, protectedMask, type Receipt } from '@inktrace/document-core'
 
 export interface WorkerTask {
   id: string
@@ -66,17 +66,23 @@ export interface WorkerApi {
   say(taskId: string, text: string): Promise<void>
   /** a proposal and where it is now */
   proposal(id: string): Promise<any>
+  /** the person's own key for a task that uses one (the server's worker only) */
+  credential(taskId: string): Promise<{ provider: 'anthropic' | 'openai' | 'openrouter' | 'compatible'; apiKey: string; baseUrl: string | null }>
   files(docId: string): Promise<WorkerFile[]>
   activity(docId: string): Promise<Activity>
   opSession(taskId: string, opId: string, epoch: number): Promise<Creds | { denied: string } | { receipt: Receipt }>
   commit(taskId: string, opId: string, body: Record<string, unknown>): Promise<Receipt>
   progress(taskId: string, body: { status?: string; progress?: Record<string, unknown>; report?: Record<string, unknown> }): Promise<{ status: string }>
+  /** build a figure (figures/<name>/plot.py), with unsaved texts over its files; `save` puts the PDF in the project */
+  figure(docId: string, name: string, texts: Record<string, string>, save?: boolean): Promise<{ ok: boolean; log: string; line: number | null }>
 }
 
 export interface DocSession {
   text(fileId: string): string | null
   /** Replace [start, end) if it still reads `expected`. */
   replace(fileId: string, start: number, end: number, expected: string, text: string): { ok: boolean; code?: string }
+  /** Create a text file, unless there is a file at that path already. */
+  create(path: string, text: string): { ok: boolean; fileId?: string; code?: string }
   close(): Promise<void>
 }
 
@@ -216,11 +222,13 @@ export function httpApi(serverUrl: string, token: string): WorkerApi {
     propose: async (taskId, epoch, edits, revises) => call(`/v1/tasks/${taskId}/proposals`, { task_epoch: epoch, edits, revises: revises ?? null }),
     say: async (taskId, text) => void (await call(`/v1/tasks/${taskId}/say`, { text })),
     proposal: async (id) => (await call(`/v1/proposals/${encodeURIComponent(id)}`)).proposal,
+    credential: async (taskId) => call(`/v1/tasks/${taskId}/credential`),
     files: async (docId) => (await call(`/v1/docs/${docId}/files?content=1`)).files,
     activity: async (docId) => (await call(`/v1/docs/${docId}/activity`)).files,
     opSession: async (taskId, opId, epoch) => call(`/v1/tasks/${taskId}/ops`, { op_id: opId, task_epoch: epoch }),
     commit: async (taskId, opId, body) => (await call(`/v1/tasks/${taskId}/ops/${encodeURIComponent(opId)}/commit`, body)).receipt,
     progress: async (taskId, body) => (await call(`/v1/tasks/${taskId}/progress`, body)).task,
+    figure: async (docId, name, texts, save) => call(`/v1/docs/${docId}/figures/${encodeURIComponent(name)}/build`, { texts, preview: false, save: !!save }),
   }
 }
 
@@ -276,6 +284,13 @@ export function yjsRuntime(wsUrl: string, opts: { syncTimeoutMs?: number } = {})
             if (text) t.insert(start, text)
           })
           return { ok: true }
+        },
+        create(path, text) {
+          if (closedWith) return { ok: false, code: 'session_closed' }
+          if (fileByPath(doc, path)) return { ok: false, code: 'exists' }
+          let fileId = ''
+          doc.transact(() => (fileId = createTextFile(doc, path, text)))
+          return { ok: true, fileId }
         },
         async close() {
           // let the update leave the socket before closing it

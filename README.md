@@ -19,7 +19,9 @@ You can stop the agent at any moment and take back one of its tasks, or a single
 ## What you can do
 
 - **Write together.** LaTeX source with live cursors, compile to PDF in the browser, upload a `.zip` or `.tex`, or import Word and export back to Word.
-- **Hand work to the agent, and review every change.** Ask in your own words ("shorten the abstract to 150 words"), select a passage first, or hand it a warning from the log. It uses the model your server has: a signed-in Claude Code or Codex, or a local Ollama model. In **Review** mode each change waits, word by word, until someone accepts it, rejects it, or rejects it with a comment for the agent to try again. In **Edit directly** mode it writes straight in. Either way you can stop it, or revert a task or one change.
+- **Hand work to the agent, and review every change.** Ask in your own words ("shorten the abstract to 150 words"), select a passage first, or hand it a warning from the log. The model is your own: the Claude Code, Codex or Ollama on your computer, or your API key (Anthropic, OpenAI, OpenRouter, any OpenAI-compatible service). In **Review** mode each change waits, word by word, until someone accepts it, rejects it, or rejects it with a comment for the agent to try again. In **Edit directly** mode it writes straight in. Either way you can stop it, or revert a task or one change.
+- **Make figures from data.** A figure is its data as JSON plus the Python (matplotlib) that draws it, built to PDF on the server. Edit the table like a spreadsheet, drag a point or the legend, double-click a label to retype it; the preview is the real output. The agent can build a whole figure from numbers you give it, and checks that it builds.
+- **Sync with GitHub.** Link a project to a repository (or one folder of it), pull commits in, push your changes as one commit. Everyone in the project syncs, like collaborators on the repository.
 - **See who wrote what.** Text is colored by author in the source and on the PDF; hover a passage in the PDF to see who wrote it and in which task.
 - **Sign contracts and bids.** Signature, seal and date blanks are found automatically. Draw, type or upload a signature. Each signature, seal or undo needs the signer's face, and the signing record is hash-chained.
 - **Share and manage projects.** Invite people with a link or by username, as owner, editor, signer or viewer. Deleted projects go to a Trash you can restore from.
@@ -39,11 +41,12 @@ npm start                 # database, server and agent worker
 
 Open <http://localhost:8787>, create an account, then **New project → Sample project**. In the chat under the editor, click **method → analytical framework** and watch the agent work; then click **Revert**.
 
-Two optional steps:
+Optional steps:
 
 ```bash
 scripts/setup-tex.sh /path/to/texlive     # language packs and fonts for every script
 scripts/setup-face.sh /path/to/face       # face check for signing (OpenCV + two small models)
+scripts/setup-figures.sh /path/to/figures # figures from data and code (matplotlib)
 ```
 
 [Self-hosting](docs/self-hosting.md) covers configuration, running on a server, and keeping data safe.

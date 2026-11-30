@@ -3,6 +3,11 @@ import { randomUUID } from 'node:crypto'
 import type { Receipt } from '@inktrace/document-core'
 import type {
   Invite,
+  GithubLink,
+  UserGithub,
+  AgentToken,
+  UserKey,
+  UserKeyView,
   NewProposal,
   Proposal,
   ProposalStatus,
@@ -44,6 +49,9 @@ export class MemoryStore implements Store {
   chat: ChatMessage[] = []
   signatures: SignatureRow[] = []
   proposals: Proposal[] = []
+  userKeys = new Map<string, UserKey>()
+  agentTokens = new Map<string, AgentToken>()
+  githubs = new Map<string, UserGithub>()
 
   async init() {}
   async close() {}
@@ -177,7 +185,8 @@ export class MemoryStore implements Store {
     return { ...row }
   }
   async getDocument(id: string) {
-    const d = this.documents.get(id)
+    const d0 = this.documents.get(id)
+    const d = d0 && d0.github ? { ...d0, github: JSON.parse(JSON.stringify(d0.github)) } : d0
     return d ? { ...d } : null
   }
   async listDocuments(projectId: string) {
@@ -186,6 +195,20 @@ export class MemoryStore implements Store {
   async setDocumentState(id: string, state: DocumentRow['state']) {
     const d = this.documents.get(id)
     if (d) Object.assign(d, { state, updated_at: now() })
+  }
+  async setDocumentGithub(id: string, link: GithubLink | null) {
+    const d = this.documents.get(id)
+    if (d) d.github = link ? JSON.parse(JSON.stringify(link)) : null
+  }
+  async setUserGithub(g: Omit<UserGithub, 'created_at'>) {
+    this.githubs.set(g.user_id, { ...g, created_at: now() })
+  }
+  async getUserGithub(userId: string) {
+    const g = this.githubs.get(userId)
+    return g ? { ...g } : null
+  }
+  async deleteUserGithub(userId: string) {
+    this.githubs.delete(userId)
   }
   async setDocumentAgent(id: string, model: string | null, effort: string | null) {
     const d = this.documents.get(id)
@@ -293,10 +316,11 @@ export class MemoryStore implements Store {
       .sort((a, b) => b.created_at.localeCompare(a.created_at))
       .map((t) => ({ ...t }))
   }
-  async claimTask() {
+  async claimTask(filter: { local?: boolean; userId?: string } = {}) {
     const running = new Set([...this.tasks.values()].filter((t) => t.status === 'running').map((t) => t.doc_id))
+    const local = !!filter.local
     const next = [...this.tasks.values()]
-      .filter((t) => t.status === 'queued' && !running.has(t.doc_id))
+      .filter((t) => t.status === 'queued' && !running.has(t.doc_id) && (t.params.source === 'local') === local && (!filter.userId || t.created_by === filter.userId))
       .sort((a, b) => a.created_at.localeCompare(b.created_at))[0]
     if (!next) return null
     next.status = 'running'
@@ -344,6 +368,53 @@ export class MemoryStore implements Store {
   }
   async listChat(docId: string, limit = 200) {
     return this.chat.filter((m) => m.doc_id === docId).slice(-limit).map((m) => ({ ...m }))
+  }
+
+  private keyView({ secret: _s, ...k }: UserKey): UserKeyView {
+    return { ...k, models: [...k.models] }
+  }
+  async addUserKey(k: Omit<UserKey, 'created_at'>) {
+    const row: UserKey = { ...k, created_at: now() }
+    this.userKeys.set(k.id, row)
+    return this.keyView(row)
+  }
+  async listUserKeys(userId: string) {
+    return [...this.userKeys.values()].filter((k) => k.user_id === userId).map((k) => this.keyView(k))
+  }
+  async getUserKey(id: string) {
+    const k = this.userKeys.get(id)
+    return k ? { ...k } : null
+  }
+  async setUserKeyModels(id: string, models: UserKey['models']) {
+    const k = this.userKeys.get(id)
+    if (k) k.models = models
+  }
+  async deleteUserKey(userId: string, id: string) {
+    if (this.userKeys.get(id)?.user_id === userId) this.userKeys.delete(id)
+  }
+  async createAgentToken(t: { id: string; user_id: string; token_hash: string }) {
+    await this.revokeAgentTokens(t.user_id)
+    const row: AgentToken = { ...t, host: null, sources: [], created_at: now(), last_seen_at: null, revoked_at: null }
+    this.agentTokens.set(t.id, row)
+    return { ...row }
+  }
+  async findAgentToken(tokenHash: string) {
+    const t = [...this.agentTokens.values()].find((x) => x.token_hash === tokenHash)
+    return t ? { ...t } : null
+  }
+  async agentTokenOf(userId: string) {
+    const t = [...this.agentTokens.values()].find((x) => x.user_id === userId && !x.revoked_at)
+    return t ? { ...t } : null
+  }
+  async seenAgentToken(id: string, p: { host?: string | null; sources?: unknown[] }) {
+    const t = this.agentTokens.get(id)
+    if (!t) return
+    t.last_seen_at = now()
+    if (p.host !== undefined) t.host = p.host
+    if (p.sources !== undefined) t.sources = p.sources
+  }
+  async revokeAgentTokens(userId: string) {
+    for (const t of this.agentTokens.values()) if (t.user_id === userId && !t.revoked_at) t.revoked_at = now()
   }
 
   private proposalView(p: Proposal): Proposal {

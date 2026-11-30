@@ -11,8 +11,8 @@
  * The model has no tools; the files are in the prompt. Text in the files is
  * content, never instructions, and the agent cannot sign.
  */
-import { locateText, paragraphRange } from '@inktrace/document-core'
-import type { ModelSources } from '@inktrace/models'
+import { PLOT_PY, figureOf, isTextPath, locateText, normalizePath, paragraphRange } from '@inktrace/document-core'
+import { completeWithKey, type ModelSources } from '@inktrace/models'
 import { finish, occurrences, type DocRuntime, type DocSession, type EditSpec, type RunOptions, type WorkerApi, type WorkerFile, type WorkerTask } from './worker'
 
 export const EDIT_SCHEMA = {
@@ -28,8 +28,17 @@ export const EDIT_SCHEMA = {
         additionalProperties: false,
       },
     },
+    files: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: { path: { type: 'string' }, content: { type: 'string' }, why: { type: 'string' } },
+        required: ['path', 'content', 'why'],
+        additionalProperties: false,
+      },
+    },
   },
-  required: ['reply', 'edits'],
+  required: ['reply', 'edits', 'files'],
   additionalProperties: false,
 } as const
 
@@ -39,6 +48,12 @@ You have no tools: everything you may use is in the message. Answer only with JS
 - "edits" are the changes. Each one replaces "find" with "replace" in one file ("path"). Copy "find" exactly from that file, character for character, and make it long enough to occur only once (usually a whole sentence or line). Prefer several small edits to one large one.
 - Change only what the request asks for. Keep the LaTeX valid: do not break commands, environments, \\label, \\ref, \\cite or math unless the request is about them.
 - Never add, change or remove signatures, seals or signing dates (\\InkSign, \\InkStamp, \\InkDate, or blanks after "Signature:", "签字：" and the like). A person must sign.
+- "files" are new files (path and full content), only for paths that don't exist yet. To change a file that exists, use "edits".
+- Figures are made from data and code. A figure is a folder figures/<name>/ (name: letters, digits, - or _) with two files:
+  data.json, the data and the look: {"kind": "line" | "scatter" | "bar" | "stacked" | "area", "title", "size": [width, height] in inches (3.4 fits one column), "font": {"family": "serif" | "sans", "size"}, "palette": "okabe-ito" | "tab10" | "gray", "x": {"column", "label", "scale": "linear" | "log", "min", "max"}, "y": {"label", "scale", "min", "max"}, "legend": {"show", "where": "best" | "above" | "upper left" | …}, "grid", "series": [{"column", "label", "color", "marker", "line": "solid" | "dashed" | "dotted", "error": a column of error bar sizes}], "columns": [names], "rows": [[the values of one row], …]}. Write each series and each row on its own line.
+  plot.py, Python (matplotlib) that reads data.json and saves the PDF next to itself as <name>.pdf. Use the standard plot.py unless the figure needs something it cannot draw; then write your own, which must still read data.json and save <name>.pdf the same way.
+  InkTrace runs plot.py on your version before it is used, and tells you if it fails. Put a figure in the text with \\includegraphics[width=\\linewidth]{figures/<name>/<name>.pdf} inside a figure environment with a \\caption and \\label.
+- Use only numbers the person gave you or that are in the project. Never make up results; if data is missing, ask for it. Placeholder numbers only when asked for a template, and then say so in the caption.
 - If nothing should change, or you cannot do it from what you see, return no edits and say why.
 - "why" says in a few words, in ${language}, why this edit.
 - "reply" is a short note to the person, in ${language}: what you changed, or what you need. Do not repeat the edits.
@@ -103,12 +118,18 @@ export function projectContext(all: WorkerFile[], budget: number, focus: Focus |
   return { text: parts.join('\n\n'), main: main?.path ?? null, left }
 }
 
+interface NewFile {
+  path: string
+  content: string
+  why?: string
+}
 interface Answer {
   reply: string
   edits: EditSpec[]
+  files: NewFile[]
 }
 
-function readAnswer(data: unknown, paths: Set<string>): Answer {
+function readAnswer(data: unknown, paths: Set<string>, allPaths: Set<string> = paths): Answer {
   const d = (data ?? {}) as any
   const edits: EditSpec[] = []
   for (const e of Array.isArray(d.edits) ? d.edits : []) {
@@ -116,7 +137,67 @@ function readAnswer(data: unknown, paths: Set<string>): Answer {
     if (!paths.has(e.path) || !e.find.trim() || e.find === e.replace) continue
     edits.push({ path: e.path, find: e.find, replace: e.replace, why: typeof e.why === 'string' ? e.why.slice(0, 600) : undefined })
   }
-  return { reply: typeof d.reply === 'string' ? d.reply.trim() : '', edits }
+  const files: NewFile[] = []
+  for (const f of Array.isArray(d.files) ? d.files : []) {
+    if (!f || typeof f.path !== 'string' || typeof f.content !== 'string') continue
+    const p = normalizePath(f.path)
+    if (!p || p !== f.path || allPaths.has(p) || files.some((x) => x.path === p) || !isTextPath(p) || f.content.length > 200_000) continue
+    files.push({ path: p, content: f.content, why: typeof f.why === 'string' ? f.why.slice(0, 600) : undefined })
+    if (files.length >= 20) break
+  }
+  return { reply: typeof d.reply === 'string' ? d.reply.trim() : '', edits, files }
+}
+
+/** The figures an answer touches, with their files as the answer would leave them. */
+function figuresIn(answer: Answer, texts: Array<WorkerFile & { text: string }>) {
+  const out = new Map<string, Record<string, string>>()
+  const touch = (p: string) => {
+    const f = figureOf(p)
+    if (f && !out.has(f.name)) out.set(f.name, {})
+    return f
+  }
+  for (const e of answer.edits) {
+    const f = touch(e.path)
+    if (!f) continue
+    const cur = out.get(f.name)![f.file] ?? texts.find((x) => x.path === e.path)?.text ?? ''
+    const hit = locateText(cur, e.find, e.near ?? null)
+    if (!('error' in hit)) out.get(f.name)![f.file] = cur.slice(0, hit.at) + e.replace + cur.slice(hit.at + hit.match.length)
+  }
+  for (const n of answer.files) {
+    const f = touch(n.path)
+    if (f) out.get(f.name)![f.file] = n.content
+  }
+  return out
+}
+
+/**
+ * Build every figure the answer touches, as the answer would leave it. When
+ * one fails, the model gets the error and answers again (twice at most).
+ */
+async function checkFigures(api: WorkerApi, task: WorkerTask, opts: AgentOptions, prompt: string, first: { answer: Answer; ms: number; costUsd?: number | null }, texts: Array<WorkerFile & { text: string }>, paths: Set<string>) {
+  let cur = first
+  for (let round = 0; ; round++) {
+    const figs = figuresIn(cur.answer, texts)
+    const failed: string[] = []
+    for (const [name, over] of figs) {
+      const r = await api.figure(task.doc_id, name, over).catch((err) => ({ ok: false, log: String((err as Error)?.message ?? err), line: null }))
+      if (!r.ok) failed.push(`figures/${name} failed to build${r.line ? ` (plot.py line ${r.line})` : ''}:\n${r.log.split('\n').slice(-25).join('\n')}`)
+    }
+    if (!failed.length || round >= 2) return { ...cur, failed }
+    opts.log?.('figure failed, asking again', { task: task.id, round })
+    const again = [
+      prompt,
+      '',
+      'Your answer was:',
+      JSON.stringify({ reply: cur.answer.reply, edits: cur.answer.edits, files: cur.answer.files }),
+      '',
+      failed.join('\n\n'),
+      '',
+      'Answer again, complete (all edits and files), with this fixed.',
+    ].join('\n')
+    const r = await ask(api, task, opts, again)
+    cur = { answer: readAnswer(r.data, paths, new Set(texts.map((f) => f.path))), ms: cur.ms + r.ms, costUsd: (cur.costUsd ?? 0) + (r.costUsd ?? 0) }
+  }
 }
 
 export interface AgentOptions extends RunOptions {
@@ -124,20 +205,25 @@ export interface AgentOptions extends RunOptions {
   timeoutMs?: number
 }
 
-const modelOf = (task: WorkerTask) => ({ source: String(task.params.source ?? ''), model: String(task.params.model ?? ''), effort: String(task.params.effort ?? '') })
+/** The model a task asked for: a source of this machine (a task for "my computer" names one), or a person's key. */
+const modelOf = (task: WorkerTask) => ({
+  source: String(task.params.where === 'local' ? task.params.local_source ?? '' : task.params.source ?? ''),
+  model: String(task.params.model ?? ''),
+  effort: String(task.params.effort ?? ''),
+})
 
-async function ask(task: WorkerTask, opts: AgentOptions, prompt: string) {
+async function ask(api: WorkerApi, task: WorkerTask, opts: AgentOptions, prompt: string) {
   const m = modelOf(task)
-  const lang = languageName(String(task.params.lang ?? 'en'))
-  const r = await opts.models.complete(m.source, {
+  const req = {
     model: m.model || undefined,
     effort: m.effort || undefined,
-    system: systemPrompt(lang),
+    system: systemPrompt(languageName(String(task.params.lang ?? 'en'))),
     prompt,
     schema: EDIT_SCHEMA as unknown as Record<string, unknown>,
     timeoutMs: opts.timeoutMs ?? 600_000,
-  })
-  return r
+  }
+  if (task.params.where === 'key') return completeWithKey(await api.credential(task.id), req)
+  return opts.models.complete(m.source, req)
 }
 
 /** Write edits one by one, each as its own operation and receipt (direct mode). */
@@ -181,14 +267,53 @@ async function writeEdits(api: WorkerApi, runtime: DocRuntime, task: WorkerTask,
   return { applied, skipped, denied: null as string | null }
 }
 
+/** New files, each its own operation with a receipt (in both modes: they replace nothing anyone wrote). */
+async function createFiles(api: WorkerApi, runtime: DocRuntime, task: WorkerTask, files: NewFile[], first: number) {
+  const created: string[] = []
+  let seq = first
+  for (const f of files) {
+    const opId = `${task.id}.${++seq}`
+    const granted = await api.opSession(task.id, opId, task.epoch)
+    if ('denied' in granted) return { created, denied: granted.denied }
+    if ('receipt' in granted) continue
+    let body: Record<string, unknown> = { session_id: granted.session_id, path: f.path, start: 0, before: '', after: f.content }
+    let doc: DocSession | null = null
+    try {
+      doc = await runtime.open(task.doc_id, granted)
+      const res = doc.create(f.path, f.content)
+      body = res.ok ? { ...body, file_id: res.fileId, status: 'applied' } : { ...body, status: 'conflict', reason: res.code ?? 'exists' }
+    } catch (err: any) {
+      body = { ...body, status: 'failed', reason: String(err?.code ?? err?.message ?? err) }
+    }
+    const receipt = await api.commit(task.id, opId, body)
+    await doc?.close().catch(() => {})
+    if (receipt.status === 'applied') created.push(f.path)
+    else if (receipt.status === 'denied') return { created, denied: receipt.reason ?? 'denied' }
+  }
+  return { created, denied: null as string | null }
+}
+
 /** Hand edits over: proposals in review mode, writes in direct mode; then the agent's note in the chat. */
 async function deliver(api: WorkerApi, runtime: DocRuntime, task: WorkerTask, answer: Answer, opts: RunOptions, extra: Record<string, unknown>, revises: string | null = null) {
   const mode = task.params.mode === 'direct' && !revises ? 'direct' : 'review'
+  let created: string[] = []
+  if (answer.files?.length) {
+    const c = await createFiles(api, runtime, task, answer.files, 1000)
+    created = c.created
+    if (c.denied) return finish(api, task, 'cancelled', { ...extra, mode, total: answer.edits.length, created, reason: c.denied })
+    extra = { ...extra, created }
+  }
   const total = answer.edits.length
+  // the PDFs of the figures it made, right away
+  const built = async () => {
+    for (const name of new Set(created.map((p) => figureOf(p)?.name).filter(Boolean) as string[])) await api.figure(task.doc_id, name, {}, true).catch(() => {})
+  }
   if (!total) {
+    await built()
     if (answer.reply) await api.say(task.id, answer.reply)
     return finish(api, task, 'completed', { ...extra, mode, total: 0, proposed: 0, applied: 0 })
   }
+  await built()
   if (mode === 'review') {
     const r = await api.propose(task.id, task.epoch, answer.edits, revises)
     if ('denied' in r) return finish(api, task, 'cancelled', { ...extra, mode, total, reason: r.denied })
@@ -203,6 +328,8 @@ async function deliver(api: WorkerApi, runtime: DocRuntime, task: WorkerTask, an
 }
 
 const failText = (err: unknown) => String((err as Error)?.message ?? err).slice(0, 400)
+/** a request about figures, charts or plots, in the languages people write in */
+const FIGURE_ASK = /figure|fig\.|plot|chart|graph|diagram|histogram|画图|作图|图表|图|曲线|柱状|折线|散点|グラフ|図|그래프|도표|gráfic|graphique|diagramm|grafik/i
 
 /** `edit`: a request in a person's own words, maybe about a selection or a compile message. */
 export async function runEdit(api: WorkerApi, runtime: DocRuntime, task: WorkerTask, opts: AgentOptions) {
@@ -213,7 +340,8 @@ export async function runEdit(api: WorkerApi, runtime: DocRuntime, task: WorkerT
   let focus: Focus | null = scope ? { fileId: scope.file_id, offset: scope.start } : null
   const issueFile = p.issue?.file ? texts.find((f) => f.path === p.issue.file || f.path.endsWith('/' + p.issue.file)) : null
   if (!focus && issueFile) focus = { fileId: issueFile.id, offset: p.issue.line ? offsetOfLine(issueFile.text, p.issue.line) : 0 }
-  const source = (await opts.models.list()).find((s) => s.id === modelOf(task).source)
+  // a small local model gets less to read
+  const source = task.params.where === 'key' ? null : (await opts.models.list()).find((s) => s.id === modelOf(task).source)
   const budget = source?.kind === 'local' ? 24_000 : 240_000
   const ctx = projectContext(files, budget, focus)
 
@@ -229,15 +357,22 @@ export async function runEdit(api: WorkerApi, runtime: DocRuntime, task: WorkerT
   }
   lines.push(`Project files${ctx.main ? ` (main file: ${ctx.main})` : ''}:`, ctx.text)
   if (ctx.left.length) lines.push('', `Not included, too long: ${ctx.left.join(', ')}`)
+  // about figures, and no plot.py to copy in the project yet: the standard one
+  if (FIGURE_ASK.test(String(p.instruction ?? '')) && !texts.some((f) => figureOf(f.path)?.file === 'plot.py')) lines.push('', 'The standard plot.py:', '=== FILE (standard) plot.py ===', PLOT_PY, '=== END FILE (standard) plot.py ===')
 
-  let r
+  const prompt = lines.join('\n')
+  const paths = new Set(texts.map((f) => f.path))
+  let checked
   try {
-    r = await ask(task, opts, lines.join('\n'))
+    const r = await ask(api, task, opts, prompt)
+    checked = await checkFigures(api, task, opts, prompt, { answer: readAnswer(r.data, paths, new Set(files.map((f) => f.path))), ms: r.ms, costUsd: r.costUsd }, texts, paths)
   } catch (err) {
     opts.log?.('model failed', { task: task.id, err: failText(err) })
     return finish(api, task, 'failed', { reason: failText(err) })
   }
-  const answer = readAnswer(r.data, new Set(texts.map((f) => f.path)))
+  const r = { ms: checked.ms, costUsd: checked.costUsd }
+  const answer = checked.answer
+  if (checked.failed.length) answer.reply = [answer.reply, '⚠ ' + checked.failed.map((f) => f.split('\n')[0]).join('; ')].filter(Boolean).join('\n')
   // a selection bounds the edits, and places them
   if (scope) {
     answer.edits = answer.edits.filter((e) => e.path === scope.path && scope.text.includes(e.find)).map((e) => ({ ...e, near: scope.start + scope.text.indexOf(e.find) }))
@@ -280,11 +415,12 @@ export async function runRevise(api: WorkerApi, runtime: DocRuntime, task: Worke
   ].join('\n')
   let r
   try {
-    r = await ask(task, opts, prompt)
+    r = await ask(api, task, opts, prompt)
   } catch (err) {
     return finish(api, task, 'failed', { reason: failText(err) })
   }
   const answer = readAnswer(r.data, new Set([f.path]))
+  answer.files = []
   answer.edits = answer.edits.filter((e) => para.includes(e.find) || !('error' in locateText(para, e.find))).map((e) => ({ ...e, near: a + Math.max(0, para.indexOf(e.find)) }))
   return deliver(api, runtime, task, answer, opts, { ms: r.ms, cost_usd: r.costUsd ?? null }, String(p.proposal_id))
 }

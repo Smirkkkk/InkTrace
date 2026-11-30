@@ -44,6 +44,14 @@ scripts/setup-face.sh /opt/inktrace-face
 
 Then set `INKTRACE_FACE_PYTHON=/opt/inktrace-face/venv/bin/python` and `INKTRACE_FACE_MODELS=/opt/inktrace-face/models`.
 
+**Figures.** Figures are drawn by each figure's own `plot.py` with matplotlib, in the same sandbox as LaTeX. The script makes a Python environment with matplotlib and builds its font list once:
+
+```bash
+scripts/setup-figures.sh /opt/inktrace-figures
+```
+
+Then set `INKTRACE_FIGURE_PYTHON=/opt/inktrace-figures/venv/bin/python`. For Chinese, Japanese or Korean labels, install CJK fonts first (`apt install fonts-noto-cjk`).
+
 ## Run
 
 ```bash
@@ -86,10 +94,13 @@ All settings live in `.env`.
 | `INKTRACE_SANDBOX` | `bwrap` when installed | `none` turns the sandbox off; development only |
 | `INKTRACE_COMPILE_TIMEOUT` | `240` | seconds per compile; tagged LuaLaTeX papers can take a minute or two |
 | `INKTRACE_FACE_PYTHON`, `INKTRACE_FACE_MODELS` | | face check for signing |
+| `INKTRACE_FIGURE_PYTHON` | | Python with matplotlib, for figures |
+| `INKTRACE_GITHUB_CLIENT_ID` | | a GitHub OAuth app's client ID with device flow on: people sign in with GitHub instead of pasting a token |
+| `INKTRACE_ALLOW_PRIVATE_MODELS` | off | `1` lets people's keys point at plain HTTP or private addresses (a lab's own model server); keep off on a public server |
 | `INKTRACE_TZ` | `Asia/Shanghai` | time zone for signing times and filled-in dates |
 | `INKTRACE_AGENT_STEP_MS` | `700` | pause between agent edits, so people can follow along |
 | `INKTRACE_AGENT_MODEL` | first one found | the default model, as `source` or `source:model`, e.g. `claude-code:sonnet`, `ollama:qwen3:32b` |
-| `INKTRACE_AGENT_MODELS` | on | `off` gives the agent no model (find and replace only) |
+| `INKTRACE_AGENT_MODELS` | on | `off`: the server offers no model of its own; people use their own keys or computers |
 | `INKTRACE_CLAUDE_BIN`, `INKTRACE_CODEX_BIN` | `PATH`, `~/.local/bin` | where the agent command lines are |
 | `INKTRACE_OLLAMA_URL` | `http://127.0.0.1:11434` | an Ollama server |
 | `INKTRACE_LLM_BASE_URL`, `INKTRACE_LLM_API_KEY`, `INKTRACE_LLM_NAME` | | any OpenAI-compatible server (vLLM, SGLang, LM Studio) |
@@ -99,7 +110,12 @@ All settings live in `.env`.
 
 ## The agent's model
 
-Like [The Harness](https://github.com/EvolvingLMMs-Lab/the-harness), InkTrace takes the model from what the server already has. Any one of these is enough; the server log lists what it found at start (`agent models`). `INKTRACE_AGENT_MODEL` sets the server's default (for example `claude-code`), a project owner can set a project default, and each person can switch models for their own requests from the chat.
+Each person brings their own model, so the server pays for nothing and needs no account of its own:
+
+- **The agent on their computer.** They run `npm run agent -- --server https://… --token itk_…` from a checkout of InkTrace, with the token from **My connections**. It uses whatever that computer has (Claude Code, Codex, Ollama), takes only that person's tasks for "my computer", and reports its models every 20 seconds.
+- **Their API key** (Anthropic, OpenAI, OpenRouter, or an OpenAI-compatible service). Keys are encrypted with a key derived from `INKTRACE_SECRET` (AES-256-GCM), handed only to the server's agent worker while that person's task runs, and never sent back to a browser. Addresses must be public HTTPS unless `INKTRACE_ALLOW_PRIVATE_MODELS=1`.
+
+A server can also offer models of its own to everyone. Like [The Harness](https://github.com/EvolvingLMMs-Lab/the-harness), it takes them from what the machine already has. Any one of these is enough; the server log lists what it found at start (`agent models`). `INKTRACE_AGENT_MODEL` sets the server's default (for example `claude-code`), a project owner can set a project default, and each person can switch models for their own requests from the chat.
 
 | Source | How to set it up | Where the text goes |
 | --- | --- | --- |
@@ -118,12 +134,12 @@ The agent sends the relevant files, or the selected passage, only when someone a
 
 For other people to use InkTrace you need a server of your own, a domain name, and HTTPS. Browsers only allow the camera on HTTPS, so signing needs it too.
 
-**One command.** On a fresh Ubuntu 24.04 server, as root, `scripts/deploy/setup-server.sh` does all of the steps below: packages, TeX Live with every language pack, pandoc, the face check, a database, systemd services, Caddy with HTTPS, a firewall, nightly backups, and Claude Code. It sets sign-up to invite-only: the first account is yours, everyone else joins through a project's invite link.
+**One command.** On a fresh Ubuntu 24.04 server, as root, `scripts/deploy/setup-server.sh` does all of the steps below: packages, TeX Live with every language pack, pandoc, the face check, matplotlib for figures, a database, systemd services, Caddy with HTTPS, a firewall and nightly backups. It sets sign-up to invite-only: the first account is yours, everyone else joins through a project's invite link. The server offers no model of its own: people use their keys or their computers. `INKTRACE_SERVER_AGENT=1` also installs Claude Code for everyone to use.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/XuweiyiChen/InkTrace/main/scripts/deploy/setup-server.sh -o setup.sh
 sudo bash setup.sh inktrace.example.org    # or with no domain yet: sudo bash setup.sh   (uses <ip>.sslip.io)
-sudo -iu inktrace claude                   # sign the agent's Claude Code in once
+# only with INKTRACE_SERVER_AGENT=1: sudo -iu inktrace claude   (sign the server's Claude Code in once)
 ```
 
 It takes 20 to 45 minutes, mostly TeX Live. Run it again to update. The steps it takes, if you'd rather do them by hand:
@@ -140,7 +156,7 @@ It takes 20 to 45 minutes, mostly TeX Live. Run it again to update. The steps it
    ```
 
    Open ports 80 and 443 in the firewall, and nothing else besides SSH.
-5. **The agent's model.** Sign in to Claude Code (or Codex) as the user that runs InkTrace, or run a local model. For a service many people use, prefer an account that belongs to your group or organization over a personal plan.
+5. **The agent's model.** Nothing to do: people bring their own. To offer one to everyone, sign in to Claude Code (or Codex) as the user that runs InkTrace, or run a local model, preferably under an account that belongs to your group rather than a personal plan.
 6. **Run it** with `scripts/run.sh up`, or as systemd services, and set up the backups below.
 
 To show it to someone for an hour without a server, `cloudflared tunnel --url http://localhost:8787` prints a temporary `trycloudflare.com` address. Don't do this from a shared machine, and don't use it with real papers or faces.
@@ -158,6 +174,8 @@ Back up both together, for example a nightly `pg_dump` and a copy of the data di
 - **Accounts.** Passwords are hashed with scrypt. Login sessions can be revoked, and logins are rate-limited per account and per address. Every request and every live connection is checked against the person's role.
 - **Faces are sensitive personal data.** People must agree before enrolling. Photos are used only to check who is signing, and only the signer and the project owner can see them. Run InkTrace on a machine you control, over HTTPS. Don't put it on a shared login server, and tell your users how long you keep the photos.
 - **The agent's model.** With Claude Code or Codex, the text the agent works on is sent to Anthropic or OpenAI under the signed-in account. Use a local model (Ollama, vLLM) if your papers must stay on the server, or set `INKTRACE_AGENT_MODELS=off`. A collaborator's text could try to instruct the model; that is why the model has no tools and can only return edits, which people review or can revert.
+- **GitHub.** People's GitHub tokens are encrypted like their API keys and used only to sync projects they may edit. Members without a token of their own sync through the account of the person who linked the project, but only with that one repository and branch. Prefer fine-grained tokens limited to the repositories being synced. For **Sign in with GitHub**, create an OAuth app on GitHub, turn on device flow, and set `INKTRACE_GITHUB_CLIENT_ID`; no callback address or client secret is needed.
+- **Figures** run each project's own Python (`plot.py`) in the same sandbox as LaTeX: no network, read-only system, only its job folder writable, with time and memory limits.
 - **Signing records** are hash-chained, so changing a stored record breaks the chain and shows up in the panel. The chain proves the records weren't edited afterwards. It is not a qualified electronic signature.
 
 ## Troubleshooting

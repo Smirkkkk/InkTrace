@@ -7,6 +7,9 @@ import {
   createTextFile,
   deleteFile,
   entries,
+  figureOf,
+  figurePaths,
+  figureSnippet,
   extOf,
   fileById,
   fileByPath,
@@ -31,6 +34,9 @@ import {
 import { api, auth, uploadFile, withToken, wsBase, ApiError } from '../api'
 import { createEditor, type AuthorMark } from '../editor'
 import { createReview, type ProposalView } from '../review'
+import { myModelsDialog } from '../mymodels'
+import { githubDialog } from '../github'
+import { figureEditor, newFigureDialog } from '../figure'
 import { PdfViewer, type PdfMark } from '../pdf'
 import { signatureDialog } from '../sign'
 import { captureFace } from '../camera'
@@ -46,6 +52,7 @@ interface Doc {
   state: 'initializing' | 'ready' | 'failed'
   source_name: string | null
   created_at: string
+  github?: { repo: string } | null
 }
 interface Task {
   id: string
@@ -78,6 +85,11 @@ interface AgentInfo {
   effort: string
   current: { source: string; name: string; vendor: string; model: string } | null
   can_change: boolean
+  /** this person's own: the agent on their computer, and their API keys */
+  mine?: {
+    local: { online: boolean; host: string | null; sources: AgentSource[] } | null
+    keys: Array<{ id: string; provider: string; name: string; vendor: string; last4: string; models: AgentSource['models'] }>
+  }
 }
 interface Member {
   user_id: string
@@ -95,6 +107,8 @@ interface Actor {
   chars: number
   /** for an agent's text that went through review: who accepted it */
   accepted_by?: string | null
+  /** written by a pull from GitHub */
+  github?: boolean
 }
 interface Issue {
   level: 'error' | 'warning' | 'badbox'
@@ -145,6 +159,7 @@ const modelLabel = (p?: Record<string, unknown>) => (p?.model_name ? `${String(p
 const whereLabel = (vendor: string) => (vendor ? tr('文字发给 {0}', vendor) : tr('文字不出服务器'))
 
 const fileIcon = (p: string) => {
+  if (figureOf(p)?.file === 'data.json') return icon('chart')
   const e = extOf(p)
   if (e === 'tex' || e === 'sty' || e === 'cls') return icon('tex')
   if (e === 'bib' || e === 'bst') return icon('book')
@@ -203,6 +218,7 @@ export async function renderWorkspace(app: HTMLElement, projectId: string, docPa
           ${COMPILERS.map((c) => `<button data-compiler="${c}">${icon('check')}<span><span class="m-t">${COMPILER_LABEL[c]}</span><span class="m-d">${c === 'xelatex' ? tr('中文（ctex）与系统字体') : c === 'pdflatex' ? tr('英文论文常用') : tr('Lua 扩展与 OpenType 字体')}</span></span></button>`).join('')}
         </div>
       </div>
+      <button class="btn ghost" id="gh-btn" title="${tr('和 GitHub 仓库同步')}">${icon('git')}<span>GitHub</span><i class="gh-dot" hidden></i></button>
       <button class="btn ghost" id="share">${icon('share')}<span>${tr('分享')}</span></button>
       <div class="dd"><button class="btn ghost" id="dl">${icon('download')}<span>${tr('下载')}</span>${icon('chevron')}</button>
         <div class="menu" id="dl-menu" hidden>
@@ -220,6 +236,7 @@ export async function renderWorkspace(app: HTMLElement, projectId: string, docPa
       <aside class="ws-left" aria-label="${tr('文件与大纲')}">
         <div class="pane-h">${tr('文件')}<span class="pane-acts">
           <button class="btn ghost sm" id="new-file" title="${tr('新建文件')}">${icon('plus')}</button>
+          <button class="btn ghost sm" id="new-figure" title="${tr('新建图表：数据存成 JSON，代码生成 PDF')}">${icon('chart')}</button>
           <button class="btn ghost sm" id="upload" title="${tr('上传文件')}">${icon('upload')}</button>
           <button class="btn ghost sm" data-hide="left" title="${tr('隐藏左栏 ⌘/Ctrl + B')}">${icon('chevronLeft')}</button></span></div>
         <ul class="tree" id="tree"></ul>
@@ -232,12 +249,14 @@ export async function renderWorkspace(app: HTMLElement, projectId: string, docPa
           <div class="ed-head">
             <span class="path" id="ed-path"></span>
             <span class="chip" id="main-chip" hidden>${tr('主文件')}</span>
+            <div class="seg sm" id="fig-mode" hidden><button type="button" data-fm="chart">${icon('chart')}${tr('图表')}</button><button type="button" data-fm="code">${icon('code')}${tr('代码')}</button></div>
             <span class="grow"></span>
             <button class="btn ghost sm" id="authors" aria-pressed="false" title="${tr('按作者给源码着色')}">${icon('source')}<span>${tr('作者')}</span></button>
             <span class="muted small num" id="cursor"></span>
           </div>
           <div class="ed" id="editor"></div>
           <div class="blob" id="blob" hidden></div>
+          <div class="figure-host" id="figure" hidden></div>
           <div class="agent-banner" id="agent-banner" hidden></div>
           <div class="hsplit" id="hsplit" role="separator" aria-orientation="horizontal" aria-label="${tr('调整对话高度')}"></div>
           <section class="chat" id="chat" aria-label="${tr('Agent 对话')}">
@@ -410,6 +429,16 @@ export async function renderWorkspace(app: HTMLElement, projectId: string, docPa
   $('#dl').onclick = (e) => (e.stopPropagation(), toggleMenu($('#dl-menu')))
   $('#compile-more').onclick = (e) => (e.stopPropagation(), paintCompileMenu(), toggleMenu($('#compile-menu')))
   $('#share').onclick = () => membersDialog()
+  const paintGh = (st: { link: { repo: string; conflicts: unknown[] } | null; local_changes?: number; remote_moved?: boolean }) => {
+    const b = $('#gh-btn')
+    b.classList.toggle('linked', !!st.link)
+    b.title = st.link ? tr('已连接 {0}', st.link.repo) : tr('和 GitHub 仓库同步')
+    const dot = b.querySelector<HTMLElement>('.gh-dot')!
+    dot.hidden = !st.link || !(st.local_changes || st.remote_moved || st.link.conflicts.length)
+    dot.classList.toggle('warn', !!st.link?.conflicts.length)
+  }
+  $('#gh-btn').onclick = () => githubDialog({ docId, owner: myRole === 'owner', canEdit, onLocate: (p, line) => openAtLine(p, line), onChange: paintGh })
+  if (doc.github) api(`/v1/docs/${docId}/github`).then(paintGh, () => {})
   $('#role-chip').textContent = ROLE_LABEL[myRole] ?? myRole
   $('#role-chip').classList.add('role-' + myRole)
   accountButton($('#acct'), go, { compact: true })
@@ -538,6 +567,9 @@ export async function renderWorkspace(app: HTMLElement, projectId: string, docPa
     $('#crumb-file').textContent = e?.path ?? ''
     $('#ed-path').textContent = e?.path ?? ''
     $('#main-chip').hidden = !e || mainFile(ydoc)?.id !== e.id
+    const fig = e ? figureOf(e.path) : null
+    $('#fig-mode').hidden = !fig || !fileByPath(ydoc, figurePaths(fig.name).data)
+    $('#fig-mode').querySelectorAll<HTMLElement>('[data-fm]').forEach((b) => b.setAttribute('aria-pressed', String((b.dataset.fm === 'chart') === !$('#figure').hidden)))
   }
 
   const renderTree = () => {
@@ -554,7 +586,7 @@ export async function renderWorkspace(app: HTMLElement, projectId: string, docPa
           opened.add(folder)
           const parentHidden = [...collapsed].some((c) => folder !== c && folder.startsWith(c + '/'))
           if (!parentHidden) {
-            rows.push(`<li style="--d:${d}"><button class="row folder" data-folder="${esc(folder)}" aria-expanded="${!collapsed.has(folder)}" aria-current="${selectedFolder === folder}">${icon(collapsed.has(folder) ? 'folder' : 'folderOpen')}<span class="name">${esc(segs[d])}</span></button></li>`)
+            rows.push(`<li style="--d:${d}"><button class="row folder" data-folder="${esc(folder)}" aria-expanded="${!collapsed.has(folder)}" aria-current="${selectedFolder === folder}">${/^figures\/[^/]+$/.test(folder) && fileByPath(ydoc, folder + '/plot.py') ? icon('chart') : icon(collapsed.has(folder) ? 'folder' : 'folderOpen')}<span class="name">${esc(segs[d])}</span></button></li>`)
           }
         }
         if (collapsed.has(folder)) hidden = true
@@ -573,11 +605,96 @@ export async function renderWorkspace(app: HTMLElement, projectId: string, docPa
     $('#tree').innerHTML = rows.join('') || `<li class="muted small" style="padding:6px 12px">${tr('还没有文件')}</li>`
   }
 
+  // ---- figures: a figure's data.json opens in the figure editor
+  let figEd: ReturnType<typeof figureEditor> | null = null
+  let figName: string | null = null
+  let lastTex: string | null = null
+  const closeFigure = () => {
+    figEd?.destroy()
+    figEd = null
+    figName = null
+    $('#figure').hidden = true
+  }
   const showEditor = (on: boolean) => {
+    closeFigure()
     $('#editor').hidden = !on
     $('#blob').hidden = on
     $('#authors').hidden = !on
   }
+  const showFigure = (name: string) => {
+    $('#editor').hidden = true
+    $('#blob').hidden = true
+    $('#authors').hidden = true
+    ed.close()
+    if (figName !== name) {
+      figEd?.destroy()
+      figName = name
+      figEd = figureEditor({
+        host: $('#figure'),
+        ydoc,
+        docId,
+        name,
+        canEdit,
+        onCode: (p, line) => {
+          const f = fileByPath(ydoc, p)
+          if (!f) return toast(tr('没有找到 {0}', p), 'err')
+          if (line) openLine(p, line)
+          else openFile(f.id, 0, 0)
+        },
+        onInsert: insertFigure,
+        onAgent: (issue) => {
+          send(tr('请处理这条{0}：{1}', tr('错误'), issue.message.length > 160 ? issue.message.slice(0, 159) + '…' : issue.message), undefined, { issue })
+          $('#chat-text').scrollIntoView({ block: 'nearest' })
+        },
+      })
+    }
+    $('#figure').hidden = false
+  }
+  /** Put a figure in the text: after the paragraph you were last in, or before \end{document}. */
+  const insertFigure = (name: string) => {
+    const target = (lastTex ? fileById(ydoc, lastTex) : null) ?? mainFile(ydoc)
+    const t = target?.text
+    if (!target || !t) return toast(tr('先打开一个 .tex 文件'), 'err')
+    const src = t.toString()
+    const end = src.search(/\\end\{document\}/)
+    let at = viewState.get(target.id)?.anchor ?? -1
+    if (at < 0 || at > src.length || (end >= 0 && at > end)) at = end >= 0 ? end : src.length
+    else {
+      const blank = src.indexOf('\n\n', at)
+      at = blank < 0 || (end >= 0 && blank > end) ? (end >= 0 ? end : src.length) : blank + 1
+    }
+    const snippet = (at > 0 && src[at - 1] !== '\n' ? '\n' : '') + figureSnippet(name)
+    const main = mainFile(ydoc)
+    const mt = main?.text?.toString() ?? ''
+    ydoc.transact(() => {
+      t.insert(at, snippet)
+      // \includegraphics needs graphicx
+      if (main?.text && !/graphicx/.test(mt)) {
+        const b = main.text.toString().search(/\\begin\{document\}/)
+        if (b >= 0) main.text.insert(b, '\\usepackage{graphicx}\n')
+      }
+    })
+    const now = t.toString().indexOf(snippet, Math.max(0, at - 40))
+    openFile(target.id, now + snippet.indexOf('\\begin'), now + snippet.length - 1)
+    toast(tr('已插入 figure 环境，记得写图注（\\caption）'))
+  }
+  $('#new-figure').onclick = () =>
+    newFigureDialog(ydoc, (name) => {
+      setTimeout(() => {
+        const f = fileByPath(ydoc, figurePaths(name).data)
+        if (f) openFile(f.id)
+      }, 0)
+    })
+  $('#fig-mode').addEventListener('click', (ev) => {
+    const b = (ev.target as HTMLElement).closest<HTMLElement>('[data-fm]')
+    const cur = currentId ? fileById(ydoc, currentId) : null
+    const fig = cur ? figureOf(cur.path) : null
+    if (!b || !fig) return
+    const data = fileByPath(ydoc, figurePaths(fig.name).data)
+    if (!data) return
+    if (b.dataset.fm === 'chart') openFile(data.id)
+    else openFile(cur!.id, 0, 0)
+  })
 
   const openFile = (id: string, at?: number, end?: number) => {
     const e = fileById(ydoc, id)
@@ -588,6 +705,14 @@ export async function renderWorkspace(app: HTMLElement, projectId: string, docPa
     localStorage.setItem(fileKey, id)
     const segs = e.path.split('/')
     selectedFolder = segs.slice(0, -1).join('/')
+    const fig = figureOf(e.path)
+    if (fig?.file === 'data.json' && at === undefined) {
+      showFigure(fig.name)
+      renderTree()
+      renderCrumbs()
+      return
+    }
+    if (e.text && extOf(e.path) === 'tex') lastTex = id
     if (e.text) {
       showEditor(true)
       if (!same) {
@@ -616,14 +741,7 @@ export async function renderWorkspace(app: HTMLElement, projectId: string, docPa
   }
 
   const openLine = (path: string, line: number) => {
-    const e = fileByPath(ydoc, path)
-    if (!e?.text) return toast(`${tr('没有找到 {0}', path)}`, 'err')
-    const text = e.text.toString()
-    let off = 0
-    for (let l = 1; l < line && off >= 0; l++) off = text.indexOf('\n', off) + 1
-    if (off < 0) off = text.length
-    const eol = text.indexOf('\n', off)
-    openFile(e.id, off, eol < 0 ? text.length : eol)
+    if (!openAtLine(path, line)) toast(`${tr('没有找到 {0}', path)}`, 'err')
   }
 
   $('#tree').addEventListener('click', (ev) => {
@@ -761,13 +879,14 @@ export async function renderWorkspace(app: HTMLElement, projectId: string, docPa
   const keyOf = (client: number): string => {
     const a = actors.get(client)
     if (!a) return client === ydoc.clientID ? 'u:' + me.id : 'unknown'
-    if (a.kind === 'system') return 'orig'
+    if (a.kind === 'system') return a.github ? 'gh' : 'orig'
     if (a.kind === 'human') return 'u:' + a.user_id
     if (a.kind === 'agent') return 't:' + a.task_id + (a.accepted_by ? '|' + a.accepted_by : '')
     return 'r'
   }
   const describeKey = (key: string): { label: string; color: string; cls: string } => {
     if (key === 'orig') return { label: tr('原稿'), color: '#3d2a75', cls: '' }
+    if (key === 'gh') return { label: tr('来自 GitHub'), color: '#8b93a7', cls: 'human' }
     if (key === 'unknown') return { label: tr('未知来源'), color: '#6e609c', cls: '' }
     if (key === 'r') return { label: tr('撤回时恢复'), color: REVERT_COLOR, cls: 'revert' }
     if (key.startsWith('t:')) {
@@ -884,15 +1003,20 @@ export async function renderWorkspace(app: HTMLElement, projectId: string, docPa
     const r = await api<{ found: boolean; path?: string; line?: number }>(
       `/v1/docs/${docId}/synctex?page=${page}&x=${x.toFixed(2)}&y=${y.toFixed(2)}${hash ? '&hash=' + encodeURIComponent(hash) : ''}`,
     ).catch(() => null)
-    const f = r?.found && r.path ? fileByPath(ydoc, r.path) : null
+    if (!r?.found || !r.path || !r.line || !openAtLine(r.path, r.line)) toast(tr('这里对不到源码（可能是页眉、页码或模板里的内容）'))
+  }
+  /** Open a file with one line selected; false if there is no such text file. */
+  function openAtLine(p: string, line: number) {
+    const f = fileByPath(ydoc, p)
     const text = f?.text?.toString()
-    if (!f || text === undefined || !r?.line) return toast(tr('这里对不到源码（可能是页眉、页码或模板里的内容）'))
+    if (!f || text === undefined) return false
     const lines = text.split('\n')
-    const ln = Math.min(r.line, lines.length)
+    const ln = Math.max(1, Math.min(line, lines.length))
     let at = 0
     for (let i = 0; i < ln - 1; i++) at += lines[i].length + 1
     if (center.dataset.view === 'pdf') setView('split')
     openFile(f.id, at, at + lines[ln - 1].length)
+    return true
   }
   pdf.onMarkClick = (m) => {
     const d = m.data as { kind: string; fileId: string; start: number; end: number; id?: string }
@@ -1384,7 +1508,10 @@ export async function renderWorkspace(app: HTMLElement, projectId: string, docPa
           .map((h) => {
             let label = ''
             let color = '#9a8cc4'
-            if (h.kind === 'system') label = h.first_seq === firstSeq ? (doc.source_name ? `${tr('导入 {0}', doc.source_name)}` : tr('创建项目')) : tr('系统写入')
+            if (h.kind === 'system' && h.op_id?.startsWith('fig:')) (label = tr('图 {0} 重新生成', h.op_id.slice(4))), (color = '#8b93a7')
+            else if (h.kind === 'system' && h.op_id?.startsWith('gh:pull:')) (label = tr('{0} 从 GitHub 拉取 {1}', h.user_name ?? tr('某位成员'), h.op_id.slice(8, 15))), (color = '#8b93a7')
+            else if (h.kind === 'system' && h.op_id?.startsWith('gh:take:')) (label = tr('{0} 采用了 GitHub 上的版本', h.user_name ?? tr('某位成员'))), (color = '#8b93a7')
+            else if (h.kind === 'system') label = h.first_seq === firstSeq ? (doc.source_name ? `${tr('导入 {0}', doc.source_name)}` : tr('创建项目')) : tr('系统写入')
             else if (h.kind === 'human') (label = `${tr('{0} 编辑', h.user_name ?? tr('某位成员'))}`), (color = userColor(String(h.user_name)))
             else if (h.kind === 'agent' && h.accepted_by) (label = `${tr('{0} 接受了 agent 的 {1} 处提议 · {2}', h.accepted_by, h.accepted_n ?? 1, h.task_title ?? tr('任务'))}`), (color = AGENT_COLOR)
             else if (h.kind === 'agent') (label = `${tr('{0} 指派 agent · {1}', h.user_name ?? tr('某位成员'), h.task_title ?? tr('任务'))}`), (color = AGENT_COLOR)
@@ -1532,7 +1659,7 @@ export async function renderWorkspace(app: HTMLElement, projectId: string, docPa
     return `<div class="task-card st-${t.status}" data-id="${esc(t.id)}">
       <div class="t-head"><strong>${esc(taskTitle(t))}</strong><span class="chip ${cls}">${label}</span></div>
       <div class="t-owner">${icon('user')}${tr('责任人：')}<b>${esc(nameOf(t.created_by))}</b><span class="muted">${tr('（指派 agent 的人；agent 的每处修改都记在这个人名下）')}</span></div>
-      ${mdl ? `<div class="t-model">${icon('spark')}<span>${esc(mdl)}</span><span class="where ${t.params?.vendor ? 'out' : 'here'}">${esc(whereLabel(String(t.params?.vendor ?? '')))}</span>${rv ? `<span class="chip sm">${tr('审阅')}</span>` : `<span class="chip sm">${tr('直接改')}</span>`}</div>` : rv ? `<div class="t-model"><span class="chip sm">${tr('审阅')}</span></div>` : ''}
+      ${mdl ? `<div class="t-model">${icon('spark')}<span>${esc(mdl)}</span><span class="where ${t.params?.vendor ? 'out' : 'here'}">${esc(t.params?.where === 'local' ? (t.params?.vendor ? tr('从你的电脑发给 {0}', String(t.params.vendor)) : tr('在你的电脑上')) : whereLabel(String(t.params?.vendor ?? '')))}</span>${t.params?.where === 'local' && t.params?.host ? `<span class="muted small">${icon('laptop')}${esc(String(t.params.host))}</span>` : t.params?.where === 'key' ? `<span class="muted small">${icon('key')}${tr('你的 key')}</span>` : ''}${rv ? `<span class="chip sm">${tr('审阅')}</span>` : `<span class="chip sm">${tr('直接改')}</span>`}</div>` : rv ? `<div class="t-model"><span class="chip sm">${tr('审阅')}</span></div>` : ''}
       <div class="t-meta"><div class="meter"><i style="width:${pct}%"></i></div><span class="num">${done} / ${total || '—'}</span></div>
       <div class="t-note">${note(t)}</div>
       <div class="t-actions">
@@ -1729,27 +1856,47 @@ export async function renderWorkspace(app: HTMLElement, projectId: string, docPa
         if (!app.querySelector<HTMLElement>('#model-menu')?.hidden) renderModelMenu()
       }, 6000)
   }
-  // each person picks the model for their own requests (remembered in this browser); the owner sets the project's default
+  // which model: each person's own (the agent on their computer, their keys) or the server's; remembered in this browser
   const PICK = 'inktrace.agentModel'
   const EFFORT = 'inktrace.agentEffort'
+  type MenuSource = AgentSource & { group: 'local' | 'key' | 'server' }
+  const allSources = (): MenuSource[] => {
+    if (!agentInfo) return []
+    const out: MenuSource[] = []
+    const loc = agentInfo.mine?.local
+    if (loc?.online) for (const s of loc.sources) out.push({ ...s, id: 'local:' + s.id, group: 'local' })
+    for (const k of agentInfo.mine?.keys ?? []) out.push({ id: 'key:' + k.id, kind: 'local', name: k.name, vendor: k.vendor, available: true, detail: '····' + k.last4, models: k.models, efforts: [''], group: 'key' })
+    for (const s of agentInfo.sources) out.push({ ...s, group: 'server' })
+    return out
+  }
   const valueOf = (source: string, model: string) => source + (model ? ':' + model : '')
+  const sourceOfValue = (v: string) =>
+    allSources()
+      .filter((s) => v === s.id || v.startsWith(s.id + ':'))
+      .sort((x, y) => y.id.length - x.id.length)[0] ?? null
   const modelOf = (s: AgentSource, id: string) => s.models.find((m) => m.id === id)
   const titleOf = (s: AgentSource, id: string) => modelOf(s, id)?.name || id
   const effortsFor = (s: AgentSource, id: string) => modelOf(s, id)?.efforts ?? s.efforts
   const myPick = () => {
     const v = localStorage.getItem(PICK)
-    const s = v && agentInfo?.sources.find((x) => x.id === v.split(':')[0] && x.available)
-    const model = v && v.includes(':') ? v.slice(v.indexOf(':') + 1) : ''
-    // a model this account turned out not to have falls back to the project's
-    return s && v && modelOf(s, model)?.available !== false ? { value: v, source: s, model } : null
+    const s = v ? sourceOfValue(v) : null
+    if (!v || !s || !s.available) return null
+    const model = v === s.id ? '' : v.slice(s.id.length + 1)
+    // a model this account turned out not to have falls back to the default
+    return modelOf(s, model)?.available !== false ? { value: v, source: s, model } : null
   }
-  const shown = () => {
-    const p = myPick()
-    if (p) return p
+  /** what a request without a pick gets: the person's own computer, then their first key, then the project's or server's (as the server decides) */
+  const fallback = () => {
+    const all = allSources()
+    const loc = all.find((s) => s.group === 'local' && s.available)
+    if (loc) return { value: loc.id, source: loc, model: '' }
+    const key = all.find((s) => s.group === 'key' && s.models.length)
+    if (key) return { value: valueOf(key.id, key.models[0].id), source: key, model: key.models[0].id }
     const c = agentInfo?.current
-    const s = c && agentInfo!.sources.find((x) => x.id === c.source)
+    const s = c && all.find((x) => x.group === 'server' && x.id === c.source)
     return c && s ? { value: valueOf(c.source, c.model), source: s, model: c.model } : null
   }
+  const shown = () => myPick() ?? fallback()
   const myEffort = () => {
     const e = localStorage.getItem(EFFORT) ?? ''
     const p = myPick()
@@ -1766,9 +1913,10 @@ export async function renderWorkspace(app: HTMLElement, projectId: string, docPa
     const c = shown()
     b.hidden = !agentInfo
     b.title = tr('换 agent 用的模型')
+    const where = (s: MenuSource) => (s.group === 'local' ? (s.vendor ? tr('从你的电脑发给 {0}', s.vendor) : tr('在你的电脑上')) : whereLabel(s.vendor))
     b.innerHTML = c
-      ? `${icon('spark')}<span>${esc(c.source.name)}${c.model ? ' · ' + esc(titleOf(c.source, c.model)) : ''}${myEffort() ? ' · ' + esc(myEffort()) : ''}</span><span class="where ${c.source.vendor ? 'out' : 'here'}">${esc(whereLabel(c.source.vendor))}</span>${icon('chevron')}`
-      : `${icon('spark')}<span>${tr('没有模型 · 只能查找替换')}</span>`
+      ? `${icon(c.source.group === 'local' ? 'laptop' : c.source.group === 'key' ? 'key' : 'spark')}<span>${esc(c.source.name)}${c.model ? ' · ' + esc(titleOf(c.source, c.model)) : ''}${myEffort() ? ' · ' + esc(myEffort()) : ''}</span><span class="where ${c.source.vendor ? 'out' : 'here'}">${esc(where(c.source))}</span>${icon('chevron')}`
+      : `${icon('key')}<span>${tr('没有模型 · 添加自己的 key')}</span>${icon('chevron')}`
     const ta = app.querySelector<HTMLTextAreaElement>('#chat-text')
     if (ta && c) ta.placeholder = tr('告诉 agent 要改什么，例如：把摘要压缩到 150 词（Enter 发送，Shift + Enter 换行）')
   }
@@ -1777,26 +1925,35 @@ export async function renderWorkspace(app: HTMLElement, projectId: string, docPa
     if (!menu || !agentInfo) return
     const cur = shown()
     const projectDefault = agentInfo.current ? valueOf(agentInfo.current.source, agentInfo.current.model) : ''
-    const groups = agentInfo.sources
-      .map((s) => {
-        const head = `<div class="m-src"><b>${esc(s.name)}</b>${s.available ? `<span class="where ${s.vendor ? 'out' : 'here'}">${esc(whereLabel(s.vendor))}</span>` : `<span class="muted small">${esc(s.detail)}</span>`}${s.checking ? `<span class="muted small">${tr('正在检测这个账户能用哪些模型…')}</span>` : ''}</div>`
-        if (!s.available) return head
-        const ms = s.models.length ? s.models : [{ id: '', name: '' } as AgentSource['models'][number]]
-        return (
-          head +
-          ms
-            .map((m) => {
-              const v = valueOf(s.id, m.id)
-              const off = m.available === false
-              const label = m.id ? m.name || m.id : `${tr('{0} 自己的默认模型', s.name)}${m.detail ? ' · ' + m.detail : ''}`
-              const why = off ? (m.needs ? tr('需要更新 Claude Code 到 {0} 或更新的版本', m.needs) : tr('这个账户用不了')) : ''
-              const notes = [v === projectDefault ? tr('本项目默认') : '', why, m.id && m.id !== m.name ? m.id : ''].filter(Boolean)
-              return `<button type="button" role="menuitemradio" data-pick="${esc(v)}" class="${cur?.value === v ? 'on' : ''}${off ? ' off' : ''}" ${off ? `disabled title="${esc(m.detail ?? '')}"` : ''}>${icon('check')}<span><span class="m-t">${esc(label)}</span>${notes.length ? `<span class="m-d">${esc(notes.join(' · '))}</span>` : ''}</span></button>`
-            })
-            .join('')
-        )
-      })
-      .join('')
+    const all = allSources()
+    const sourceHtml = (s: MenuSource) => {
+      const where = s.group === 'local' ? (s.vendor ? tr('从你的电脑发给 {0}', s.vendor) : tr('在你的电脑上')) : whereLabel(s.vendor)
+      const head = `<div class="m-src"><b>${esc(s.name)}</b>${s.available ? `<span class="where ${s.vendor ? 'out' : 'here'}">${esc(where)}</span>` : `<span class="muted small">${esc(s.detail)}</span>`}${s.group === 'key' ? `<span class="muted small">${esc(s.detail)}</span>` : ''}${s.checking ? `<span class="muted small">${tr('正在检测这个账户能用哪些模型…')}</span>` : ''}</div>`
+      if (!s.available) return head
+      const ms = s.models.length ? s.models : [{ id: '', name: '' } as AgentSource['models'][number]]
+      return (
+        head +
+        ms
+          .map((m) => {
+            const v = valueOf(s.id, m.id)
+            const off = m.available === false
+            const label = m.id ? m.name || m.id : `${tr('{0} 自己的默认模型', s.name)}${m.detail ? ' · ' + m.detail : ''}`
+            const why = off ? (m.needs ? tr('需要更新 Claude Code 到 {0} 或更新的版本', m.needs) : tr('这个账户用不了')) : ''
+            const notes = [s.group === 'server' && v === projectDefault ? tr('本项目默认') : '', why, m.id && m.id !== m.name ? m.id : ''].filter(Boolean)
+            return `<button type="button" role="menuitemradio" data-pick="${esc(v)}" class="${cur?.value === v ? 'on' : ''}${off ? ' off' : ''}" ${off ? `disabled title="${esc(m.detail ?? '')}"` : ''}>${icon('check')}<span><span class="m-t">${esc(label)}</span>${notes.length ? `<span class="m-d">${esc(notes.join(' · '))}</span>` : ''}</span></button>`
+          })
+          .join('')
+      )
+    }
+    const loc = agentInfo.mine?.local
+    const group = (g: MenuSource['group'], title: string, extra = '') => {
+      const list = all.filter((s) => s.group === g)
+      return list.length || extra ? `<div class="m-group">${title}</div>${list.map(sourceHtml).join('')}${extra}` : ''
+    }
+    const groups =
+      group('local', `${icon('laptop')}${tr('我的电脑')}${loc?.online && loc.host ? ` · ${esc(loc.host)}` : ''}`, loc?.online ? '' : `<button type="button" data-model-act="mine">${icon('laptop')}<span><span class="m-t">${loc ? tr('你电脑上的 agent 没有连上') : tr('在你的电脑上运行 agent')}</span><span class="m-d">${tr('用你电脑上的 Claude Code、Codex 或 Ollama')}</span></span></button>`) +
+      group('key', `${icon('key')}${tr('我的 key')}`, (agentInfo.mine?.keys ?? []).length ? '' : `<button type="button" data-model-act="mine">${icon('plus')}<span><span class="m-t">${tr('添加自己的 API key')}</span><span class="m-d">Anthropic · OpenAI · OpenRouter · …</span></span></button>`) +
+      group('server', `${icon('spark')}${tr('服务器提供')}`)
     const efforts = cur ? effortsFor(cur.source, cur.model) : []
     const effortRow =
       efforts.length > 1
@@ -1805,8 +1962,9 @@ export async function renderWorkspace(app: HTMLElement, projectId: string, docPa
             .join('')}</div></div>`
         : ''
     menu.innerHTML = `<div class="m-head">${tr('选 agent 用的模型：只影响你自己发出的请求，随时可以换。')}</div>${groups}${effortRow}<div class="m-sep"></div>
+      <button type="button" data-model-act="mine">${icon('key')}<span class="m-t">${tr('我的连接…')}</span></button>
       <button type="button" data-model-act="rescan">${icon('refresh')}<span class="m-t">${tr('重新检测')}</span></button>
-      ${agentInfo.can_change && cur && cur.value !== projectDefault ? `<button type="button" data-model-act="default">${icon('check')}<span><span class="m-t">${tr('设为本项目默认')}</span><span class="m-d">${tr('其他人没选模型时用它')}</span></span></button>` : ''}`
+      ${agentInfo.can_change && cur && cur.source.group === 'server' && cur.value !== projectDefault ? `<button type="button" data-model-act="default">${icon('check')}<span><span class="m-t">${tr('设为本项目默认')}</span><span class="m-d">${tr('其他人没选模型时用它')}</span></span></button>` : ''}`
   }
   app.querySelector('#agent-model')?.addEventListener('click', (e) => {
     e.stopPropagation()
@@ -1821,7 +1979,8 @@ export async function renderWorkspace(app: HTMLElement, projectId: string, docPa
     const act = t.closest<HTMLElement>('[data-model-act]')?.dataset.modelAct
     if (pick) {
       localStorage.setItem(PICK, pick.dataset.pick!)
-      if (!myPick()?.source.efforts.includes(localStorage.getItem(EFFORT) ?? '')) localStorage.removeItem(EFFORT)
+      const p = myPick()
+      if (!p || !effortsFor(p.source, p.model).includes(localStorage.getItem(EFFORT) ?? '')) localStorage.removeItem(EFFORT)
       paintModel()
       renderModelMenu()
       toast(tr('之后你发给 agent 的请求用 {0}', pick.querySelector('.m-t')?.textContent ?? pick.dataset.pick!))
@@ -1831,6 +1990,9 @@ export async function renderWorkspace(app: HTMLElement, projectId: string, docPa
       else localStorage.removeItem(EFFORT)
       paintModel()
       renderModelMenu()
+    } else if (act === 'mine') {
+      $('#model-menu').hidden = true
+      myModelsDialog(() => loadAgent())
     } else if (act === 'rescan') {
       const b = t.closest<HTMLButtonElement>('[data-model-act]')!
       b.disabled = true
@@ -1850,6 +2012,8 @@ export async function renderWorkspace(app: HTMLElement, projectId: string, docPa
       }
     }
   })
+  // the agent on this person's computer may come and go
+  every(30_000, () => loadAgent())
 
   // a compile error or warning group, handed to the agent from the log
   $('#issues').addEventListener('click', (e) => {
@@ -1986,6 +2150,7 @@ export async function renderWorkspace(app: HTMLElement, projectId: string, docPa
   if (!canEdit) {
     // signers and viewers: read-only source, no file changes, no agent instructions
     $('#new-file').hidden = true
+    $('#new-figure').hidden = true
     $('#upload').hidden = true
     $('#chat-form').innerHTML = `<p class="chat-ro">${icon('lock')}${tr('你在这个项目里是「{0}」：源码只读，不能指派 agent。{1}', esc(ROLE_LABEL[myRole]), canSign ? tr('需要你签字、盖章的地方在右侧“签署”里。') : '')}</p>`
     app.querySelectorAll<HTMLElement>('[data-compiler]').forEach((b) => (b.hidden = true))

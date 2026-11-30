@@ -44,6 +44,8 @@ export interface RevertPlan {
   unsupported: number
   /** paths of files where someone else's text sits inside the reverted text */
   interleaved: string[]
+  /** files the reverted sessions created, empty once reverted: they go away */
+  removeFiles: Array<{ fileId: string; path: string }>
 }
 
 function isFormat(c: any): boolean {
@@ -128,11 +130,16 @@ export function planTextRevert(t: Y.Text, cs: ChangeSet): Omit<FileRevert, 'file
 }
 
 export function planRevert(doc: Y.Doc, cs: ChangeSet): RevertPlan {
-  const plan: RevertPlan = { files: [], removedChars: 0, restoredChars: 0, unsupported: 0, interleaved: [] }
+  const plan: RevertPlan = { files: [], removedChars: 0, restoredChars: 0, unsupported: 0, interleaved: [], removeFiles: [] }
+  const created = (m: unknown) => {
+    const id = (m as any)?._item?.id
+    return !!id && (cs.inserted.get(id.client) ?? []).some(([c, n]) => id.clock >= c && id.clock < c + n)
+  }
   for (const e of entries(doc)) {
     if (!e.text) continue
     const r = planTextRevert(e.text, cs)
     plan.unsupported += r.unsupported
+    if (created(e.map) && !applyEditsToString(r.expectedText, r.edits)) plan.removeFiles.push({ fileId: e.id, path: e.path })
     if (!r.edits.length) continue
     plan.files.push({ fileId: e.id, path: e.path, expectedText: r.expectedText, edits: r.edits, removed: r.removed, restored: r.restored, interleaved: r.interleaved })
     plan.removedChars += r.removed

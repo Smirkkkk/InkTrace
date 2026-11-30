@@ -29,6 +29,8 @@ export interface TexConfig {
   compileTimeoutMs?: number
   convertTimeoutMs?: number
   maxConcurrent?: number
+  /** Python with matplotlib (scripts/setup-figures.sh); without it figures don't build */
+  figurePython?: string | null
   log: (msg: string, extra?: Record<string, unknown>) => void
 }
 
@@ -62,6 +64,17 @@ export interface CompileResult {
   engine?: string
   cached?: boolean
   timedOut?: boolean
+}
+
+export interface FigureBuild {
+  ok: boolean
+  /** what plot.py printed, and the error if it failed */
+  log: string
+  pdf: Buffer | null
+  png: Buffer | null
+  /** where the parts of the figure landed (the standard plot.py writes it) */
+  layout: unknown | null
+  ms: number
 }
 
 export interface ImportedProject {
@@ -351,6 +364,62 @@ export class TexToolchain {
     const rel = path.relative(jobDir, path.resolve(jobDir, input))
     if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) return null
     return { path: rel.split(path.sep).join('/'), line, column }
+  }
+
+  // ---------------------------------------------------------------- figures
+  get figuresReady() {
+    return !!this.cfg.figurePython
+  }
+  /**
+   * Run a figure's plot.py on its folder's files, in the sandbox. It writes
+   * <name>.pdf; with INKTRACE_PREVIEW it also writes a PNG and the layout.
+   */
+  async buildFigure(name: string, files: Array<{ path: string; bytes: Buffer }>, opts: { preview?: boolean } = {}): Promise<FigureBuild> {
+    const py = this.cfg.figurePython
+    if (!py) return { ok: false, log: String(L('这台服务器没有装图表工具（scripts/setup-figures.sh）')), pdf: null, png: null, layout: null, ms: 0 }
+    return this.slot(async () => {
+      const jobDir = path.join(this.cfg.dataDir, 'jobs', `fig-${randomBytes(6).toString('hex')}`)
+      const dir = path.join(jobDir, 'figures', name)
+      try {
+        await mkdir(dir, { recursive: true })
+        for (const f of files) {
+          const full = path.resolve(dir, f.path)
+          if (!full.startsWith(dir + path.sep)) continue
+          await mkdir(path.dirname(full), { recursive: true })
+          await writeFile(full, f.bytes)
+        }
+        // the font list built by setup-figures.sh, so a build doesn't scan the fonts again
+        const home = path.resolve(py, '..', '..', '..')
+        const mpl = path.join(jobDir, '.mpl')
+        await mkdir(mpl, { recursive: true })
+        for (const f of await readdir(path.join(home, 'mplconfig')).catch(() => [] as string[])) if (f.endsWith('.json')) await copyFile(path.join(home, 'mplconfig', f), path.join(mpl, f))
+        const preview = path.join(jobDir, 'preview.png')
+        const r = await this.run(py, ['plot.py'], {
+          jobDir,
+          cwd: dir,
+          timeoutMs: 90_000,
+          ro: [home],
+          env: { MPLCONFIGDIR: mpl, PYTHONDONTWRITEBYTECODE: '1', MPLBACKEND: 'agg', ...(opts.preview ? { INKTRACE_PREVIEW: preview } : {}) },
+        })
+        const read = (f: string) => readFile(f).catch(() => null)
+        const pdf = await read(path.join(dir, name + '.pdf'))
+        const png = opts.preview ? await read(preview) : null
+        let layout: unknown = null
+        try {
+          layout = opts.preview ? JSON.parse(await readFile(preview.replace(/\.png$/, '.json'), 'utf8')) : null
+        } catch {
+          /* custom code without a layout */
+        }
+        let log = (r.stdout + (r.stderr ? '\n' + r.stderr : '')).trim()
+        if (r.timedOut) log += '\n' + String(L('图表生成超时（{0} 秒）', 90))
+        else if (!pdf && r.code === 0) log += '\n' + String(L('plot.py 运行完了，但没有写出 {0}.pdf', name))
+        const ok = r.code === 0 && !!pdf
+        this.cfg.log('figure', { name, ok, ms: r.ms })
+        return { ok, log: log.slice(-6000), pdf, png, layout, ms: r.ms }
+      } finally {
+        await rm(jobDir, { recursive: true, force: true })
+      }
+    })
   }
 
   // ---------------------------------------------------------------- import

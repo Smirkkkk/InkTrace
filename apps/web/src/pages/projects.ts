@@ -3,6 +3,7 @@ import { accountButton } from '../account'
 import { ago, esc, icon, initials, modal, toast, toggleMenu, userColor } from '../ui'
 import { tr } from '../i18n'
 import { deleteProjectDialog, shareDialog } from '../share'
+import { githubImportDialog } from '../github'
 
 interface Project {
   id: string
@@ -36,6 +37,7 @@ export async function renderProjects(app: HTMLElement, go: (path: string) => voi
         <div class="menu" id="new-menu" hidden style="left:0;top:46px">
           <button data-new="sample">${icon('sample')}<span><span class="m-t">${tr('示例项目')}</span><span class="m-d">${tr('一篇多文件的 LaTeX 论文，适合试用 agent')}</span></span></button>
           <button data-new="upload">${icon('upload')}<span><span class="m-t">${tr('上传…')}</span><span class="m-d">${tr('Word（转换为 LaTeX）、LaTeX 项目 .zip 或单个 .tex')}</span></span></button>
+          <button data-new="github">${icon('git')}<span><span class="m-t">${tr('从 GitHub 导入…')}</span><span class="m-d">${tr('一个仓库（或其中一个文件夹），导入后可以继续拉取和推送')}</span></span></button>
           <button data-new="contract">${icon('pen')}<span><span class="m-t">${tr('合同（示例）')}</span><span class="m-d">${tr('技术服务合同，甲乙双方签字盖章处会自动高亮')}</span></span></button>
           <button data-new="bid">${icon('pen')}<span><span class="m-t">${tr('标书 · 投标函（示例）')}</span><span class="m-d">${tr('投标函与授权委托书，含盖章与签字位置')}</span></span></button>
           <button data-new="blank">${icon('file')}<span><span class="m-t">${tr('空白项目')}</span><span class="m-d">${tr('按界面语言设好文档类、字体和编译器')}</span></span></button>
@@ -216,6 +218,7 @@ export async function renderProjects(app: HTMLElement, go: (path: string) => voi
     if (nw) {
       app.querySelector<HTMLElement>('#new-menu')!.hidden = true
       if (nw.dataset.new === 'upload') return uploadDialog()
+      if (nw.dataset.new === 'github') return githubImportDialog((id) => go(`/project/${id}`))
       return createFromTemplate(nw.dataset.new as 'sample' | 'blank' | 'contract' | 'bid')
     }
     const f = t.closest<HTMLElement>('[data-filter]')
