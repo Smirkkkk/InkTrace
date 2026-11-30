@@ -116,6 +116,10 @@ export function toast(message: string, kind: 'info' | 'err' = 'info', ms = 4200)
   setTimeout(() => el.remove(), ms)
 }
 
+const openModals = new Set<() => void>()
+/** Close every open dialog. A dialog belongs to the page it was opened on: the router calls this when the page is left. */
+export const closeModals = () => [...openModals].forEach((close) => close())
+
 export function modal(title: string, bodyHtml: string, footerHtml = ''): { root: HTMLElement; close: () => void } {
   const scrim = document.createElement('div')
   scrim.className = 'scrim'
@@ -125,6 +129,7 @@ export function modal(title: string, bodyHtml: string, footerHtml = ''): { root:
   const close = () => {
     scrim.remove()
     document.removeEventListener('keydown', onKey)
+    openModals.delete(close)
   }
   const onKey = (e: KeyboardEvent) => e.key === 'Escape' && close()
   document.addEventListener('keydown', onKey)
@@ -132,6 +137,7 @@ export function modal(title: string, bodyHtml: string, footerHtml = ''): { root:
     if (e.target === scrim || (e.target as HTMLElement).closest('[data-close]')) close()
   })
   document.body.appendChild(scrim)
+  openModals.add(close)
   return { root: scrim, close }
 }
 

@@ -90,6 +90,7 @@ Signing is not a certificate-based legal e-signature, and there is no liveness c
 
 ```bash
 npm test               # unit, protocol and end-to-end tests (real compiles when TeX Live is set up)
+npm run test:e2e       # browser tests of the web app, against a running server (uses the Chrome on this computer)
 npm run typecheck
 npm run dev:web        # Vite dev server; /v1 is proxied to :8787
 node packages/i18n/scripts/extract.mjs --check   # interface messages vs. every language

@@ -16,6 +16,8 @@ import { tr } from './i18n'
 pdfjs.GlobalWorkerOptions.workerSrc = workerUrl
 
 type Zoom = 'fit' | number
+const MIN_ZOOM = 0.25
+const MAX_ZOOM = 4
 
 export interface PdfMark {
   page: number
@@ -51,6 +53,7 @@ export class PdfViewer {
   private io: IntersectionObserver
   private ro: ResizeObserver
   private seq = 0
+  private renderTimer = 0
   private marks: PdfMark[] = []
   private tip: HTMLDivElement
   /** text item strings per page (items that carry text, in order) */
@@ -61,7 +64,17 @@ export class PdfViewer {
   /** press and hold, double-click or ⌘/Ctrl-click on a page: `page` from 1, `x`/`y` in PDF points from the top left */
   onSourceRequest?: (page: number, x: number, y: number) => void
 
-  constructor(private root: HTMLElement) {
+  /**
+   * `controls` holds the zoom buttons (`data-zoom="in" | "out" | "fit"`; the "fit" one also shows the
+   * current zoom). The viewer wires them itself, so every way to zoom goes through one place.
+   */
+  constructor(private root: HTMLElement, controls?: HTMLElement) {
+    const label = controls?.querySelector<HTMLElement>('[data-zoom="fit"]')
+    if (label) this.onZoom = (text) => (label.textContent = text)
+    controls?.addEventListener('click', (e) => {
+      const z = (e.target as HTMLElement).closest<HTMLElement>('[data-zoom]')?.dataset.zoom
+      if (z === 'in' || z === 'out' || z === 'fit') this.setZoom(z)
+    })
     this.io = new IntersectionObserver((entries) => {
       for (const e of entries) if (e.isIntersecting) this.render(this.pages[Number((e.target as HTMLElement).dataset.n) - 1])
     }, { root, rootMargin: '600px 0px' })
@@ -91,6 +104,20 @@ export class PdfViewer {
       this.tip.style.top = y + 'px'
     })
     root.addEventListener('mouseleave', () => (this.tip.hidden = true))
+    // pinch on a trackpad (the browser reports it as a wheel with ctrlKey) or ⌘/Ctrl + wheel: zoom the PDF
+    // around the pointer, not the whole app
+    root.addEventListener(
+      'wheel',
+      (e) => {
+        if (!e.ctrlKey && !e.metaKey) return
+        e.preventDefault()
+        if (!this.pages.length) return
+        const d = Math.max(-25, Math.min(25, e.deltaMode === 1 ? e.deltaY * 16 : e.deltaY))
+        this.zoom = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, this.scale * Math.exp(-d * 0.01)))
+        this.relayout({ x: e.clientX, y: e.clientY }, true)
+      },
+      { passive: false },
+    )
     // to the source: press and hold, double-click, or ⌘/Ctrl-click
     let hold = 0
     let held = false
@@ -256,7 +283,7 @@ export class PdfViewer {
     if (z === 'in' || z === 'out') {
       const cur = this.scale
       const steps = [0.5, 0.67, 0.8, 0.9, 1, 1.1, 1.25, 1.5, 1.75, 2, 2.5, 3]
-      const next = z === 'in' ? steps.find((s) => s > cur + 0.01) ?? 3 : [...steps].reverse().find((s) => s < cur - 0.01) ?? 0.5
+      const next = z === 'in' ? steps.find((s) => s > cur + 0.01) ?? Math.max(cur, 3) : [...steps].reverse().find((s) => s < cur - 0.01) ?? Math.min(cur, 0.5)
       this.zoom = next
     } else this.zoom = z
     this.relayout()
@@ -279,19 +306,47 @@ export class PdfViewer {
     }
   }
 
-  private relayout() {
+  /**
+   * Apply the zoom. The point `at` (in window coordinates; the middle of the view when not given)
+   * stays where it is on screen. `soon` puts off the redraw while a pinch is still going: until
+   * then the pages are the old drawing, stretched.
+   */
+  private relayout(at?: { x: number; y: number }, soon = false) {
     if (!this.pages.length) return
-    const ratio = this.root.scrollTop / Math.max(1, this.root.scrollHeight)
+    const root = this.root
+    const box = root.getBoundingClientRect()
+    const ax = at?.x ?? box.left + root.clientWidth / 2
+    const ay = at?.y ?? box.top + root.clientHeight / 2
+    // the page under the point (or the nearest one), and where on it the point is
+    let anchor = this.pages[0]
+    let before = anchor.el.getBoundingClientRect()
+    for (const p of this.pages) {
+      const r = p.el.getBoundingClientRect()
+      anchor = p
+      before = r
+      if (r.bottom >= ay) break
+    }
+    const fx = (ax - before.left) / Math.max(1, before.width)
+    const fy = Math.max(0, Math.min(1, (ay - before.top) / Math.max(1, before.height)))
+    const offY = ay - (before.top + fy * before.height) // the point sits in a gap between pages
     this.scale = this.computeScale(this.pages[0].w)
     this.layout()
     for (const p of this.pages) p.rendered = 0
-    this.root.scrollTop = ratio * this.root.scrollHeight
+    const after = anchor.el.getBoundingClientRect()
+    root.scrollTop += after.top + fy * after.height + offY - ay
+    root.scrollLeft += after.left + fx * after.width - ax
+    clearTimeout(this.renderTimer)
+    if (soon) this.renderTimer = window.setTimeout(() => this.renderVisible(), 140)
+    else this.renderVisible()
+    this.onZoom?.(this.zoomLabel())
+  }
+
+  private renderVisible() {
+    const box = this.root.getBoundingClientRect()
     for (const p of this.pages) {
       const r = p.el.getBoundingClientRect()
-      const box = this.root.getBoundingClientRect()
       if (r.bottom > box.top - 600 && r.top < box.bottom + 600) this.render(p)
     }
-    this.onZoom?.(this.zoomLabel())
   }
 
   private async render(p: PageSlot | undefined) {
@@ -495,6 +550,7 @@ export class PdfViewer {
 
   destroy() {
     ++this.seq
+    clearTimeout(this.renderTimer)
     this.io.disconnect()
     this.ro.disconnect()
     this.pages.forEach((p) => p.task?.cancel())

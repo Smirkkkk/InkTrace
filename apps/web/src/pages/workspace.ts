@@ -169,7 +169,8 @@ const fileIcon = (p: string) => {
   return icon('file')
 }
 
-export async function renderWorkspace(app: HTMLElement, projectId: string, docParam: string | null, go: (p: string) => void): Promise<() => void> {
+/** `left` is aborted when the page is left; the function it resolves to releases the rest (editor, PDF, room). */
+export async function renderWorkspace(mount: HTMLElement, projectId: string, docParam: string | null, go: (p: string) => void, left: AbortSignal): Promise<() => void> {
   const me = auth.user!
   const myColor = userColor(me.id)
   const timers: number[] = []
@@ -177,6 +178,7 @@ export async function renderWorkspace(app: HTMLElement, projectId: string, docPa
   const every = (ms: number, fn: () => void) => timers.push(window.setInterval(() => !disposed && fn(), ms))
 
   const { project, documents, role: myRole } = await api<{ project: { id: string; title: string }; documents: Doc[]; role: Member['role'] }>(`/v1/projects/${encodeURIComponent(projectId)}`)
+  if (left.aborted) return () => {} // left while the project was loading: do not draw over the page that replaced it
   const canEdit = myRole === 'owner' || myRole === 'editor'
   const canSign = canEdit || myRole === 'signer'
   let members: Member[] = []
@@ -185,7 +187,7 @@ export async function renderWorkspace(app: HTMLElement, projectId: string, docPa
   document.title = `${project.title} · InkTrace`
 
   if (!doc || doc.state !== 'ready') {
-    app.innerHTML = `<div class="canvas-msg"><div><h3>${!doc ? tr('这个项目还没有内容') : doc.state === 'failed' ? tr('这个项目导入失败') : tr('正在导入…')}</h3><p>${doc?.state === 'failed' ? `${tr('可以')}<a href="${esc(withToken(`/v1/docs/${doc.id}/source`))}" download>${tr('下载原件')}</a>${tr('检查后重新上传。')}` : `<a href="/" data-go="/">${tr('回到项目列表')}</a>`}</p></div></div>`
+    mount.innerHTML = `<div class="canvas-msg"><div><h3>${!doc ? tr('这个项目还没有内容') : doc.state === 'failed' ? tr('这个项目导入失败') : tr('正在导入…')}</h3><p>${doc?.state === 'failed' ? `${tr('可以')}<a href="${esc(withToken(`/v1/docs/${doc.id}/source`))}" download>${tr('下载原件')}</a>${tr('检查后重新上传。')}` : `<a href="/" data-go="/">${tr('回到项目列表')}</a>`}</p></div></div>`
     if (doc?.state === 'initializing') {
       every(1500, async () => {
         const r = await api(`/v1/docs/${doc.id}`).catch(() => null)
@@ -199,7 +201,7 @@ export async function renderWorkspace(app: HTMLElement, projectId: string, docPa
   }
   const docId = doc.id
 
-  app.innerHTML = `
+  mount.innerHTML = `
   <div class="ws">
     <header class="ws-top">
       <button class="btn ghost" data-go="/" title="${tr('返回项目列表')}">${icon('home')}</button>
@@ -321,6 +323,9 @@ export async function renderWorkspace(app: HTMLElement, projectId: string, docPa
       </aside>
     </div>
   </div>`
+  // the page's own element, not the shared root: work that finishes after the page was left (a compile, a reload)
+  // then updates this detached markup, instead of finding nothing or touching the page that replaced it
+  const app = mount.firstElementChild as HTMLElement
 
   const $ = <T extends HTMLElement = HTMLElement>(sel: string) => app.querySelector<T>(sel)!
   const body = $('#body')
@@ -330,6 +335,10 @@ export async function renderWorkspace(app: HTMLElement, projectId: string, docPa
   // ------------------------------------------------------------ Yjs room
   const ydoc = new Y.Doc({ gc: false })
   const session = await api(`/v1/docs/${encodeURIComponent(docId)}/sessions`, {})
+  if (left.aborted) {
+    ydoc.destroy()
+    return () => {}
+  }
   const provider = new WebsocketProvider(wsBase(), docId, ydoc, { params: { session: session.session_id, auth: session.auth }, disableBc: true, maxBackoffTime: 4000 })
   provider.awareness.setLocalStateField('user', { id: me.id, name: me.name, color: myColor, colorLight: myColor + '38' })
   let synced = false
@@ -345,8 +354,7 @@ export async function renderWorkspace(app: HTMLElement, projectId: string, docPa
       review.focus(id, false)
     },
   })
-  const pdf = new PdfViewer($('#pdf'))
-  pdf.onZoom = (label) => ($('#zoom-label').textContent = label)
+  const pdf = new PdfViewer($('#pdf'), $('.pdf-head'))
 
   // ------------------------------------------------------------ review (the agent's proposals)
   const review = createReview({
@@ -481,7 +489,7 @@ export async function renderWorkspace(app: HTMLElement, projectId: string, docPa
     }
     const line = t.closest<HTMLElement>('[data-line]')
     if (line) openLine(line.dataset.path!, Number(line.dataset.line))
-  })
+  }, { signal: left })
 
   // splitter
   const savedSplit = Number(localStorage.getItem('inktrace.split') ?? 50)
@@ -1408,7 +1416,6 @@ export async function renderWorkspace(app: HTMLElement, projectId: string, docPa
     $('#issues-btn').setAttribute('aria-pressed', String(on))
   }
   $('#issues-btn').onclick = () => toggleIssues()
-  app.querySelectorAll<HTMLButtonElement>('[data-zoom]').forEach((b) => (b.onclick = () => pdf.setZoom(b.dataset.zoom === 'fit' ? 'fit' : (b.dataset.zoom as 'in' | 'out'))))
   const applyDiagnostics = () => {
     const e = currentId ? fileById(ydoc, currentId) : null
     if (!e?.text || !lastCompile) return ed.setDiagnostics([])

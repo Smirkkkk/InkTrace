@@ -90,6 +90,7 @@ agent                 ├── 实时同步 ──▶ 服务端 ──▶ Postg
 
 ```bash
 npm test               # 单元、协议和端到端测试（配好 TeX Live 时会真的编译）
+npm run test:e2e       # 网页端的浏览器测试，需要服务已在运行（使用本机的 Chrome）
 npm run typecheck
 npm run dev:web        # Vite 开发服务器，/v1 转发到 :8787
 node packages/i18n/scripts/extract.mjs --check   # 检查各语言的界面文字是否齐全

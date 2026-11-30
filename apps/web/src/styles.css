@@ -392,6 +392,12 @@ details.receipts summary { cursor: pointer; color: var(--mute); font-size: 12.5p
 .splitter:hover, .ws-center.dragging .splitter { opacity: 1; box-shadow: 0 0 12px rgba(255, 42, 109, .7); }
 .pdf-pane { grid-template-rows: 38px auto minmax(0, 1fr); background: var(--canvas); }
 .pdf-head .zoom { min-width: 76px; justify-content: center; font-variant-numeric: tabular-nums; }
+/* a narrow PDF pane: the zoom buttons at the right end must stay in reach, so the status shortens and the labels go first */
+.pdf-pane { container: pdf-pane / inline-size; }
+.pdf-head #c-status { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+@container pdf-pane (max-width: 460px) { .pdf-head .btn > span:not(.count) { display: none; } .pdf-head .zoom { min-width: 48px; } }
+@container pdf-pane (max-width: 330px) { .pdf-head { gap: 2px; padding: 0 4px; } .pdf-head #c-status { display: none; } .pdf-head .btn.sm { padding: 0 5px; } .pdf-head .zoom { min-width: 0; } }
+@container pdf-pane (max-width: 210px) { .pdf-head #pdf-src, .pdf-head #issues-btn { display: none; } }
 .pdf-head .count { font-size: 11px; background: var(--side-2); border-radius: 99px; padding: 0 6px; }
 .pdf-head .count.err { background: var(--pink); color: #fff; box-shadow: 0 0 8px rgba(255, 42, 109, .8); }
 .pdf { overflow: auto; position: relative; padding: 18px 0 40px;

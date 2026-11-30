@@ -21,14 +21,15 @@ interface Project {
 type Filter = 'all' | 'mine' | 'shared' | 'trash'
 export const ROLE_LABEL: Record<string, string> = { owner: tr('所有者'), editor: tr('编辑'), signer: tr('签署人'), viewer: tr('查看') }
 
-export async function renderProjects(app: HTMLElement, go: (path: string) => void) {
+/** `left` is aborted when the page is left: its listeners go with it, so a visit never adds to what an earlier one left behind. */
+export async function renderProjects(mount: HTMLElement, go: (path: string) => void, left: AbortSignal) {
   const me = auth.user!
   let filter: Filter = 'all'
   let query = ''
   let projects: Project[] = []
   let trash: Project[] = []
 
-  app.innerHTML = `
+  mount.innerHTML = `
   <div class="dash">
     <aside class="dash-side">
       <a class="brand" href="/"><span class="brand-mark">I</span>InkTrace</a>
@@ -64,6 +65,9 @@ export async function renderProjects(app: HTMLElement, go: (path: string) => voi
       <input type="file" id="file" accept=".docx,.zip,.tex,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/zip" hidden>
     </main>
   </div>`
+  // the page's own element, not the shared root: work that finishes after the page was left (a compile, a reload)
+  // then updates this detached markup, instead of finding nothing or touching the page that replaced it
+  const app = mount.firstElementChild as HTMLElement
 
   const rows = app.querySelector<HTMLElement>('#rows')!
   const render = () => {
@@ -270,7 +274,7 @@ export async function renderProjects(app: HTMLElement, go: (path: string) => voi
       api(`/v1/projects/${encodeURIComponent(rs.dataset.restore!)}/restore`, {})
         .then(async () => (toast(tr('已恢复')), await load(), await loadTrash()))
         .catch((err) => toast(err instanceof ApiError ? err.message : String(err), 'err'))
-  })
+  }, { signal: left })
   app.querySelector('#new')!.addEventListener('click', (e) => {
     e.stopPropagation()
     toggleMenu(app.querySelector<HTMLElement>('#new-menu')!)
@@ -281,12 +285,12 @@ export async function renderProjects(app: HTMLElement, go: (path: string) => voi
     render()
   })
   // drop a .docx / .zip / .tex anywhere on the dashboard to import it
-  app.addEventListener('dragover', (e) => e.preventDefault())
+  app.addEventListener('dragover', (e) => e.preventDefault(), { signal: left })
   app.addEventListener('drop', (e) => {
     if ((e.target as HTMLElement).closest('.modal')) return
     e.preventDefault()
     const f = e.dataTransfer?.files?.[0]
     if (f) uploadDialog(f)
-  })
+  }, { signal: left })
   await load()
 }

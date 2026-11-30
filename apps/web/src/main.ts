@@ -4,7 +4,7 @@ import { initI18n, tr } from './i18n'
 
 // load the interface language first: page modules build translated constants when they load
 await initI18n()
-const [{ auth }, { closeMenusOnOutsideClick, esc }, { renderLogin }, { renderProjects }, { renderWorkspace }] = await Promise.all([
+const [{ auth }, { closeMenusOnOutsideClick, closeModals, esc }, { renderLogin }, { renderProjects }, { renderWorkspace }] = await Promise.all([
   import('./api'),
   import('./ui'),
   import('./pages/login'),
@@ -14,7 +14,10 @@ const [{ auth }, { closeMenusOnOutsideClick, esc }, { renderLogin }, { renderPro
 const { renderJoin } = await import('./share')
 
 const app = document.getElementById('app')!
-let cleanup: (() => void) | null = null
+// The page on screen. Its signal is aborted when the page is left: whatever a page attaches outside its own
+// markup (listeners on #app, window or document, timers, sockets) is registered against it, and a page that
+// is still loading when it is left must not draw.
+let page: AbortController | null = null
 
 function go(path: string) {
   if (path !== location.pathname + location.search) history.pushState(null, '', path)
@@ -22,8 +25,9 @@ function go(path: string) {
 }
 
 async function route() {
-  cleanup?.()
-  cleanup = null
+  page?.abort()
+  const here = (page = new AbortController())
+  closeModals()
   app.className = ''
   const join = /^\/join\/([\w-]+)$/.exec(location.pathname)
   // a sign-up link from the server's admin: /?code=ABCDE-FGHJK
@@ -47,13 +51,16 @@ async function route() {
       await renderJoin(app, join[1], go)
     } else if (m) {
       document.title = 'InkTrace'
-      cleanup = await renderWorkspace(app, decodeURIComponent(m[1]), new URLSearchParams(location.search).get('doc'), go)
+      const off = await renderWorkspace(app, decodeURIComponent(m[1]), new URLSearchParams(location.search).get('doc'), go, here.signal)
+      if (here.signal.aborted) off()
+      else here.signal.addEventListener('abort', off, { once: true })
     } else {
       document.title = tr('项目 · InkTrace')
-      await renderProjects(app, go)
+      await renderProjects(app, go, here.signal)
     }
-    if (ghResult) await afterGithub(ghResult, next)
+    if (ghResult && !here.signal.aborted) await afterGithub(ghResult, next)
   } catch (err) {
+    if (here.signal.aborted) return // a page that was already left failed late: the page on screen is not its to replace
     app.innerHTML = `<div class="canvas-msg"><div><h3>${tr('出错了')}</h3><p>${esc(err instanceof Error ? err.message : err)}</p><p><a href="/">${tr('回到项目列表')}</a></p></div></div>`
   }
 }
