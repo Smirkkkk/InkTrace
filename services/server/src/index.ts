@@ -40,6 +40,7 @@ const app = createApp(store, {
   trustProxy: process.env.INKTRACE_TRUST_PROXY === '1',
   allowPrivateModels: process.env.INKTRACE_ALLOW_PRIVATE_MODELS === '1',
   githubClientId: process.env.INKTRACE_GITHUB_CLIENT_ID || null,
+  githubClientSecret: process.env.INKTRACE_GITHUB_CLIENT_SECRET || null,
   registration: process.env.INKTRACE_REGISTRATION === 'invite' || process.env.INKTRACE_REGISTRATION === 'closed' ? process.env.INKTRACE_REGISTRATION : 'open',
   admins: (process.env.INKTRACE_ADMINS ?? '').split(',').filter(Boolean),
 })

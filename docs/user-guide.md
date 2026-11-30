@@ -147,14 +147,14 @@ The **Signing log** shows each event with person, time, face-match score and doc
 
 A project can follow a GitHub repository: one branch, and optionally one folder of it. Everyone who may edit the project can sync, like collaborators on the repository.
 
-1. **Connect your GitHub account** in **My connections**: paste a token, or **Sign in with GitHub** if your server offers it. A fine-grained token needs the repositories you sync with **Contents: read and write**; a classic token needs `repo`. It is kept encrypted and used only for syncing.
-2. **Link the project**: **GitHub** in the top bar (owners), then the repository (`owner/name` or its address), a branch (the default branch if empty) and a folder (the whole repository if empty). You need write access to it. If the repository already has files, they are pulled in first.
+1. **Connect your GitHub account** in **My connections**: **Connect GitHub** takes you to GitHub to approve InkTrace and back again (if your server is set up for it). Otherwise sign in with a code, or paste a token: a fine-grained token needs the repositories you sync with **Contents: read and write**; a classic token needs `repo`. It is kept encrypted and used only for syncing.
+2. **Link the project**: **GitHub** in the top bar (owners), then pick the repository from the list of yours (type to search; pasting `owner/name` or its address also works), a branch (the default branch if empty) and a folder (the whole repository if empty). You need write access to it. If the repository already has files, they are pulled in first.
 3. **Pull** brings GitHub's new commits in. Files changed only on GitHub are taken as they are; files changed on both sides are merged line by line. Where both changed the same lines, InkTrace keeps its own lines and lists the file as a conflict: look at it (**Locate**), then **Keep this side** or **Use GitHub's**.
 4. **Push** sends what changed here as one commit, with your message. The commit lists who wrote in InkTrace since the last push and the agent tasks. If GitHub has new commits, pull first; push waits until conflicts are settled.
 
 The GitHub button shows a dot when there is something to pull or push, orange for conflicts. Members without a GitHub account of their own sync with the account of the person who linked the project; the commit says who pushed. Pulls appear in **History**, and text pulled from GitHub is marked "from GitHub" in the author colors.
 
-To start from a repository instead, use **New project → Import from GitHub…**.
+To start from a repository instead, use **New project → Import from GitHub…** (also on the empty project list): pick one of your repositories and it becomes a project that stays linked, ready to pull and push.
 
 ## Languages
 

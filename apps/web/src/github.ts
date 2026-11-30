@@ -7,7 +7,7 @@
 import { api, ApiError } from './api'
 import { ago, esc, icon, modal, toast } from './ui'
 import { tr } from './i18n'
-import { myModelsDialog } from './mymodels'
+import { connectGithubWeb, myModelsDialog } from './mymodels'
 
 interface Status {
   link: null | {
@@ -21,6 +21,8 @@ interface Status {
     url: string
   }
   me: { login: string; name: string | null } | null
+  /** signing in on GitHub's website is set up on this server */
+  web?: boolean
   local_changes?: number
   remote_moved?: boolean
   can_sync?: boolean
@@ -31,6 +33,57 @@ const fail = (err: unknown) => toast(err instanceof ApiError ? err.message : Str
 
 /** Where to connect a GitHub account first. */
 const connectFirst = () => `<p>${tr('先连接你的 GitHub 账号。')}</p><button class="btn primary sm" data-connect>${icon('git')}${tr('连接 GitHub…')}</button>`
+/** on GitHub's website when the server has it, else in "My connections"; `then`: where GitHub sends the person back */
+const connect = (web: boolean | undefined, then: string, again: () => void) => (web ? connectGithubWeb(then).catch(fail) : myModelsDialog(again))
+
+interface RepoInfo {
+  full_name: string
+  private: boolean
+  default_branch: string
+  description: string | null
+  pushed_at: string | null
+  can_push: boolean
+}
+/**
+ * The repository field doubles as a search over the person's repositories,
+ * listed below it; a click fills it in. Pasting owner/name or a link still works.
+ */
+function repoPicker(input: HTMLInputElement, list: HTMLElement, opts: { pushOnly?: boolean; onPick?: (r: RepoInfo) => void } = {}) {
+  let repos: RepoInfo[] | null = null
+  let failed = ''
+  const paint = () => {
+    if (failed) return void (list.innerHTML = `<p class="warn small">${esc(failed)}</p>`)
+    if (!repos) return void (list.innerHTML = `<p class="muted small">${tr('正在读取你的仓库…')}</p>`)
+    const q = input.value.trim().toLowerCase()
+    const pool = opts.pushOnly ? repos.filter((r) => r.can_push) : repos
+    const hits = pool.filter((r) => !q || r.full_name.toLowerCase().includes(q) || (r.description ?? '').toLowerCase().includes(q)).slice(0, 60)
+    list.innerHTML = hits.length
+      ? `<ul class="gh-repos">${hits
+          .map((r) => {
+            const [owner, name] = r.full_name.split('/')
+            return `<li><button type="button" data-pick="${esc(r.full_name)}"${r.full_name.toLowerCase() === q ? ' class="on"' : ''}>
+              <span class="gh-rn">${esc(owner)}/<b>${esc(name)}</b>${r.private ? ` <span class="chip">${tr('私有')}</span>` : ''}</span>
+              <span class="muted small">${r.pushed_at ? esc(ago(r.pushed_at)) : ''}</span>
+              ${r.description ? `<span class="gh-rd muted small">${esc(r.description)}</span>` : ''}
+            </button></li>`
+          })
+          .join('')}</ul>`
+      : `<p class="muted small">${pool.length ? tr('没有找到匹配的仓库。也可以直接粘贴 owner/name 或链接。') : tr('你的 GitHub 账号下还没有仓库。')}</p>`
+  }
+  input.addEventListener('input', paint)
+  list.addEventListener('click', (e) => {
+    const b = (e.target as HTMLElement).closest<HTMLElement>('[data-pick]')
+    if (!b) return
+    input.value = b.dataset.pick!
+    paint()
+    const r = repos?.find((x) => x.full_name === b.dataset.pick)
+    if (r) opts.onPick?.(r)
+  })
+  paint()
+  api<{ repos: RepoInfo[] }>('/v1/me/github/repos')
+    .then((r) => ((repos = r.repos), paint()))
+    .catch((err) => ((failed = err instanceof ApiError ? err.message : String(err)), paint()))
+}
 
 export function githubDialog(opts: { docId: string; owner: boolean; canEdit: boolean; onLocate?: (path: string, line: number) => void; onChange?: (s: Status) => void }) {
   const { root, close } = modal('GitHub', `<div class="gh"><p class="muted">${tr('加载中…')}</p></div>`)
@@ -47,7 +100,8 @@ export function githubDialog(opts: { docId: string; owner: boolean; canEdit: boo
         ? s.me
           ? `<p class="muted small">${tr('把这个项目和一个 GitHub 仓库连起来：GitHub 上的提交可以拉进来，这里的修改推送成一次提交。项目成员都能同步，就像仓库的协作者；没连 GitHub 的成员用你的账号同步。')}</p>
              <form id="gh-link" class="mine-add">
-               <label class="lbl">${tr('仓库')}<input class="field" name="repo" placeholder="owner/name ${tr('或')} https://github.com/owner/name" required></label>
+               <label class="lbl">${tr('仓库')}<input class="field" name="repo" placeholder="${tr('搜索你的仓库，或粘贴 owner/name 或链接')}" required autocomplete="off" spellcheck="false"></label>
+               <div class="gh-pick"></div>
                <div class="grid2">
                  <label class="lbl">${tr('分支（可选）')}<input class="field" name="branch" placeholder="${tr('默认分支')}"></label>
                  <label class="lbl">${tr('文件夹（可选）')}<input class="field" name="dir" placeholder="${tr('整个仓库')}"></label>
@@ -57,6 +111,11 @@ export function githubDialog(opts: { docId: string; owner: boolean; canEdit: boo
              </form>`
           : connectFirst()
         : `<p class="muted">${tr('这个项目还没有连接 GitHub 仓库。项目所有者可以连接。')}</p>`
+      const form = box.querySelector<HTMLFormElement>('#gh-link')
+      if (form) {
+        const branch = form.querySelector<HTMLInputElement>('[name=branch]')!
+        repoPicker(form.querySelector<HTMLInputElement>('[name=repo]')!, form.querySelector<HTMLElement>('.gh-pick')!, { pushOnly: true, onPick: (r) => ((branch.placeholder = r.default_branch), form.querySelector<HTMLButtonElement>('[type=submit]')!.focus()) })
+      }
       return
     }
     const where = `${esc(l.repo)} · ${esc(l.branch)}${l.dir ? ` · ${esc(l.dir)}/` : ''}`
@@ -125,7 +184,7 @@ export function githubDialog(opts: { docId: string; owner: boolean; canEdit: boo
   })
   box.addEventListener('click', (e) => {
     const t = e.target as HTMLElement
-    if (t.closest('[data-connect]')) return void myModelsDialog(() => load().catch(fail))
+    if (t.closest('[data-connect]')) return void connect(st?.web, `${location.pathname}?next=github`, () => load().catch(fail))
     if (t.closest('[data-pull]'))
       return void run(
         () => api(`/v1/docs/${opts.docId}/github/pull`, {}),
@@ -158,15 +217,19 @@ export function githubImportDialog(open: (projectId: string) => void) {
     `<div class="gh"><p class="muted">${tr('加载中…')}</p></div>`,
   )
   const box = m.root.querySelector<HTMLElement>('.gh')!
+  let web: boolean | undefined
   const paint = async () => {
-    const { github } = await api<{ github: { login: string } | null }>('/v1/me/github')
+    const me = await api<{ github: { login: string } | null; web?: boolean }>('/v1/me/github')
+    web = me.web
+    const github = me.github
     if (!github) {
       box.innerHTML = connectFirst()
       return
     }
     box.innerHTML = `<form id="gh-import" class="mine-add">
         <p class="muted small">${tr('以 {0} 的身份读取。导入后项目会连着这个仓库，可以继续拉取和推送。', esc(github.login))}</p>
-        <label class="lbl">${tr('仓库')}<input class="field" name="repo" placeholder="owner/name ${tr('或')} https://github.com/owner/name" required autofocus></label>
+        <label class="lbl">${tr('仓库')}<input class="field" name="repo" placeholder="${tr('搜索你的仓库，或粘贴 owner/name 或链接')}" required autofocus autocomplete="off" spellcheck="false"></label>
+        <div class="gh-pick"></div>
         <div class="grid2">
           <label class="lbl">${tr('分支（可选）')}<input class="field" name="branch" placeholder="${tr('默认分支')}"></label>
           <label class="lbl">${tr('文件夹（可选）')}<input class="field" name="dir" placeholder="${tr('整个仓库')}"></label>
@@ -174,9 +237,18 @@ export function githubImportDialog(open: (projectId: string) => void) {
         <label class="lbl">${tr('项目名称')}<input class="field" name="title" placeholder="${tr('默认使用仓库名')}"></label>
         <button class="btn primary sm" type="submit">${icon('download')}${tr('导入')}</button>
       </form>`
+    const form = box.querySelector<HTMLFormElement>('#gh-import')!
+    const field = (n: string) => form.querySelector<HTMLInputElement>(`[name=${n}]`)!
+    repoPicker(field('repo'), form.querySelector<HTMLElement>('.gh-pick')!, {
+      onPick: (r) => {
+        field('branch').placeholder = r.default_branch
+        field('title').placeholder = r.full_name.split('/')[1]
+        form.querySelector<HTMLButtonElement>('[type=submit]')!.focus()
+      },
+    })
   }
   box.addEventListener('click', (e) => {
-    if ((e.target as HTMLElement).closest('[data-connect]')) myModelsDialog(() => paint().catch(fail))
+    if ((e.target as HTMLElement).closest('[data-connect]')) connect(web, '/?next=github-import', () => paint().catch(fail))
   })
   box.addEventListener('submit', async (e) => {
     const form = (e.target as HTMLElement).closest<HTMLFormElement>('#gh-import')

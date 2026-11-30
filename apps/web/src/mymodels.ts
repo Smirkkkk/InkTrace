@@ -26,6 +26,12 @@ interface LocalView {
   sources: Array<{ name: string; available: boolean; models: Array<{ id: string; name: string; available?: boolean }> }>
 }
 
+/** Sign in on GitHub's website; GitHub sends the person back to `then` with ?github=connected|denied|failed. */
+export async function connectGithubWeb(then: string) {
+  const { url } = await api<{ url: string }>('/v1/me/github/authorize', { then })
+  location.href = url
+}
+
 export function myModelsDialog(onChange?: () => void) {
   const { root, close } = modal(tr('我的连接'), `<div class="mine"><p class="muted">${tr('加载中…')}</p></div>`)
   const box = root.querySelector<HTMLElement>('.mine')!
@@ -37,7 +43,7 @@ export function myModelsDialog(onChange?: () => void) {
     const [{ keys }, { agent }, gh] = await Promise.all([
       api<{ keys: KeyView[] }>('/v1/me/keys'),
       api<{ agent: LocalView | null }>('/v1/me/agent'),
-      api<{ github: { login: string; name: string | null } | null; device: boolean }>('/v1/me/github'),
+      api<{ github: { login: string; name: string | null } | null; device: boolean; web?: boolean }>('/v1/me/github'),
     ])
     const cmd = token ? `npm run agent -- --server ${location.origin} --token ${token}` : ''
     const models = (agent?.sources ?? []).filter((s) => s.available).map((s) => `${s.name}${s.models.length ? ` (${s.models.filter((m) => m.id && m.available !== false).map((m) => m.name || m.id).slice(0, 4).join(', ')})` : ''}`)
@@ -68,6 +74,7 @@ cd InkTrace &amp;&amp; npm install</pre></li>
           ? `<p><span class="chip ok sm"><span class="dot"></span>${tr('已连接')}</span> <b>${esc(gh.github.login)}</b>${gh.github.name ? ` <span class="muted small">${esc(gh.github.name)}</span>` : ''} <button class="btn sm ghost" data-gh-off>${tr('断开')}</button></p>
              <p class="muted small">${tr('在项目顶栏点 GitHub，就能连接仓库、拉取和推送。')}</p>`
           : `<p class="muted small">${tr('连接后，项目可以和一个 GitHub 仓库同步：拉取 GitHub 上的提交，把这里的修改推送成一次提交。项目成员就像仓库的协作者。')}</p>
+             ${gh.web ? `<div class="share-row"><button class="btn sm primary" data-gh-web>${icon('git')}${tr('连接 GitHub')}</button></div><p class="muted small">${tr('会跳到 GitHub 确认授权，然后回到这里。')}</p><details class="gh-other"><summary class="muted small">${tr('其他方式')}</summary>` : ''}
              ${gh.device
                ? device
                  ? `<div class="gh-code"><p>${tr('打开 {0}，输入这个代码：', `<a href="${esc(device.verification_uri)}" target="_blank" rel="noopener">${esc(device.verification_uri.replace(/^https:\/\//, ''))}</a>`)}</p><div class="cmd-row"><pre class="cmd big" id="gh-user-code">${esc(device.user_code)}</pre><button class="btn sm" data-gh-copy>${tr('复制')}</button></div><p class="muted small">${tr('在 GitHub 上确认之后，这里会自动连上。')}</p></div>`
@@ -77,7 +84,7 @@ cd InkTrace &amp;&amp; npm install</pre></li>
                <label class="lbl">GitHub token<input class="field" name="token" type="password" autocomplete="off" spellcheck="false" placeholder="github_pat_…" required></label>
                <p class="muted small">${tr('在 GitHub 生成一个细粒度 token：选要同步的仓库，权限给 Contents 读写（新建仓库再加 Administration）。也可以用勾选 repo 的经典 token。token 加密保存，只用于你的同步。')} <a href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noopener">${tr('去生成')}</a></p>
                <button class="btn primary sm" type="submit">${icon('git')}${tr('连接 GitHub')}</button>
-             </form>`}
+             </form>${gh.web ? '</details>' : ''}`}
       </section>
 
       <section class="mine-sec">
@@ -159,6 +166,8 @@ cd InkTrace &amp;&amp; npm install</pre></li>
         await api('/v1/me/github/disconnect', {})
         await render()
         onChange?.()
+      } else if (t.closest('[data-gh-web]')) {
+        await connectGithubWeb(location.pathname + location.search)
       } else if (t.closest('[data-gh-device]')) {
         device = await api('/v1/me/github/device', {})
         await render()

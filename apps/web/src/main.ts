@@ -31,6 +31,16 @@ async function route() {
   if (!auth.token) return renderLogin(app, () => go(location.pathname === '/' ? '/' : location.pathname + location.search), join ? tr('登录或注册后即可加入项目。') : '', code ? 'register' : 'login', join ? join[1] : null, code)
   if (code) history.replaceState(null, '', '/')
   const m = /^\/project\/([^/]+)$/.exec(location.pathname)
+  // back from signing in on GitHub (?github=connected|denied|failed), and what to open next
+  const q = new URLSearchParams(location.search)
+  const ghResult = q.get('github')
+  const next = q.get('next')
+  if (ghResult || next) {
+    q.delete('github')
+    q.delete('next')
+    const rest = q.toString()
+    history.replaceState(null, '', location.pathname + (rest ? '?' + rest : ''))
+  }
   try {
     if (join) {
       document.title = tr('加入项目 · InkTrace')
@@ -42,9 +52,20 @@ async function route() {
       document.title = tr('项目 · InkTrace')
       await renderProjects(app, go)
     }
+    if (ghResult) await afterGithub(ghResult, next)
   } catch (err) {
     app.innerHTML = `<div class="canvas-msg"><div><h3>${tr('出错了')}</h3><p>${esc(err instanceof Error ? err.message : err)}</p><p><a href="/">${tr('回到项目列表')}</a></p></div></div>`
   }
+}
+
+async function afterGithub(result: string, next: string | null) {
+  const { api } = await import('./api')
+  const { toast } = await import('./ui')
+  if (result !== 'connected') return toast(result === 'denied' ? tr('你在 GitHub 上取消了授权') : tr('没能连上 GitHub，请再试一次'), 'err', 8000)
+  const me = await api<{ github: { login: string } | null }>('/v1/me/github').catch(() => null)
+  if (me?.github) toast(tr('已连接 GitHub：{0}', me.github.login))
+  if (next === 'github-import') (await import('./github')).githubImportDialog((id) => go(`/project/${id}`))
+  if (next === 'github') document.querySelector<HTMLButtonElement>('#gh-btn')?.click()
 }
 
 addEventListener('popstate', route)

@@ -23,8 +23,19 @@ export interface TreeEntry {
   size: number
 }
 
+export interface RepoInfo {
+  full_name: string
+  private: boolean
+  default_branch: string
+  description: string | null
+  pushed_at: string | null
+  can_push: boolean
+}
+
 export interface GitHub {
   user(): Promise<{ login: string; id: number; name: string | null }>
+  /** the repositories this person can open: their own, as a collaborator, and their organizations', most recently pushed first */
+  repos(): Promise<RepoInfo[]>
   repo(repo: string): Promise<{ default_branch: string; can_push: boolean; private: boolean; html_url: string }>
   /** the branch's head commit and its tree; null when the branch (or the whole repository) has no commits */
   head(repo: string, branch: string): Promise<{ sha: string; tree: string } | null>
@@ -71,6 +82,17 @@ export function github(token: string, http: typeof fetch = fetch): GitHub {
     async user() {
       const j = await call('GET', '/user')
       return { login: String(j.login), id: Number(j.id), name: j.name ? String(j.name) : null }
+    },
+    async repos() {
+      const out: RepoInfo[] = []
+      for (let page = 1; page <= 3; page++) {
+        const j = await call('GET', `/user/repos?per_page=100&page=${page}&sort=pushed&affiliation=owner,collaborator,organization_member`)
+        if (!Array.isArray(j)) break
+        for (const r of j)
+          out.push({ full_name: String(r.full_name), private: !!r.private, default_branch: String(r.default_branch ?? 'main'), description: r.description ? String(r.description) : null, pushed_at: r.pushed_at ? String(r.pushed_at) : null, can_push: !!r.permissions?.push })
+        if (j.length < 100) break
+      }
+      return out
     },
     async repo(repo) {
       const j = await call('GET', `/repos/${enc(repo)}`)
@@ -143,6 +165,25 @@ export async function devicePoll(clientId: string, deviceCode: string, http: typ
   const j: any = await r.json().catch(() => ({}))
   if (j.access_token) return String(j.access_token)
   if (j.error === 'authorization_pending' || j.error === 'slow_down') return null
+  throw new GitHubError(String(j.error_description ?? j.error ?? r.status), 400)
+}
+
+/**
+ * Signing in with GitHub on its own website (an OAuth app with a client secret
+ * and this server's callback address): the person approves InkTrace there and
+ * GitHub sends them back with a code, which the server trades for a token.
+ */
+export const authorizeUrl = (clientId: string, state: string) =>
+  `https://github.com/login/oauth/authorize?${new URLSearchParams({ client_id: clientId, scope: 'repo', state, allow_signup: 'true' })}`
+export async function webExchange(clientId: string, clientSecret: string, code: string, http: typeof fetch = fetch): Promise<string> {
+  const r = await http('https://github.com/login/oauth/access_token', {
+    method: 'POST',
+    headers: { accept: 'application/json', 'content-type': 'application/json', 'user-agent': 'InkTrace' },
+    body: JSON.stringify({ client_id: clientId, client_secret: clientSecret, code }),
+    signal: AbortSignal.timeout(20_000),
+  })
+  const j: any = await r.json().catch(() => ({}))
+  if (j.access_token) return String(j.access_token)
   throw new GitHubError(String(j.error_description ?? j.error ?? r.status), 400)
 }
 

@@ -726,6 +726,16 @@ html:has(.ws), html:has(.ws) body { overflow: clip; height: 100%; }
 #gh-btn .gh-dot.warn { background: var(--orange); box-shadow: 0 0 6px var(--orange); }
 .gh { display: grid; gap: 10px; min-width: min(520px, 80vw); }
 .gh.busy { opacity: .6; pointer-events: none; }
+.gh-pick:empty { display: none; }
+.gh-repos { list-style: none; margin: 0; padding: 4px; display: grid; gap: 2px; max-height: 248px; overflow: auto; border: 1px solid var(--line-2); border-radius: 10px; background: var(--night); }
+.gh-repos button { width: 100%; display: grid; grid-template-columns: 1fr auto; gap: 2px 10px; align-items: baseline; text-align: left; padding: 7px 9px; border: 1px solid transparent; border-radius: 8px; background: none; color: var(--ink); cursor: pointer; font: inherit; }
+.gh-repos button:hover { background: var(--side-2); }
+.gh-repos button.on { border-color: var(--mint); background: var(--ok-soft); }
+.gh-rn { font-size: 13px; overflow-wrap: anywhere; }
+.gh-rn .chip { height: 18px; font-size: 11px; padding: 0 6px; vertical-align: 1px; }
+.gh-rd { grid-column: 1 / -1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.gh-other summary { cursor: pointer; }
+.gh-other[open] { display: grid; gap: 8px; }
 .gh-repo { display: flex; align-items: center; gap: 8px; margin: 0; font-weight: 600; }
 .gh-repo .i { width: 16px; height: 16px; color: var(--mint); }
 .gh-state { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }

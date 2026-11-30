@@ -77,7 +77,7 @@ export async function renderProjects(app: HTMLElement, go: (path: string) => voi
     if (!visible.length) {
       rows.innerHTML = `<tr><td colspan="5"><div class="empty"><h3>${projects.length ? tr('没有匹配的项目') : tr('还没有项目')}</h3>
         <p>${projects.length ? tr('换个关键词试试。') : tr('新建一个示例项目，看看 agent 如何修改、停止和撤回。')}</p>
-        ${projects.length ? '' : `<button class="btn primary" data-new="sample">${icon('sample')}${tr('新建示例项目')}</button> <button class="btn" data-new="upload">${icon('upload')}${tr('上传 Word 或 LaTeX')}</button>`}</div></td></tr>`
+        ${projects.length ? '' : `<button class="btn primary" data-new="sample">${icon('sample')}${tr('新建示例项目')}</button> <button class="btn" data-new="upload">${icon('upload')}${tr('上传 Word 或 LaTeX')}</button> <button class="btn" data-new="github">${icon('git')}${tr('从 GitHub 导入')}</button>`}</div></td></tr>`
       return
     }
     rows.innerHTML = visible

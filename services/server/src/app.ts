@@ -50,7 +50,7 @@ import {
 import * as Y from 'yjs'
 import { PROVIDERS, effortsOf, keyVendor, listKeyModels, type KeyProvider, type ModelSources } from '@inktrace/models'
 import { BlobStore, mimeOf } from './blobs'
-import { GitHubError, deviceStart, devicePoll, gitBlobSha, github, repoName, type GitHub } from './github'
+import { GitHubError, authorizeUrl, deviceStart, devicePoll, gitBlobSha, github, repoName, webExchange, type GitHub, type RepoInfo } from './github'
 import { Rooms, type Room } from './room'
 import { TexToolchain, type CompileResult, type FigureBuild } from './tex'
 import { texLang } from './texlang'
@@ -93,6 +93,10 @@ export interface AppConfig {
   github?: (token: string) => GitHub
   /** an OAuth app's client id (device flow on): people sign in to GitHub instead of pasting a token */
   githubClientId?: string | null
+  /** with it, the OAuth app's client secret: people sign in on GitHub's website and come back here (callback /v1/github/callback) */
+  githubClientSecret?: string | null
+  /** for GitHub's sign-in endpoints (tests) */
+  githubFetch?: typeof fetch
   log?: (msg: string, extra?: Record<string, unknown>) => void
 }
 
@@ -143,6 +147,10 @@ interface FileReply {
 }
 interface BytesReply {
   __bytes: { data: Buffer; name: string; type: string; inline?: boolean }
+}
+/** a reply with its own status and headers: a redirect, or JSON that also sets a cookie */
+interface RawReply {
+  __raw: { status: number; headers: Record<string, string>; body?: unknown }
 }
 
 type Handler = (ctx: Ctx) => Promise<unknown>
@@ -1692,6 +1700,7 @@ export function createApp(store: Store, cfg: AppConfig) {
   // with their own GitHub account if they connected one, else with the account
   // of the person who linked the project.
   const gh = cfg.github ?? ((token: string) => github(token))
+  const webSignIn = !!(cfg.githubClientId && cfg.githubClientSecret)
   const ghShaOf = new Map<string, string>() // a stored blob's sha256 → its git hash
   const ghPath = (link: GithubLink, p: string) => (link.dir ? link.dir + '/' + p : p)
   /** a repository path as a project path; null for paths outside the folder or not synced */
@@ -1940,12 +1949,13 @@ export function createApp(store: Store, cfg: AppConfig) {
     const link = doc.github ?? null
     const mine = await store.getUserGithub(uid)
     const me = mine ? { login: mine.login, name: mine.name } : null
-    if (!link) return { link: null, me, device: !!cfg.githubClientId }
+    if (!link) return { link: null, me, device: !!cfg.githubClientId, web: webSignIn }
     const by = await store.getUserGithub(link.by)
     const out: Record<string, unknown> = {
       link: { repo: link.repo, branch: link.branch, dir: link.dir, sha: link.sha, synced_at: link.synced_at, conflicts: link.conflicts, by_login: by?.login ?? null, url: `https://github.com/${link.repo}/tree/${encodeURIComponent(link.branch)}${link.dir ? '/' + link.dir : ''}` },
       me,
       device: !!cfg.githubClientId,
+      web: webSignIn,
     }
     try {
       const room = (await readyRoom(doc.id)).room
@@ -1970,7 +1980,7 @@ export function createApp(store: Store, cfg: AppConfig) {
   on('GET', '/v1/me/github', async (ctx) => {
     const u = await user(ctx)
     const g = await store.getUserGithub(u.uid)
-    return { github: g ? { login: g.login, name: g.name, created_at: g.created_at } : null, device: !!cfg.githubClientId }
+    return { github: g ? { login: g.login, name: g.name, created_at: g.created_at } : null, device: !!cfg.githubClientId, web: webSignIn }
   })
   async function connectGithub(uid: string, token: string) {
     let who
@@ -1995,12 +2005,65 @@ export function createApp(store: Store, cfg: AppConfig) {
     await store.deleteUserGithub(u.uid)
     return { github: null }
   })
+  // signing in on GitHub's website: GitHub sends the person back to /v1/github/callback with a code.
+  // The state names who asked (signed, 10 minutes) and a nonce that must match a cookie set in the
+  // asking browser, so a link made by someone else cannot attach your GitHub to their account.
+  const GH_COOKIE = 'itk_gh'
+  const safeThen = (raw: unknown) => {
+    const s = String(raw ?? '/')
+    return /^\/(?![/\\])[\x21-\x7e]{0,300}$/.test(s) ? s : '/'
+  }
+  const withParam = (to: string, k: string, v: string) => to + (to.includes('?') ? '&' : '?') + `${k}=${encodeURIComponent(v)}`
+  const cookieOf = (req: http.IncomingMessage, name: string) =>
+    String(req.headers.cookie ?? '')
+      .split(';')
+      .map((c) => c.trim().split('='))
+      .find(([k]) => k === name)?.[1] ?? null
+  const secureReq = (req: http.IncomingMessage) => !!(req.socket as any).encrypted || (!!cfg.trustProxy && String(req.headers['x-forwarded-proto'] ?? '').split(',')[0].trim() === 'https')
+  on('POST', '/v1/me/github/authorize', async (ctx) => {
+    const u = await user(ctx)
+    if (!webSignIn) throw new HttpError(404, L('这台服务器没有配置“用 GitHub 登录”，请粘贴 token'))
+    const nonce = randomBytes(16).toString('base64url')
+    const state = sign({ typ: 'gh-web', uid: u.uid, then: safeThen(((await ctx.body()) ?? {}).then), nonce, exp: Date.now() + 10 * 60_000 })
+    const cookie = `${GH_COOKIE}=${nonce}; Path=/v1/github/callback; Max-Age=600; HttpOnly; SameSite=Lax${secureReq(ctx.req) ? '; Secure' : ''}`
+    return { __raw: { status: 200, headers: { 'set-cookie': cookie }, body: { url: authorizeUrl(cfg.githubClientId!, state) } } }
+  })
+  on('GET', '/v1/github/callback', async (ctx) => {
+    const st = verify(ctx.query.get('state'))
+    const then = st?.typ === 'gh-web' ? safeThen(st.then) : '/'
+    const back = (result: string) => ({ __raw: { status: 302, headers: { location: withParam(then, 'github', result), 'set-cookie': `${GH_COOKIE}=; Path=/v1/github/callback; Max-Age=0; HttpOnly; SameSite=Lax` } } })
+    if (!webSignIn || !st || st.typ !== 'gh-web') return back('failed')
+    if (ctx.query.get('error')) return back('denied')
+    const nonce = cookieOf(ctx.req, GH_COOKIE)
+    if (!nonce || nonce !== st.nonce) return back('failed')
+    try {
+      const token = await webExchange(cfg.githubClientId!, cfg.githubClientSecret!, String(ctx.query.get('code') ?? ''), cfg.githubFetch)
+      await connectGithub(String(st.uid), token)
+      return back('connected')
+    } catch (err) {
+      log('github sign-in failed', { err: String((err as Error)?.message ?? err) })
+      return back('failed')
+    }
+  })
+  /** the repositories to pick from (a minute's cache per person) */
+  const repoCache = new Map<string, { at: number; repos: RepoInfo[] }>()
+  on('GET', '/v1/me/github/repos', async (ctx) => {
+    const u = await user(ctx)
+    const own = await store.getUserGithub(u.uid)
+    if (!own) throw new HttpError(400, L('请先在头像菜单「我的连接」里连接 GitHub'))
+    const hit = repoCache.get(u.uid)
+    if (hit && hit.at > Date.now() - 60_000 && ctx.query.get('fresh') !== '1') return { repos: hit.repos }
+    const repos = await gh(unseal(own.secret)).repos().catch(ghFail)
+    repoCache.set(u.uid, { at: Date.now(), repos })
+    return { repos }
+  })
+
   // signing in with GitHub (device flow): the code is shown here, entered on github.com
   const devices = new Map<string, { uid: string; code: string; until: number }>()
   on('POST', '/v1/me/github/device', async (ctx) => {
     const u = await user(ctx)
     if (!cfg.githubClientId) throw new HttpError(404, L('这台服务器没有配置“用 GitHub 登录”，请粘贴 token'))
-    const d = await deviceStart(cfg.githubClientId).catch(ghFail)
+    const d = await deviceStart(cfg.githubClientId, cfg.githubFetch).catch(ghFail)
     const handle = rid('g')
     for (const [k, v] of devices) if (v.until < Date.now()) devices.delete(k)
     devices.set(handle, { uid: u.uid, code: d.device_code, until: Date.now() + d.expires_in * 1000 })
@@ -2011,7 +2074,7 @@ export function createApp(store: Store, cfg: AppConfig) {
     const handle = String(((await ctx.body()) ?? {}).handle ?? '')
     const d = devices.get(handle)
     if (!d || d.uid !== u.uid || d.until < Date.now()) throw new HttpError(410, L('这个代码过期了，请重新开始'))
-    const token = await devicePoll(cfg.githubClientId!, d.code).catch(ghFail)
+    const token = await devicePoll(cfg.githubClientId!, d.code, cfg.githubFetch).catch(ghFail)
     if (!token) return { pending: true }
     devices.delete(handle)
     return connectGithub(u.uid, token)
@@ -2809,6 +2872,11 @@ export function createApp(store: Store, cfg: AppConfig) {
         }
         const out = await h(ctx)
         if (out && typeof out === 'object' && '__file' in out) return serveFile(res, (out as FileReply).__file)
+        if (out && typeof out === 'object' && '__raw' in out) {
+          const r = (out as RawReply).__raw
+          res.writeHead(r.status, { 'cache-control': 'no-store', ...(r.body === undefined ? {} : { 'content-type': 'application/json; charset=utf-8' }), ...r.headers })
+          return res.end(r.body === undefined ? undefined : JSON.stringify(r.body))
+        }
         if (out && typeof out === 'object' && '__bytes' in out) {
           const b = (out as BytesReply).__bytes
           res.writeHead(200, { 'content-type': b.type, 'content-length': b.data.length, 'content-disposition': disposition(b.name, b.inline), 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' })

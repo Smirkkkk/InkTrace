@@ -70,6 +70,10 @@ function fake(token: string): GitHub {
       need()
       return { login: who.login, id: who.id, name: who.login.toUpperCase() }
     },
+    async repos() {
+      need()
+      return [...repos].map(([full_name, r]) => ({ full_name, private: true, default_branch: 'main', description: null, pushed_at: null, can_push: r.writers.has(who.login) }))
+    },
     async repo(name) {
       const r = repoOf(name)
       return { default_branch: 'main', can_push: r.writers.has(who.login), private: true, html_url: 'https://github.com/' + name }
@@ -278,5 +282,82 @@ describe('GitHub', () => {
     expect(c.message).toContain('Written in InkTrace by: Bob')
     expect(c.message).toContain("through alice's link")
     expect(r.read('main', 'paper/' + main)).toContain('% Bob was here')
+  })
+})
+
+describe("signing in on GitHub's website", () => {
+  let app2: ReturnType<typeof createApp>
+  let base2 = ''
+  // GitHub's token endpoint: the right code and client secret give alice's token
+  const githubFetch = (async (url: string, init: RequestInit) => {
+    const b = JSON.parse(String(init.body))
+    const ok = url === 'https://github.com/login/oauth/access_token' && b.client_id === 'cid' && b.client_secret === 'csecret' && b.code === 'good-code'
+    return new Response(JSON.stringify(ok ? { access_token: 'ghp_alice_000000000000000000' } : { error: 'bad_verification_code' }), { headers: { 'content-type': 'application/json' } })
+  }) as typeof fetch
+  beforeAll(async () => {
+    app2 = createApp(new MemoryStore(), { secret: 'gh2', workerToken: 'w', dataDir: mkdtempSync(path.join(tmpdir(), 'inktrace-ghw-')), assetsDir: path.join(__dirname, '../assets'), devLogin: true, github: fake, githubClientId: 'cid', githubClientSecret: 'csecret', githubFetch, log: () => {} })
+    await new Promise<void>((r) => app2.server.listen(0, '127.0.0.1', () => r()))
+    base2 = `http://127.0.0.1:${(app2.server.address() as { port: number }).port}`
+  })
+  afterAll(async () => {
+    await app2?.close()
+  })
+  const post = (p: string, body: unknown, token: string) => fetch(base2 + p, { method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer ' + token }, body: JSON.stringify(body) })
+  const get = (p: string, token?: string) => fetch(base2 + p, { headers: token ? { authorization: 'Bearer ' + token } : {} }).then((r) => r.json())
+  /** GitHub sending the browser back, with or without the cookie the asking browser got */
+  const back = async (query: string, cookie?: string) => {
+    const r = await fetch(base2 + '/v1/github/callback?' + query, { redirect: 'manual', headers: cookie ? { cookie } : {} })
+    expect(r.status).toBe(302)
+    return r.headers.get('location')!
+  }
+  const ask = async (token: string, then: string) => {
+    const r = await post('/v1/me/github/authorize', { then }, token)
+    expect(r.status).toBe(200)
+    const set = r.headers.get('set-cookie')!
+    const url = new URL((await r.json()).url)
+    return { url, state: url.searchParams.get('state')!, cookie: set.split(';')[0], set }
+  }
+
+  it('sends the person to GitHub and back, connected, only in the browser that asked', async () => {
+    const { token } = await fetch(base2 + '/v1/dev/login', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ name: '网页登录' }) }).then((r) => r.json())
+    expect(await get('/v1/me/github', token)).toMatchObject({ github: null, web: true })
+
+    const a = await ask(token, '/?next=github-import')
+    expect(a.url.origin + a.url.pathname).toBe('https://github.com/login/oauth/authorize')
+    expect(a.url.searchParams.get('client_id')).toBe('cid')
+    expect(a.url.searchParams.get('scope')).toBe('repo')
+    expect(a.set).toMatch(/HttpOnly/)
+    expect(a.set).toMatch(/SameSite=Lax/)
+    expect(a.set).toMatch(/Path=\/v1\/github\/callback/)
+
+    // a browser without the cookie (someone else's link) gets nothing connected
+    const st = encodeURIComponent(a.state)
+    expect(await back(`code=good-code&state=${st}`)).toBe('/?next=github-import&github=failed')
+    expect(await back(`code=good-code&state=${st}`, 'itk_gh=someone-elses')).toBe('/?next=github-import&github=failed')
+    expect((await get('/v1/me/github', token)).github).toBe(null)
+    // a forged state, a refusal on GitHub, a wrong code
+    expect(await back(`code=good-code&state=${st.slice(0, -3)}abc`, a.cookie)).toBe('/?github=failed')
+    expect(await back(`error=access_denied&state=${st}`, a.cookie)).toBe('/?next=github-import&github=denied')
+    expect(await back(`code=bad-code&state=${st}`, a.cookie)).toBe('/?next=github-import&github=failed')
+    // the real thing
+    expect(await back(`code=good-code&state=${st}`, a.cookie)).toBe('/?next=github-import&github=connected')
+    expect((await get('/v1/me/github', token)).github).toMatchObject({ login: 'alice' })
+
+    // the repositories to pick from, with whether they can be pushed to
+    repos.set('alice/thesis', Object.assign(new Repo(), { writers: new Set(['alice']) }))
+    const listed = (await get('/v1/me/github/repos', token)).repos as Array<{ full_name: string; can_push: boolean }>
+    expect(listed.find((r) => r.full_name === 'alice/thesis')).toMatchObject({ can_push: true })
+
+    // only this site's own pages to come back to
+    for (const then of ['https://evil.example/x', '//evil.example/x', '/\\evil.example']) {
+      const b = await ask(token, then)
+      expect(await back(`error=access_denied&state=${encodeURIComponent(b.state)}`, b.cookie)).toBe('/?github=denied')
+    }
+  })
+
+  it('is off without a client secret', async () => {
+    const { token } = await fetch(base + '/v1/dev/login', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ name: '没有密钥' }) }).then((r) => r.json())
+    expect((await fetch(base + '/v1/me/github/authorize', { method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer ' + token }, body: '{}' })).status).toBe(404)
+    expect((await fetch(base + '/v1/me/github', { headers: { authorization: 'Bearer ' + token } }).then((r) => r.json())).web).toBe(false)
   })
 })
