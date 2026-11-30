@@ -1338,7 +1338,10 @@ export async function renderWorkspace(app: HTMLElement, projectId: string, docPa
     if (c.errors && $('#issues').hidden && !c.ok) toggleIssues(true)
     if (c.pdf_url && c.pdf_url !== lastPdf) {
       lastPdf = c.pdf_url
-      pdf.load(withToken(c.pdf_url)).catch((err) => toast(tr('PDF 预览失败：') + String(err?.message ?? err), 'err'))
+      pdf.load(withToken(c.pdf_url)).catch((err) => {
+        console.error('PDF preview failed', err)
+        toast(tr('PDF 预览失败：') + String(err?.message ?? err), 'err')
+      })
     } else if (!c.pdf_url && !lastPdf) pdf.clear(tr('没有生成 PDF，请查看日志里的错误'))
     applyDiagnostics()
   }

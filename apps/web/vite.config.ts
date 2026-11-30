@@ -33,6 +33,8 @@ export default defineConfig({
       '/v1': { target: 'http://127.0.0.1:8787', ws: true },
     },
   },
+  // pdf.js's worker (src/pdf-worker.ts) is a module
+  worker: { format: 'es' },
   build: {
     target: 'es2022',
     sourcemap: false,

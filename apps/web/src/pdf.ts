@@ -5,8 +5,12 @@
  * A recompile renders the visible pages of the new PDF off-screen first and
  * then swaps, so the preview does not flash or jump.
  */
-import * as pdfjs from 'pdfjs-dist'
-import workerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url'
+// pdf.js's legacy build, plus stream iteration: the modern build needs features WebKit before 26 lacks
+// (the desktop app's window and Safari on macOS 15), and fails there with "undefined is not a function"
+import './stream-iter'
+import * as pdfjs from 'pdfjs-dist/legacy/build/pdf.mjs'
+// pdf.js starts its own worker for each document, from pdf-worker.ts (which adds the same fill-in first)
+import workerUrl from './pdf-worker.ts?worker&url'
 import { tr } from './i18n'
 
 pdfjs.GlobalWorkerOptions.workerSrc = workerUrl
@@ -367,9 +371,82 @@ export class PdfViewer {
         const width = Math.max(90, Math.min(base.width * 0.27, base.right - r.right - 24))
         add(left, r.bottom - base.top - h + r.height * 0.35, width, h, ' spot')
       } else {
-        for (const r of rects) add(r.left - base.left, r.top - base.top, r.width, r.height)
+        const text = node.textContent ?? ''
+        const from = Math.min(m.from, len)
+        const to = Math.min(m.to, len)
+        // a range that starts or ends between words: put that edge in the real gap between them
+        const wordStart = from === 0 || /\s/.test(text[from - 1])
+        const wordEnd = to === len || /\s/.test(text[to])
+        rects.forEach((r, i) => {
+          let left = r.left
+          let right = r.right
+          const em = r.height
+          if (i === 0 && wordStart && from > 0) left = this.snapToGap(p, r, left, 'start', em) ?? left
+          if (i === rects.length - 1 && wordEnd && to < len) right = this.snapToGap(p, r, right, 'end', em) ?? right
+          if (right - left > 0.5) add(left - base.left, r.top - base.top, right - left, r.height)
+        })
       }
     })
+  }
+
+  /**
+   * The text layer only approximates where letters are inside a long line: its
+   * spans use a stand-in font, stretched to the line's width, so a word can be a
+   * few letters off. Find the real gap between words near `x` in the rendered
+   * page (columns with no ink across the line) and return its edge: for a start,
+   * where the next word begins; for an end, where the word before it ends.
+   * Null when there is no clear gap close by (no spaces, struck-through or
+   * highlighted text): the approximate edge stays.
+   */
+  private snapToGap(p: PageSlot, line: DOMRect, x: number, edge: 'start' | 'end', em: number): number | null {
+    const canvas = p.el.querySelector('canvas')
+    const ctx = canvas?.getContext('2d', { willReadFrequently: true })
+    if (!canvas || !ctx) return null
+    const box = canvas.getBoundingClientRect()
+    const k = canvas.width / box.width
+    const reach = em * 1.6 // about four letters either way
+    const x0 = Math.max(0, Math.floor((x - reach - box.left) * k))
+    const x1 = Math.min(canvas.width, Math.ceil((x + reach - box.left) * k))
+    // the middle of the line: skips the lines above and below, keeps every letter
+    const y0 = Math.max(0, Math.floor((line.top + line.height * 0.2 - box.top) * k))
+    const y1 = Math.min(canvas.height, Math.ceil((line.bottom - line.height * 0.15 - box.top) * k))
+    if (x1 - x0 < 3 || y1 - y0 < 2) return null
+    let data: Uint8ClampedArray
+    try {
+      data = ctx.getImageData(x0, y0, x1 - x0, y1 - y0).data
+    } catch {
+      return null
+    }
+    const w = x1 - x0
+    const h = y1 - y0
+    const ink = new Uint8Array(w)
+    for (let c = 0; c < w; c++)
+      for (let r = 0; r < h; r++) {
+        const o = (r * w + c) * 4
+        // dark on light: text in any color, not a pale highlight behind it
+        if (data[o + 3] > 40 && 0.299 * data[o] + 0.587 * data[o + 1] + 0.114 * data[o + 2] < 170) {
+          ink[c] = 1
+          break
+        }
+      }
+    // gaps: runs of empty columns at least an eighth of the font size wide
+    const minGap = Math.max(1, Math.round(em * k * 0.12))
+    const target = (x - box.left) * k - x0
+    let best: number | null = null
+    for (let c = 0; c < w; ) {
+      if (ink[c]) {
+        c++
+        continue
+      }
+      let e = c
+      while (e < w && !ink[e]) e++
+      if (e - c >= minGap && c > 0 && e < w) {
+        const at = edge === 'start' ? e : c
+        if (best === null || Math.abs(at - target) < Math.abs(best - target)) best = at
+      }
+      c = e
+    }
+    return best === null ? null : box.left + (x0 + best) / k
   }
 
   destroy() {
