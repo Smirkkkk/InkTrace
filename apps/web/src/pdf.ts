@@ -106,18 +106,46 @@ export class PdfViewer {
     root.addEventListener('mouseleave', () => (this.tip.hidden = true))
     // pinch on a trackpad (the browser reports it as a wheel with ctrlKey) or ⌘/Ctrl + wheel: zoom the PDF
     // around the pointer, not the whole app
+    const clampZoom = (z: number) => Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, z))
+    let pinchFrom = 0
     root.addEventListener(
       'wheel',
       (e) => {
         if (!e.ctrlKey && !e.metaKey) return
         e.preventDefault()
-        if (!this.pages.length) return
+        if (!this.pages.length || pinchFrom) return
         const d = Math.max(-25, Math.min(25, e.deltaMode === 1 ? e.deltaY * 16 : e.deltaY))
-        this.zoom = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, this.scale * Math.exp(-d * 0.01)))
+        this.zoom = clampZoom(this.scale * Math.exp(-d * 0.01))
         this.relayout({ x: e.clientX, y: e.clientY }, true)
       },
       { passive: false },
     )
+    // Safari and the desktop app (WebKit) report a pinch as gesture events instead, with `scale` relative
+    // to where the pinch began. It zooms around the pinch, or else the pointer, or else the middle.
+    let pointer: { x: number; y: number } | undefined
+    root.addEventListener('pointermove', (e) => (pointer = { x: e.clientX, y: e.clientY }), { passive: true })
+    type Gesture = Event & { scale?: number; clientX?: number; clientY?: number }
+    const pinchAt = (g: Gesture) => {
+      const box = root.getBoundingClientRect()
+      const { clientX: x, clientY: y } = g
+      const inside = Number.isFinite(x) && Number.isFinite(y) && x! >= box.left && x! <= box.right && y! >= box.top && y! <= box.bottom
+      return inside ? { x: x!, y: y! } : pointer
+    }
+    root.addEventListener('gesturestart', (e) => {
+      e.preventDefault()
+      pinchFrom = this.pages.length ? this.scale : 0
+    })
+    root.addEventListener('gesturechange', (e) => {
+      e.preventDefault()
+      const g = e as Gesture
+      if (!pinchFrom || !g.scale || !Number.isFinite(g.scale)) return
+      this.zoom = clampZoom(pinchFrom * g.scale)
+      this.relayout(pinchAt(g), true)
+    })
+    root.addEventListener('gestureend', (e) => {
+      e.preventDefault()
+      pinchFrom = 0
+    })
     // to the source: press and hold, double-click, or ⌘/Ctrl-click
     let hold = 0
     let held = false
