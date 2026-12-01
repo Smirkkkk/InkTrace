@@ -295,7 +295,7 @@ export async function renderWorkspace(mount: HTMLElement, projectId: string, doc
             <header class="chat-head">
               <span class="chat-title">${icon('spark')}Agent</span>
               <span class="chip red" id="chat-running" hidden><span class="dot"></span>${tr('运行中')}</span>
-              <span class="muted small chat-sub">${tr('整个项目共用一段对话，所有人都能看到')}</span>
+              <span class="muted small chat-sub" title="${tr('每个人和 agent 的对话各自独立。agent 改的地方标在稿子里，合作者看得到改了什么、是谁的请求。')}">${tr('只有你看得到这段对话，改动大家都看得到')}</span>
               <span class="grow"></span>
               <button class="btn ghost sm" id="chat-toggle" aria-expanded="true" title="${tr('收起或展开')}">${icon('chevron')}</button>
             </header>
@@ -2044,7 +2044,8 @@ export async function renderWorkspace(mount: HTMLElement, projectId: string, doc
         })
         .join('')
     if (stick) chatLog.scrollTop = chatLog.scrollHeight
-    const running = tasks.some((t) => t.status === 'running' || t.status === 'queued')
+    // this person's own agent at work (a co-author's shows in the banner above)
+    const running = tasks.some((t) => (t.status === 'running' || t.status === 'queued') && t.created_by === me.id)
     $('#chat-running').hidden = !running
     // their own request is being worked on: what they say now goes to it
     const mineRunning = tasks.some((t) => t.status === 'running' && t.kind === 'edit' && t.created_by === me.id)
@@ -2065,7 +2066,9 @@ export async function renderWorkspace(mount: HTMLElement, projectId: string, doc
     const p = t.progress ?? {}
     const thinking = (t.kind === 'edit' || t.kind === 'revise') && !p.total
     const doing = thinking && p.step ? tr('{0} · 第 {1} 步 · {2}', esc(modelLabel(t.params)), p.step, esc(String(p.note ?? ''))) : ''
-    banner.innerHTML = `<span class="pulse"></span><span>${doing || (thinking ? tr('{0} 正在读稿子、想怎么改…', esc(modelLabel(t.params))) + ' · ' + esc(taskTitle(t)) : tr('agent 正在修改 · {0} · {1}/{2}', esc(taskTitle(t)), p.applied ?? 0, p.total ?? '?'))}</span>
+    // a co-author's request: its conversation is theirs, so the banner says whose it is
+    const whose = t.created_by && t.created_by !== me.id ? ' · ' + tr('{0} 的请求', esc(nameOf(t.created_by))) : ''
+    banner.innerHTML = `<span class="pulse"></span><span>${doing || (thinking ? tr('{0} 正在读稿子、想怎么改…', esc(modelLabel(t.params))) + ' · ' + esc(taskTitle(t)) : tr('agent 正在修改 · {0} · {1}/{2}', esc(taskTitle(t)), p.applied ?? 0, p.total ?? '?'))}${whose}</span>
       <button class="btn sm" id="follow" aria-pressed="${follow}">${follow ? tr('跟随中') : tr('跟随')}</button>
       <button class="btn sm" data-banner-stop="${esc(t.id)}">${icon('stop')}${tr('停止')}</button>`
     const target = p.current_file ? `${p.current_file}:${p.current_offset ?? 0}` : ''
@@ -2610,6 +2613,7 @@ export async function renderWorkspace(mount: HTMLElement, projectId: string, doc
   const start = async () => {
     synced = true
     await loadMembers()
+    agentJson = '' // the chat and banner name people: drawn again now that names are known
     paintConn()
     renderTree()
     renderOutline()

@@ -1,5 +1,5 @@
 /**
- * The agent keeps the project's conversation and the person's preferences in mind, and decides
+ * The agent keeps the person's conversation and preferences in mind, and decides
  * on proposals when asked in words: a card to confirm, or at once when the person said so.
  */
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
@@ -100,7 +100,7 @@ describe('the agent remembers', () => {
     await work()
     const asked = prompts[prompts.length - 1]
     expect(asked).toContain('Preferences of Writer (for all their papers):\n- Year ranges take an en dash (–), not "to"')
-    expect(asked).toContain('Conversation so far in this project (oldest first):')
+    expect(asked).toContain('Conversation so far between Writer and you in this paper (oldest first):')
     expect(asked).toContain('I do not like dashes, replace them all')
     expect(asked).toContain('with the note: this is a range: use an en dash, not "to"')
     expect(asked).toMatch(/Pending proposals \(decide on them only if the request asks to\):\nP1 · main\.tex:\d+ · /)

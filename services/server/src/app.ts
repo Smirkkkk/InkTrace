@@ -850,8 +850,8 @@ export function createApp(store: Store, cfg: AppConfig) {
       const proposal = (await store.decideProposal(id, { status: 'rejected', decided_by: u.uid, comment }))!
       if (!comment || !redo) return { proposal, task: null }
       const doc = await docOr404(p.doc_id)
-      const say = (m: LocalMsg, task_id: string | null) => store.addChat({ id: rid('m'), doc_id: doc.id, role: 'agent', user_id: null, text: String(m), i18n: m.toJSON(), task_id })
-      await store.addChat({ id: rid('m'), doc_id: doc.id, role: 'user', user_id: u.uid, text: comment, task_id: null })
+      const say = (m: LocalMsg, task_id: string | null) => store.addChat({ id: rid('m'), doc_id: doc.id, owner: u.uid, role: 'agent', user_id: null, text: String(m), i18n: m.toJSON(), task_id })
+      await store.addChat({ id: rid('m'), doc_id: doc.id, owner: u.uid, role: 'user', user_id: u.uid, text: comment, task_id: null })
       const ex = excerpt(comment, 40)
       const orig = await store.getTask(p.task_id)
       const same = orig?.params.source ? { choice: choiceOf(orig.params), effort: (orig.params.effort as string) || null } : null
@@ -2676,10 +2676,10 @@ export function createApp(store: Store, cfg: AppConfig) {
     return { __file: { path: rec.photo_path, name: rec.id + path.extname(rec.photo_path), type: rec.photo_path.endsWith('.png') ? 'image/png' : 'image/jpeg', inline: true } }
   })
 
-  // ---- agent conversation (shared by everyone in the project)
+  // ---- each person's own conversation with the paper's agent: only they see it (its changes are in the paper for all)
   on('GET', '/v1/docs/:docId/chat', async (ctx) => {
-    const { doc } = await onDoc(ctx, ctx.params.docId, 'view')
-    return { messages: await store.listChat(doc.id) }
+    const { doc, u } = await onDoc(ctx, ctx.params.docId, 'view')
+    return { messages: await store.listChat(doc.id, u!.uid) }
   })
 
   /** The text a person selected when they wrote to the agent: the agent changes only that. */
@@ -2710,10 +2710,10 @@ export function createApp(store: Store, cfg: AppConfig) {
     const parsed = body.command ? null : parseIntent(text)
     if (parsed?.kind === 'help' && !body.scope && !body.issue && !asksForHelp(text)) {
       const live = (await store.listTasks(doc.id)).find((t) => t.status === 'running' && t.kind === 'edit' && t.created_by === u.uid)
-      if (live) return { messages: [await store.addChat({ id: rid('m'), doc_id: doc.id, role: 'user', user_id: u.uid, text, task_id: live.id })], steered: live.id }
+      if (live) return { messages: [await store.addChat({ id: rid('m'), doc_id: doc.id, owner: u.uid, role: 'user', user_id: u.uid, text, task_id: live.id })], steered: live.id }
     }
-    const mine = await store.addChat({ id: rid('m'), doc_id: doc.id, role: 'user', user_id: u.uid, text, task_id: null })
-    const say = (reply: LocalMsg, task_id: string | null = null) => store.addChat({ id: rid('m'), doc_id: doc.id, role: 'agent', user_id: null, text: String(reply), i18n: reply.toJSON(), task_id })
+    const mine = await store.addChat({ id: rid('m'), doc_id: doc.id, owner: u.uid, role: 'user', user_id: u.uid, text, task_id: null })
+    const say = (reply: LocalMsg, task_id: string | null = null) => store.addChat({ id: rid('m'), doc_id: doc.id, owner: u.uid, role: 'agent', user_id: null, text: String(reply), i18n: reply.toJSON(), task_id })
     const titleOf = (t: { params: Record<string, unknown> }) => L('把“{0}”替换为“{1}”', String(t.params.find ?? ''), String(t.params.replace ?? ''))
     // the chat buttons say what they mean; typed text is read in any interface language
     const intent: Intent = body.command === 'stop' || body.command === 'revert' ? { kind: body.command } : parseIntent(text)
@@ -2728,7 +2728,7 @@ export function createApp(store: Store, cfg: AppConfig) {
           t.id,
         )
       } else if (intent.kind === 'stop') {
-        const running = (await store.listTasks(doc.id)).find((t) => t.status === 'running' || t.status === 'queued')
+        const running = (await store.listTasks(doc.id)).find((t) => (t.status === 'running' || t.status === 'queued') && t.created_by === u.uid)
         if (!running) reply = await say(L('现在没有正在进行的任务。'))
         else {
           const t = await stopTask(running)
@@ -2736,7 +2736,7 @@ export function createApp(store: Store, cfg: AppConfig) {
           reply = await say(L('已停止这个任务（{0}）。停止前完成的 {1} 处保留在源稿里，之后的写入都会被服务端拒绝。要连这些也撤掉，跟我说“撤回”。', titleOf(t), n), t.id)
         }
       } else if (intent.kind === 'revert') {
-        const t = (await store.listTasks(doc.id)).find((x) => !x.reverted_at && (Number((x.report as any)?.applied ?? (x.progress as any)?.applied ?? 0) > 0 || x.status === 'running'))
+        const t = (await store.listTasks(doc.id)).find((x) => x.created_by === u.uid && !x.reverted_at && (Number((x.report as any)?.applied ?? (x.progress as any)?.applied ?? 0) > 0 || x.status === 'running'))
         if (!t) reply = await say(L('没有可以撤回的任务。'))
         else {
           const r = await withLock('task:' + t.id, async () => {
@@ -2782,7 +2782,7 @@ export function createApp(store: Store, cfg: AppConfig) {
     const body = (await ctx.body()) ?? {}
     return withLock('plan:' + ctx.params.messageId, async () => {
       const m = await store.getChat(ctx.params.messageId)
-      if (!m || m.doc_id !== ctx.params.docId || !m.data?.plan) throw new HttpError(404, L('没有找到这个计划'))
+      if (!m || m.doc_id !== ctx.params.docId || !m.data?.plan || (m.owner && m.owner !== u!.uid)) throw new HttpError(404, L('没有找到这个计划'))
       if (m.data.plan.status !== 'waiting') throw new HttpError(409, L('这个计划已经处理过了'))
       if (body.action === 'cancel') {
         await store.setChatData(m.id, { ...m.data, plan: { ...m.data.plan, status: 'cancelled', by: u!.uid, by_name: u!.name } })
@@ -3008,7 +3008,7 @@ export function createApp(store: Store, cfg: AppConfig) {
       const sent = Array.isArray(body.sent) ? body.sent.slice(0, 50).map((x: any) => ({ doc_id: String(x?.doc_id ?? ''), task_id: x?.task_id ? String(x.task_id) : null, error: x?.error ? String(x.error).slice(0, 300) : null })) : []
       return { message: await store.addHome({ id: rid('h'), user_id: t.created_by!, role: 'agent', text, task_id: t.id, data: sent.length ? { sent } : null }) }
     }
-    return { message: await store.addChat({ id: rid('m'), doc_id: t.doc_id, role: 'agent', user_id: null, text, task_id: t.id }) }
+    return { message: await store.addChat({ id: rid('m'), doc_id: t.doc_id, owner: t.created_by, role: 'agent', user_id: null, text, task_id: t.id }) }
   })
 
   // ---- what the agent keeps in mind: the project's conversation, the person's preferences, decisions asked for in words
@@ -3038,11 +3038,11 @@ export function createApp(store: Store, cfg: AppConfig) {
     }
   }
   /**
-   * A paper's conversation for the agent: each request, the agent's reply, what became of its
-   * proposals (with people's notes). `self`: the task asking, whose own request is not history.
+   * A person's conversation with a paper's agent, for the agent: each request, the agent's reply,
+   * what became of its proposals (with people's notes). `self`: the task asking, whose own request is not history.
    */
-  async function paperHistory(docId: string, lang: string, self: Task | null) {
-    const [chat, props, tasks] = await Promise.all([store.listChat(docId, 400), store.listProposals(docId), store.listTasks(docId)])
+  async function paperHistory(docId: string, owner: string | null, lang: string, self: Task | null) {
+    const [chat, props, tasks] = await Promise.all([owner ? store.listChat(docId, owner, 400) : [], store.listProposals(docId), store.listTasks(docId)])
     const byTask = new Map<string, Proposal[]>()
     for (const p of props) byTask.set(p.task_id, [...(byTask.get(p.task_id) ?? []), p])
     const taskById = new Map(tasks.map((x) => [x.id, x]))
@@ -3073,13 +3073,20 @@ export function createApp(store: Store, cfg: AppConfig) {
   on('GET', '/v1/tasks/:taskId/context', async (ctx) => {
     const t = paper((await agentTask(ctx, ctx.params.taskId)).t)
     const lang = String(t.params.lang ?? 'en')
-    const [{ history, props, taskById }, memories] = await Promise.all([paperHistory(t.doc_id, lang, t), t.created_by ? store.listMemories(t.created_by) : []])
+    const [{ history, props, taskById }, memories] = await Promise.all([paperHistory(t.doc_id, t.created_by, lang, t), t.created_by ? store.listMemories(t.created_by) : []])
     const { room } = await readyRoom(t.doc_id)
     const texts = new Map<string, string>()
     const waiting = props.filter((p) => p.status === 'pending')
+    // proposals co-authors' requests made: the agent says whose they are
+    const names = new Map<string, string>()
+    for (const p of waiting) {
+      const by = taskById.get(p.task_id)?.created_by
+      if (by && by !== t.created_by && !names.has(by)) names.set(by, (await store.getUser(by))?.name ?? '')
+    }
     const pending = waiting.slice(0, 400).map((p) => {
       const pl = placeOf(room.doc, p, texts)
-      return { id: p.id, path: p.path, line: pl.line, before: p.before, after: p.after, why: p.why, task: taskById.get(p.task_id)?.title ?? '', stale: pl.stale }
+      const by = taskById.get(p.task_id)?.created_by
+      return { id: p.id, path: p.path, line: pl.line, before: p.before, after: p.after, why: p.why, task: taskById.get(p.task_id)?.title ?? '', stale: pl.stale, by: by && by !== t.created_by ? (names.get(by) ?? '') : '' }
     })
     return { history, preferences: memories.map((m) => m.text), pending, pending_total: waiting.length }
   })
@@ -3124,7 +3131,7 @@ export function createApp(store: Store, cfg: AppConfig) {
   /** what the requester said to a task while it worked */
   async function saidTo(t: Task) {
     if (!t.created_by) return []
-    const all = t.doc_id ? await store.listChat(t.doc_id, 400) : await store.listHome(t.created_by, 400)
+    const all = t.doc_id ? await store.listChat(t.doc_id, t.created_by, 400) : await store.listHome(t.created_by, 400)
     return all.filter((m) => m.role === 'user' && m.task_id === t.id).map((m) => ({ id: m.id, text: m.text, at: m.created_at }))
   }
   /** What the requester said that the task has not heard yet; heard from now on. */
@@ -3153,7 +3160,7 @@ export function createApp(store: Store, cfg: AppConfig) {
       (await createModelTask(doc, u, kind, params, text).catch(() => null))
     if (!next) return
     const msg = L('你在我做的时候说的话，那个任务来不及用上，我另起一个接着做。')
-    if (t.doc_id) await store.addChat({ id: rid('m'), doc_id: t.doc_id, role: 'agent', user_id: null, text: String(msg), i18n: msg.toJSON(), task_id: next.id })
+    if (t.doc_id) await store.addChat({ id: rid('m'), doc_id: t.doc_id, owner: t.created_by, role: 'agent', user_id: null, text: String(msg), i18n: msg.toJSON(), task_id: next.id })
     else await store.addHome({ id: rid('h'), user_id: t.created_by, role: 'agent', text: String(msg), i18n: msg.toJSON(), task_id: next.id })
   }
 
@@ -3222,12 +3229,12 @@ export function createApp(store: Store, cfg: AppConfig) {
     const papers = []
     for (const p of projects.slice(0, 100)) {
       for (const d of (await store.listDocuments(p.id)).filter((x) => x.state === 'ready')) {
-        const [props, chat, hist] = await Promise.all([store.listProposals(d.id), store.listChat(d.id, 200), store.history(d.id, 200)])
+        const [props, asked, hist] = await Promise.all([store.listProposals(d.id), store.listTasks(d.id), store.history(d.id, 200)])
         const done = mine.filter((t) => t.doc_id === d.id && TERMINAL.includes(t.status) && t.status !== 'cancelled')
         const others = new Map<string, { name: string; edits: number; asked: number }>()
         const other = (name: string) => others.get(name) ?? (others.set(name, { name, edits: 0, asked: 0 }), others.get(name)!)
         for (const h of hist) if (h.kind === 'human' && h.last_at > since && h.user_name && h.user_name !== u.name) other(h.user_name).edits++
-        for (const m of chat) if (m.role === 'user' && m.created_at > since && m.user_id !== u.uid && m.user_name) other(m.user_name).asked++
+        for (const t of asked) if (t.created_at > since && t.created_by && t.created_by !== u.uid) other(String(t.params.user_name ?? '') || (await store.getUser(t.created_by))?.name || '').asked++
         const canDecide = p.role === 'owner' || p.role === 'editor'
         const item = {
           doc_id: d.id,
@@ -3273,7 +3280,7 @@ export function createApp(store: Store, cfg: AppConfig) {
     for (const p of projects.slice(0, 100)) {
       const docs = (await store.listDocuments(p.id)).filter((x) => x.state === 'ready')
       for (const d of docs) {
-        const [chat, waiting] = await Promise.all([store.listChat(d.id, 40), store.listProposals(d.id, { status: ['pending'] })])
+        const [chat, waiting] = await Promise.all([store.listChat(d.id, t.created_by, 40), store.listProposals(d.id, { status: ['pending'] })])
         const ask = [...chat].reverse().find((m) => m.role === 'user')
         papers.push({
           id: d.id,
@@ -3282,7 +3289,7 @@ export function createApp(store: Store, cfg: AppConfig) {
           owner: p.owner_name,
           updated_at: p.updated_at,
           pending: waiting.length,
-          last: ask ? { text: excerpt(ask.text, 160), by: ask.user_name ?? '', at: ask.created_at } : null,
+          last: ask ? { text: excerpt(ask.text, 160), at: ask.created_at } : null,
         })
       }
     }
@@ -3326,11 +3333,11 @@ export function createApp(store: Store, cfg: AppConfig) {
         .map((f) => ({ ...f, text: fileById(room.doc, f.id)!.text!.toString() })),
     }
   })
-  /** A paper's conversation with its agent, for the person's own agent to read. */
+  /** The person's conversation with a paper's agent, for their own agent to read. */
   on('GET', '/v1/tasks/:taskId/papers/:docId/history', async (ctx) => {
     const t = await homeTask(ctx)
     await paperFor(t.created_by, ctx.params.docId, 'view')
-    const { history, props } = await paperHistory(ctx.params.docId, String(t.params.lang ?? 'en'), null)
+    const { history, props } = await paperHistory(ctx.params.docId, t.created_by, String(t.params.lang ?? 'en'), null)
     return { history, pending: props.filter((p) => p.status === 'pending').length }
   })
   /**
@@ -3357,9 +3364,9 @@ export function createApp(store: Store, cfg: AppConfig) {
           (await createModelTask(doc, u, 'edit', params, text, { choice: choiceOf(t.params), effort: (t.params.effort as string) || null }).catch(() => null)) ??
           (await createModelTask(doc, u, 'edit', params, text))
         if (!task) throw new HttpError(400, L('还没有可用的模型：在头像菜单「我的连接」里加一把自己的 key，或者在你的电脑上启动 agent。在那之前我只能查找替换，例如“方法 → 分析框架”。'))
-        await store.addChat({ id: rid('m'), doc_id: doc.id, role: 'user', user_id: u.uid, text, task_id: null, data: { from_home: t.id } })
+        await store.addChat({ id: rid('m'), doc_id: doc.id, owner: u.uid, role: 'user', user_id: u.uid, text, task_id: null, data: { from_home: t.id } })
         const ack = L('好的，我请 {0} 来做。{1}{2}', modelLabel(task), L('改动会先作为提议标在源稿里，等你逐处审阅。'), whereText(task))
-        await store.addChat({ id: rid('m'), doc_id: doc.id, role: 'agent', user_id: null, text: String(ack), i18n: ack.toJSON(), task_id: task.id })
+        await store.addChat({ id: rid('m'), doc_id: doc.id, owner: u.uid, role: 'agent', user_id: null, text: String(ack), i18n: ack.toJSON(), task_id: task.id })
         sent.push({ doc_id: doc.id, task_id: task.id, error: null })
       } catch (err) {
         sent.push({ doc_id: docId, task_id: null, error: err instanceof HttpError && err.msg ? render(err.msg, lang) : String((err as Error)?.message ?? err) })
@@ -3485,7 +3492,7 @@ export function createApp(store: Store, cfg: AppConfig) {
     if (!items.length) return { message: null }
     const text = String(body.text ?? '').trim().slice(0, 6000)
     const fallback = L('按你说的，这些提议这样处理：')
-    let message = await store.addChat({ id: rid('m'), doc_id: t.doc_id, role: 'agent', user_id: null, text: text || String(fallback), i18n: text ? null : fallback.toJSON(), task_id: t.id, data: { plan: { items, status: 'waiting', for: t.created_by ?? '' } } })
+    let message = await store.addChat({ id: rid('m'), doc_id: t.doc_id, owner: t.created_by, role: 'agent', user_id: null, text: text || String(fallback), i18n: text ? null : fallback.toJSON(), task_id: t.id, data: { plan: { items, status: 'waiting', for: t.created_by ?? '' } } })
     const by = t.created_by
     if (t.params.decide === 'auto' && by) message = await withLock('plan:' + message.id, () => runPlan(message, { uid: by, name: String(t.params.user_name ?? ''), sid: null }, String(t.params.lang ?? 'en')))
     return { message }

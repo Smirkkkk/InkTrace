@@ -74,7 +74,7 @@ A figure is a folder `figures/<name>/` with two files: `data.json`, the data and
 
 ## Working with the agent
 
-The agent lives in the chat under the editor. The whole project shares one conversation, so everyone sees what was asked and by whom. Shift + Enter sends, Enter starts a new line. The microphone button types what you say (Chrome, Edge and Safari; the browser sends the sound to its own speech service, Chrome to Google; in the desktop app on a Mac from 0.1.5, where macOS asks once for the microphone and speech recognition).
+The agent lives in the chat under the editor. Each person has their own conversation with it: co-authors don't see yours, and you don't see theirs. What the agent changes is in the paper for everyone, marked with whose request it was and what it asked for. While it works on a co-author's request, the bar above the chat says whose it is, and anyone who can edit can stop it. Shift + Enter sends, Enter starts a new line. The microphone button types what you say (Chrome, Edge and Safari; the browser sends the sound to its own speech service, Chrome to Google; in the desktop app on a Mac from 0.1.5, where macOS asks once for the microphone and speech recognition).
 
 Tell it what you want in your own words, in any interface language:
 
@@ -110,7 +110,7 @@ In both modes:
 - **Stop** halts the task at once; the server refuses anything the agent tries afterwards, and proposals not yet reviewed are discarded.
 - **Revert** takes back the whole task, or one change from the task card. Only the agent's characters are removed, and the text it replaced comes back. If a co-author typed inside the agent's text in the meantime, their words stay and you are asked to check by hand.
 
-**It remembers.** Each request comes with this project's conversation so far: earlier requests, the agent's replies, and what was accepted or rejected, with people's comments. So "the same in section 3" or "not like last time" work, and it does not propose again what you rejected. Preferences you state for all your writing ("never use em dashes", "keep claims cautious"), in a request or in a rejection comment, are kept for all your papers: see, add or delete them in the model menu, **What the agent remembers…**
+**It remembers.** Each request comes with your conversation with it in this paper so far: your earlier requests, the agent's replies, and what was accepted or rejected, with people's comments. So "the same in section 3" or "not like last time" work, and it does not propose again what you rejected. Preferences you state for all your writing ("never use em dashes", "keep claims cautious"), in a request or in a rejection comment, are kept for all your papers: see, add or delete them in the model menu, **What the agent remembers…**
 
 **Decide by typing.** Say "accept all the dash changes" or "reject the ones in the abstract, too casual". The agent picks them out and shows a card in the chat: which ones, **Go ahead** or **Cancel**. Tick **From now on, go ahead without asking** to skip the card. A reason you give is kept as each piece's comment; the agent does not redo those pieces unless you ask.
 
@@ -118,7 +118,7 @@ In both modes:
 
 **Speak up while it works.** While the agent works on your request, what you send goes to that task; it reads it at its next step. If it finished before reading it, it takes it up as a new request. If its worker stops (a server restart, your computer going to sleep), the task carries on from its last step.
 
-**My agent, for all your papers.** Next to your project list, **My agent** is one conversation across all your papers. Ask about them ("which papers still have proposals to review?", "what does my co-author's survey say in its introduction?"), or have it change several at once ("add grant 62306123 to the acknowledgements of all my papers", "bring the method changes from the CHI paper into the TOCHI version"). It reads your papers (only the ones you can open) and hands each change to that paper's agent. The request appears in that paper's chat, marked **From my agent**, and the changes wait there as proposals for you to review. It never changes a paper you can only view. At the top, it shows what happened since you were last here: proposals waiting, finished tasks, what co-authors did, and what it learned.
+**My agent, for all your papers.** Next to your project list, **My agent** is one conversation across all your papers. Ask about them ("which papers still have proposals to review?", "what does my co-author's survey say in its introduction?"), or have it change several at once ("add grant 62306123 to the acknowledgements of all my papers", "bring the method changes from the CHI paper into the TOCHI version"). It reads your papers (only the ones you can open) and hands each change to that paper's agent. The request appears in your chat in that paper, marked **From my agent**, and the changes wait there as proposals for you to review. It never changes a paper you can only view. At the top, it shows what happened since you were last here: proposals waiting, finished tasks, what co-authors did, and what it learned.
 
 With the agent on your own computer, all of this needs the desktop app 0.1.6 or newer.
 

@@ -32,7 +32,7 @@ export interface WorkerTask {
 
 /** What a person's own agent knows: their papers, its conversation with them, their preferences. */
 export interface HomeContext {
-  papers: Array<{ id: string; title: string; role: string | null; owner: string | null; updated_at: string; pending: number; last: { text: string; by: string; at: string } | null }>
+  papers: Array<{ id: string; title: string; role: string | null; owner: string | null; updated_at: string; pending: number; last: { text: string; at: string } | null }>
   history: Array<{ at: string; who: 'person' | 'agent'; text: string; sent?: Array<{ paper: string; error: string | null; task: TaskContext['history'][number]['task'] }> }>
   preferences: string[]
 }
@@ -88,7 +88,7 @@ export interface TaskContext {
   /** what the requester wants in all their papers */
   preferences: string[]
   /** proposals still waiting, for decisions asked for in words */
-  pending: Array<{ id: string; path: string; line: number | null; before: string; after: string; why: string | null; task: string; stale: boolean }>
+  pending: Array<{ id: string; path: string; line: number | null; before: string; after: string; why: string | null; task: string; stale: boolean; by?: string }>
   pending_total: number
 }
 /** The draft typeset on a copy (POST /v1/tasks/:id/try). */

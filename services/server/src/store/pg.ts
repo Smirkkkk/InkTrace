@@ -190,6 +190,11 @@ alter table signatures add column if not exists prev_hash text not null default 
 alter table signatures add column if not exists record_hash text not null default '';
 alter table chat_messages add column if not exists i18n jsonb;
 alter table chat_messages add column if not exists data jsonb;
+alter table chat_messages add column if not exists owner text;
+update chat_messages set owner = user_id where owner is null and role = 'user';
+update chat_messages c set owner = t.created_by from tasks t where c.owner is null and c.role = 'agent' and t.id = c.task_id and t.created_by is not null;
+update chat_messages c set owner = (select p.user_id from chat_messages p where p.doc_id = c.doc_id and p.role = 'user' and p.seq < c.seq order by p.seq desc limit 1) where c.owner is null and c.role = 'agent';
+create index if not exists chat_messages_owner_idx on chat_messages(doc_id, owner, seq);
 create table if not exists user_memories (
   id text primary key,
   user_id text not null references users(id),
@@ -709,10 +714,11 @@ export class PgStore implements Store {
     await this.pool.query(`update receipts set reverted_at = now() where op_id = $1`, [opId])
   }
 
-  async addChat(m: Pick<ChatMessage, 'id' | 'doc_id' | 'role' | 'user_id' | 'text' | 'task_id'> & { i18n?: ChatMessage['i18n']; data?: ChatMessage['data'] }) {
-    await this.pool.query(`insert into chat_messages(id, doc_id, role, user_id, text, i18n, task_id, data) values ($1,$2,$3,$4,$5,$6,$7,$8)`, [
+  async addChat(m: Pick<ChatMessage, 'id' | 'doc_id' | 'owner' | 'role' | 'user_id' | 'text' | 'task_id'> & { i18n?: ChatMessage['i18n']; data?: ChatMessage['data'] }) {
+    await this.pool.query(`insert into chat_messages(id, doc_id, owner, role, user_id, text, i18n, task_id, data) values ($1,$2,$3,$4,$5,$6,$7,$8,$9)`, [
       m.id,
       m.doc_id,
+      m.owner,
       m.role,
       m.user_id,
       m.text,
@@ -723,7 +729,7 @@ export class PgStore implements Store {
     return (await this.getChat(m.id))!
   }
   async getChat(id: string) {
-    const r = await this.pool.query(`select c.id, c.doc_id, c.role, c.user_id, u.name as user_name, c.text, c.i18n, c.task_id, c.data, c.created_at from chat_messages c left join users u on u.id = c.user_id where c.id = $1`, [id])
+    const r = await this.pool.query(`select c.id, c.doc_id, c.owner, c.role, c.user_id, u.name as user_name, c.text, c.i18n, c.task_id, c.data, c.created_at from chat_messages c left join users u on u.id = c.user_id where c.id = $1`, [id])
     return r.rows[0] ? ({ ...r.rows[0], created_at: iso(r.rows[0].created_at)! } as ChatMessage) : null
   }
   async setChatData(id: string, data: ChatMessage['data']) {
@@ -777,11 +783,11 @@ export class PgStore implements Store {
   async markSignatureRemoved(id: string) {
     await this.pool.query(`update signatures set removed_at = now() where id = $1`, [id])
   }
-  async listChat(docId: string, limit = 200) {
+  async listChat(docId: string, owner: string, limit = 200) {
     const r = await this.pool.query(
-      `select * from (select c.seq, c.id, c.doc_id, c.role, c.user_id, u.name as user_name, c.text, c.i18n, c.task_id, c.data, c.created_at
-         from chat_messages c left join users u on u.id = c.user_id where c.doc_id = $1 order by c.seq desc limit $2) x order by seq`,
-      [docId, limit],
+      `select * from (select c.seq, c.id, c.doc_id, c.owner, c.role, c.user_id, u.name as user_name, c.text, c.i18n, c.task_id, c.data, c.created_at
+         from chat_messages c left join users u on u.id = c.user_id where c.doc_id = $1 and c.owner = $3 order by c.seq desc limit $2) x order by seq`,
+      [docId, limit, owner],
     )
     return r.rows.map(({ seq: _seq, ...x }) => ({ ...x, created_at: iso(x.created_at)! }) as ChatMessage)
   }

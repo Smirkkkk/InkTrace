@@ -78,7 +78,9 @@ describe("a person's own agent", () => {
     token = other.token
     const shared = await importPaper('shared', paper('We thank the shared funders.'))
     const hidden = await importPaper('hidden', paper('We thank nobody.'))
-    await api(`/v1/docs/${shared.document.id}/chat`, { text: 'help' })
+    // a request of theirs there (stopped before any worker takes it): the briefing counts it, without its words
+    await api(`/v1/docs/${shared.document.id}/chat`, { text: 'thank the shared funders twice', mode: 'review' })
+    await api(`/v1/docs/${shared.document.id}/chat`, { text: 'stop', command: 'stop' })
     const me = await api('/v1/dev/login', { name: 'Writer' })
     token = me.token
     await store.addMember({ project_id: shared.project.id, user_id: me.user.id, role: 'viewer', added_by: other.user.id })

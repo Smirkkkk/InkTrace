@@ -400,7 +400,7 @@ export class MemoryStore implements Store {
     if (r) r.reverted_at = now()
   }
 
-  async addChat(m: Pick<ChatMessage, 'id' | 'doc_id' | 'role' | 'user_id' | 'text' | 'task_id'> & { i18n?: ChatMessage['i18n']; data?: ChatMessage['data'] }) {
+  async addChat(m: Pick<ChatMessage, 'id' | 'doc_id' | 'owner' | 'role' | 'user_id' | 'text' | 'task_id'> & { i18n?: ChatMessage['i18n']; data?: ChatMessage['data'] }) {
     const row: ChatMessage = { ...m, i18n: m.i18n ?? null, data: m.data ?? null, user_name: m.user_id ? (this.users.get(m.user_id)?.name ?? null) : null, created_at: now() }
     this.chat.push(row)
     return structuredClone(row)
@@ -448,8 +448,8 @@ export class MemoryStore implements Store {
     const s = this.signatures.find((x) => x.id === id)
     if (s) s.removed_at = now()
   }
-  async listChat(docId: string, limit = 200) {
-    return this.chat.filter((m) => m.doc_id === docId).slice(-limit).map((m) => structuredClone(m))
+  async listChat(docId: string, owner: string, limit = 200) {
+    return this.chat.filter((m) => m.doc_id === docId && m.owner === owner).slice(-limit).map((m) => structuredClone(m))
   }
 
   private keyView({ secret: _s, ...k }: UserKey): UserKeyView {

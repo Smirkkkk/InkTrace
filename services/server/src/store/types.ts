@@ -184,6 +184,8 @@ export interface HistoryItem {
 export interface ChatMessage {
   id: string
   doc_id: string
+  /** whose conversation with the paper's agent this is: each person has their own, only they see it */
+  owner: string | null
   role: 'user' | 'agent'
   user_id: string | null
   user_name: string | null
@@ -462,8 +464,9 @@ export interface Store {
   markReceiptReverted(opId: string): Promise<void>
 
   /** Project conversation with the agent, oldest first (the last `limit`). */
-  addChat(m: Pick<ChatMessage, 'id' | 'doc_id' | 'role' | 'user_id' | 'text' | 'task_id'> & { i18n?: Msg | null; data?: ChatData | null }): Promise<ChatMessage>
-  listChat(docId: string, limit?: number): Promise<ChatMessage[]>
+  addChat(m: Pick<ChatMessage, 'id' | 'doc_id' | 'owner' | 'role' | 'user_id' | 'text' | 'task_id'> & { i18n?: Msg | null; data?: ChatData | null }): Promise<ChatMessage>
+  /** one person's conversation with a paper's agent */
+  listChat(docId: string, owner: string, limit?: number): Promise<ChatMessage[]>
   getChat(id: string): Promise<ChatMessage | null>
   setChatData(id: string, data: ChatData | null): Promise<void>
 

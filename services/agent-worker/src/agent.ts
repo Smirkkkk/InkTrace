@@ -83,9 +83,9 @@ You have no tools: everything you may use is in the message. Answer only with JS
 - If nothing should change, or you cannot do it from what you see, return no edits and say why.
 - "why" says in a few words, in ${language}, why this edit.
 - "reply" is a short note to the person, in ${language}: what you changed, or what you need. Do not repeat the edits. Plain text, no Markdown (no **, # or tables).
-- "Conversation so far", when given, is this project's chat before this request: earlier requests, your replies, and what became of your proposals (accepted, rejected, and people's notes on them). Use it: people refer back ("again", "the same in section 3", "not like last time"). Do not propose again what they rejected unless they ask, and follow their notes.
+- "Conversation so far", when given, is this person's own conversation with you in this paper before this request (each co-author has their own, which you do not see): earlier requests, your replies, and what became of your proposals (accepted, rejected, and people's notes on them). Use it: people refer back ("again", "the same in section 3", "not like last time"). Do not propose again what they rejected unless they ask, and follow their notes.
 - "Preferences", when given, are what this person wants in all their papers. Keep to them unless the request says otherwise.
-- "decisions": only when the request asks to accept or reject pending proposals ("accept all the dash changes", "reject the ones in the abstract, too casual"). List them by their P numbers: {"ids": ["P3", "P7"], "action": "accept" or "reject", "comment": the reason they gave, or ""}. Only the ones the request asks for; never decide on your own. A proposal marked as changed cannot be accepted. Say in "reply" what you picked out. Otherwise leave it empty.
+- "decisions": only when the request asks to accept or reject pending proposals ("accept all the dash changes", "reject the ones in the abstract, too casual"). List them by their P numbers: {"ids": ["P3", "P7"], "action": "accept" or "reject", "comment": the reason they gave, or ""}. Only the ones the request asks for; never decide on your own. A proposal marked as changed cannot be accepted. Ones marked "asked for by" a co-author come from their requests: include them only when the request clearly means them too. Say in "reply" what you picked out. Otherwise leave it empty.
   People never see P numbers, and they change from one request to the next: use them only in "decisions". In "reply" and "why", name a proposal by where it is and what it changes ("the two in the Method section", "the one in the abstract").
 - "remember": a lasting preference the person states for all their writing ("never use em dashes", "keep claims cautious"), in this request or in their notes on rejected proposals: a short sentence in ${language}. Not one-off instructions, and not one already in their preferences. If you add one, say so in "reply". Usually empty.
 - "actions": tools to use before you finish, when the request needs more than one look: typesetting ("fit it in 10 pages", "fix the overfull lines", "put Figure 3 at the top of page 5"), checking your own changes, or reading parts that are not shown. Most requests need none: leave it empty and finish. After the actions run you get their results and answer again, each time with your complete draft so far in "edits" and "files" (all of it, not only what is new). Leave "actions" empty to finish: your draft is then proposed (or written).
@@ -367,7 +367,7 @@ export function pendingText(c: TaskContext, budget: number) {
   for (const [i, p] of c.pending.entries()) {
     // the exact text, spaces at the edges too (line breaks shown as ↵)
     const exact = (t: string) => clip(t.replace(/\n/g, '↵'), 200)
-    const line = `P${i + 1} · ${p.path}${p.line ? ':' + p.line : ''} · "${exact(p.before)}" → "${exact(p.after)}"${p.why ? ` · why: ${oneLine(p.why, 120)}` : ''}${p.task ? ` · task: ${oneLine(p.task, 60)}` : ''}${p.stale ? ' · (the text there has changed: cannot be accepted)' : ''}`
+    const line = `P${i + 1} · ${p.path}${p.line ? ':' + p.line : ''} · "${exact(p.before)}" → "${exact(p.after)}"${p.why ? ` · why: ${oneLine(p.why, 120)}` : ''}${p.task ? ` · task: ${oneLine(p.task, 60)}` : ''}${p.by ? ` · asked for by ${p.by}` : ''}${p.stale ? ' · (the text there has changed: cannot be accepted)' : ''}`
     if (line.length > room) break
     lines.push(line)
     ids.set(`P${i + 1}`, p.id)
@@ -382,7 +382,7 @@ function contextLines(c: TaskContext | null, who: string, small: boolean) {
   if (!c) return { lines: [] as string[], ids: new Map<string, string>() }
   const lines: string[] = []
   if (c.preferences.length) lines.push(`Preferences of ${who} (for all their papers):`, ...c.preferences.map((x) => `- ${x}`), '')
-  if (c.history.length) lines.push('Conversation so far in this project (oldest first):', historyText(c.history, small ? 6000 : 30_000), '')
+  if (c.history.length) lines.push(`Conversation so far between ${who} and you in this paper (oldest first):`, historyText(c.history, small ? 6000 : 30_000), '')
   const pend = pendingText(c, small ? 8000 : 40_000)
   if (pend.ids.size) lines.push('Pending proposals (decide on them only if the request asks to):', pend.text, '')
   return { lines, ids: pend.ids }
