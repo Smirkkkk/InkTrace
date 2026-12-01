@@ -89,7 +89,9 @@ Tell it what you want in your own words, in any interface language:
 - **Your API key**: Anthropic, OpenAI, OpenRouter, or any OpenAI-compatible service. The key is checked by listing its models, kept encrypted on the server, used only for your requests, and never shown again.
 - **The server's models**, if your server offers them (a signed-in Claude Code, Codex, Ollama).
 
-The chip above the input shows the model and where the text goes (**text goes to Anthropic**, **to OpenAI**, **from your computer**, **stays on the server**). Click it to switch: models are grouped as **My computer**, **My keys** and **Server**, by exact version (for Claude Code: Fable 5.2, Opus 5.5, Sonnet 5.5, Haiku 5.5 and earlier), with the reasoning efforts each has. Models you can't use are greyed out with the reason. Your pick applies to your own requests; with none, your computer is used if it is connected, then your first key, then the project or server default. The agent gets no tools: it sees the files sent to it and answers with exact edits.
+With Ollama, pick the largest model your machine runs: the model list shows each one's size. In our tests a 3B model answered with summaries instead of edits.
+
+The chip above the input shows the model and where the text goes (**text goes to Anthropic**, **to OpenAI**, **from your computer**, **stays on the server**). Click it to switch: models are grouped as **My computer**, **My keys** and **Server**, by exact version (for Claude Code: Fable 5.2, Opus 5.5, Sonnet 5.5, Haiku 5.5 and earlier), with the reasoning efforts each has. Models you can't use are greyed out with the reason. Your pick applies to your own requests; with none, your computer is used if it is connected, then your first key, then the project or server default. The agent can't run commands or touch your files itself: it reads what InkTrace gives it, asks InkTrace to compile, read or search, and answers with exact edits.
 
 **Two modes**, switched above the input:
 

@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { chmodSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
-import { codexError, createSources, parseChoice, type Runner } from '../src'
+import { codexError, createSources, parseChoice, streamedText, type Runner } from '../src'
 
 /** a fake home with `claude` and `codex` on its PATH, and a runner that records calls */
 function setup(reply: (cmd: string, args: string[], input?: string) => { code: number; stdout: string; stderr?: string; answer?: string }, extra: { probe?: boolean; cacheMs?: number } = {}) {
@@ -188,5 +188,17 @@ describe('model sources', () => {
     const r = await s.complete('ollama', { system: 'S', prompt: 'P', schema })
     expect(r.data).toEqual({ reply: 'hi' })
     expect(seen.at(-1).body.format).toEqual(schema)
+    expect(seen.at(-1).body.stream).toBe(true)
+  })
+
+  it('reads answers streamed in pieces, so a slow model is not cut off waiting for headers', async () => {
+    const piece = (t: string) => JSON.stringify({ message: { content: t }, done: false })
+    expect(await streamedText(new Response([piece('{"reply":'), piece('"hi"}'), JSON.stringify({ done: true })].join('\n')), 'ollama')).toBe('{"reply":"hi"}')
+    const sse = (t: string) => `data: ${JSON.stringify({ choices: [{ delta: { content: t } }] })}\n\n`
+    expect(await streamedText(new Response(sse('{"reply":') + sse('"hi"}') + 'data: [DONE]\n\n'), 'openai')).toBe('{"reply":"hi"}')
+    // a server that answers whole anyway
+    expect(await streamedText(new Response(JSON.stringify({ choices: [{ message: { content: '{"a":1}' } }] })), 'openai')).toBe('{"a":1}')
+    // an error in the middle of the stream
+    await expect(streamedText(new Response(sse('{"re') + `data: ${JSON.stringify({ error: { message: 'overloaded' } })}\n\n`), 'openai')).rejects.toThrow('overloaded')
   })
 })

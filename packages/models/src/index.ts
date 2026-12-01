@@ -197,6 +197,46 @@ export function codexError(stderr: string, sent = ''): string {
   return (rest.pop() ?? '').slice(0, 300)
 }
 
+/**
+ * The reply's text, asked for as a stream: its headers come at once, so a model that thinks for
+ * minutes (a local model, a reasoning model) is not cut off by fetch's five-minute wait for
+ * headers. Ollama streams lines of JSON, OpenAI-style servers server-sent events; a server
+ * that answers whole anyway is read as before.
+ */
+export async function streamedText(r: Response, shape: 'ollama' | 'openai'): Promise<string> {
+  const raw = await r.text()
+  const pick = (j: any) => (shape === 'ollama' ? j?.message?.content : (j?.choices?.[0]?.delta?.content ?? j?.choices?.[0]?.message?.content)) ?? ''
+  const fail = (j: any) => {
+    if (j?.error) throw new ModelError(String(j.error?.message ?? j.error).slice(0, 300), 'model_error')
+  }
+  try {
+    const whole = JSON.parse(raw)
+    fail(whole)
+    return String(pick(whole))
+  } catch (err) {
+    if (err instanceof ModelError) throw err
+  }
+  let out = ''
+  for (const line of raw.split('\n')) {
+    let t = line.trim()
+    if (shape === 'openai') {
+      if (!t.startsWith('data:')) continue
+      t = t.slice(5).trim()
+      if (t === '[DONE]') continue
+    }
+    if (!t) continue
+    let j: any
+    try {
+      j = JSON.parse(t)
+    } catch {
+      continue
+    }
+    fail(j)
+    out += String(pick(j))
+  }
+  return out
+}
+
 function tryJson(s: unknown): unknown {
   if (typeof s !== 'string') return null
   const t = s.trim().replace(/^```(?:json)?\s*/, '').replace(/\s*```$/, '')
@@ -406,7 +446,8 @@ export function createSources(opts: SourcesOptions = {}): ModelSources {
     const ollama: ModelSource = { id: 'ollama', kind: 'local', name: 'Ollama', vendor: '', available: false, detail: 'not running', models: [], efforts: [] }
     try {
       const j = await getJson(ollamaUrl + '/api/tags', 1500)
-      ollama.models = (j.models ?? []).map((m: any) => ({ id: String(m.name), name: String(m.name) }))
+      // its size beside the name: a 3B model rarely manages the agent's edits
+      ollama.models = (j.models ?? []).map((m: any) => ({ id: String(m.name), name: String(m.name) + (m.details?.parameter_size ? ` · ${String(m.details.parameter_size)}` : '') }))
       ollama.available = ollama.models.length > 0
       ollama.detail = ollama.available ? ollamaUrl : 'no models (ollama pull …)'
     } catch {
@@ -525,12 +566,11 @@ export function createSources(opts: SourcesOptions = {}): ModelSources {
         const r = await http(ollamaUrl + '/api/chat', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ model, messages, format: req.schema, stream: false, options: { temperature: 0.2 } }),
+          body: JSON.stringify({ model, messages, format: req.schema, stream: true, options: { temperature: 0.2 } }),
           signal,
         })
-        const j: any = await r.json()
-        if (!r.ok) throw new ModelError(String(j.error ?? r.status), 'model_error')
-        const data = tryJson(j.message?.content)
+        if (!r.ok) throw new ModelError(String(((await r.json().catch(() => ({}))) as any).error ?? r.status), 'model_error')
+        const data = tryJson(await streamedText(r, 'ollama'))
         if (data == null) throw new ModelError('the answer was not JSON', 'bad_answer')
         return { data, ms: Date.now() - started }
       }
@@ -539,12 +579,14 @@ export function createSources(opts: SourcesOptions = {}): ModelSources {
       const r = await http(llmUrl + '/chat/completions', {
         method: 'POST',
         headers,
-        body: JSON.stringify({ model, messages, response_format: { type: 'json_schema', json_schema: { name: 'answer', strict: true, schema: req.schema } } }),
+        body: JSON.stringify({ model, messages, stream: true, response_format: { type: 'json_schema', json_schema: { name: 'answer', strict: true, schema: req.schema } } }),
         signal,
       })
-      const j: any = await r.json()
-      if (!r.ok) throw new ModelError(String(j.error?.message ?? j.error ?? r.status), 'model_error')
-      const data = tryJson(j.choices?.[0]?.message?.content)
+      if (!r.ok) {
+        const j: any = await r.json().catch(() => ({}))
+        throw new ModelError(String(j.error?.message ?? j.error ?? r.status), 'model_error')
+      }
+      const data = tryJson(await streamedText(r, 'openai'))
       if (data == null) throw new ModelError('the answer was not JSON', 'bad_answer')
       return { data, ms: Date.now() - started }
     } catch (err) {
@@ -663,6 +705,8 @@ export async function completeWithKey(k: ProviderKey, req: CompleteRequest, http
       { role: 'user', content: req.prompt },
     ],
     response_format: { type: 'json_schema', json_schema: { name: 'answer', strict: true, schema: req.schema } },
+    // streamed: a long think would otherwise hit fetch's five-minute wait for headers
+    stream: true,
   }
   if (req.effort) body.reasoning_effort = req.effort
   const signal = req.signal ? AbortSignal.any([req.signal, AbortSignal.timeout(req.timeoutMs ?? 600_000)]) : AbortSignal.timeout(req.timeoutMs ?? 600_000)
@@ -673,10 +717,20 @@ export async function completeWithKey(k: ProviderKey, req: CompleteRequest, http
     if ((err as Error)?.name === 'TimeoutError') throw new ModelError('the model took too long', 'timeout')
     throw new ModelError(String((err as Error)?.message ?? err), 'unreachable')
   }
-  const j: any = await r.json().catch(() => ({}))
   if (r.status === 401 || r.status === 403) throw new ModelError('the key was refused', 'auth')
-  if (!r.ok) throw new ModelError(String(j.error?.message ?? j.error ?? r.status).slice(0, 300), r.status === 429 ? 'rate_limited' : 'model_error')
-  const data = tryJson(j.choices?.[0]?.message?.content)
+  if (!r.ok) {
+    const j: any = await r.json().catch(() => ({}))
+    throw new ModelError(String(j.error?.message ?? j.error ?? r.status).slice(0, 300), r.status === 429 ? 'rate_limited' : 'model_error')
+  }
+  let text: string
+  try {
+    text = await streamedText(r, 'openai')
+  } catch (err) {
+    if (err instanceof ModelError) throw err
+    if ((err as Error)?.name === 'TimeoutError') throw new ModelError('the model took too long', 'timeout')
+    throw new ModelError(String((err as Error)?.message ?? err), 'unreachable')
+  }
+  const data = tryJson(text)
   if (data == null) throw new ModelError('the answer was not JSON', 'bad_answer')
   return { data, ms: Date.now() - started }
 }

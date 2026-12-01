@@ -237,6 +237,8 @@ export async function runHome(api: WorkerApi, task: WorkerTask, opts: AgentOptio
     return finish(api, task, 'failed', { reason: failText(err), ...(trace.length ? { steps: trace } : {}) })
   }
   const final = answer!
+  // a smaller model may still name papers by D number: people see titles
+  final.reply = final.reply.replace(/\bD(\d{1,3})\b/g, (m) => (ids.get(m) ? `“${ids.get(m)!.title}”` : m))
   if (final.remember.length && api.remember) await api.remember(task.id, final.remember).catch((err) => opts.log?.('remember failed', { task: task.id, err: failText(err) }))
   // one request a paper (the last one given), to papers it may change
   const byPaper = new Map<string, { doc_id: string; text: string }>()
