@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { chmodSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
-import { createSources, parseChoice, type Runner } from '../src'
+import { codexError, createSources, parseChoice, type Runner } from '../src'
 
 /** a fake home with `claude` and `codex` on its PATH, and a runner that records calls */
 function setup(reply: (cmd: string, args: string[], input?: string) => { code: number; stdout: string; stderr?: string; answer?: string }, extra: { probe?: boolean; cacheMs?: number } = {}) {
@@ -162,6 +162,14 @@ describe('model sources', () => {
     await sources.list()
     await sources.list()
     expect(probes).toBe(second)
+  })
+
+  it("reports Codex's own error, not its banner", () => {
+    const banner = 'OpenAI Codex v0.153.4\n--------\nworkdir: /tmp/w\nmodel: gpt-6.2-sol\nprovider: openai\napproval: never\nsandbox: read-only\nreasoning effort: none\nsession id: 01a\n--------\nuser\nFix the abstract.\n'
+    expect(codexError(banner + 'ERROR: unexpected status 400 Bad Request: model gpt-6.2-sol needs a newer Codex\n', 'Fix the abstract.')).toBe('ERROR: unexpected status 400 Bad Request: model gpt-6.2-sol needs a newer Codex')
+    expect(codexError(banner + 'stream disconnected before completion\n', 'Fix the abstract.')).toBe('stream disconnected before completion')
+    expect(codexError(banner, 'Fix the abstract.')).toBe('')
+    expect(codexError('')).toBe('')
   })
 
   it('talks to Ollama on this server', async () => {

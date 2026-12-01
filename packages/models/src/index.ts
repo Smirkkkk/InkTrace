@@ -182,6 +182,21 @@ const firstLine = (s: string) =>
     .filter((l) => l && !/^WARNING: failed to clean up/.test(l))[0]
     ?.slice(0, 300) ?? ''
 
+/**
+ * What went wrong, from what `codex exec` printed: it starts with a banner (version, model,
+ * session) and repeats the prompt, so the error is further down: an ERROR line, or the last line.
+ */
+export function codexError(stderr: string, sent = ''): string {
+  const lines = stderr.split('\n').map((l) => l.trim()).filter(Boolean)
+  const err = [...lines].reverse().find((l) => /^(error|ERROR)\b|^\[?\w*error\]?:/i.test(l) || /\berror\b.*:/i.test(l))
+  if (err) return err.slice(0, 300)
+  const banner = /^(OpenAI Codex\b|-{4,}$|workdir:|model:|provider:|approval:|sandbox:|reasoning (effort|summaries):|session id:|tokens used$|[\d,]+$)/
+  // nor the prompt it repeats
+  const prompt = new Set(sent.split('\n').map((l) => l.trim()).filter(Boolean))
+  const rest = lines.filter((l) => !banner.test(l) && !prompt.has(l) && l !== 'user' && l !== 'codex')
+  return (rest.pop() ?? '').slice(0, 300)
+}
+
 function tryJson(s: unknown): unknown {
   if (typeof s !== 'string') return null
   const t = s.trim().replace(/^```(?:json)?\s*/, '').replace(/\s*```$/, '')
@@ -486,11 +501,12 @@ export function createSources(opts: SourcesOptions = {}): ModelSources {
         if (req.model) args.push('-m', req.model)
         if (req.effort) args.push('-c', `model_reasoning_effort="${req.effort}"`)
         args.push('-')
-        const r = await run(bin, args, { cwd: work, env: childEnv(bin), input: `${req.system}\n\n${req.prompt}`, timeoutMs, signal: req.signal })
+        const input = `${req.system}\n\n${req.prompt}`
+        const r = await run(bin, args, { cwd: work, env: childEnv(bin), input, timeoutMs, signal: req.signal })
         if (r.timedOut) throw new ModelError('Codex took too long', 'timeout')
         const text = existsSync(answer) ? await readFile(answer, 'utf8') : ''
         const data = tryJson(text)
-        if (data == null) throw new ModelError(firstLine(r.stderr) || 'Codex gave no answer', r.code === 0 ? 'bad_answer' : 'model_error')
+        if (data == null) throw new ModelError(codexError(r.stderr, input) || 'Codex gave no answer', r.code === 0 ? 'bad_answer' : 'model_error')
         return { data, ms: Date.now() - started }
       } finally {
         await rm(dir, { recursive: true, force: true })
