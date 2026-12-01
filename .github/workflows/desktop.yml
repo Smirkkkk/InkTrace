@@ -21,7 +21,8 @@ jobs:
           - { os: macos-15, target: aarch64-apple-darwin }
           - { os: macos-15-intel, target: x86_64-apple-darwin }
           - { os: windows-latest, target: x86_64-pc-windows-msvc }
-          - { os: ubuntu-22.04, target: x86_64-unknown-linux-gnu }
+          # .deb only for now: the AppImage needs a GStreamer plugin whose download fails Tauri's checksum
+          - { os: ubuntu-22.04, target: x86_64-unknown-linux-gnu, bundles: deb }
     runs-on: ${{ matrix.os }}
     env:
       # the bundled agent is built for this target (apps/desktop/scripts/build-agent.mjs)
@@ -51,7 +52,7 @@ jobs:
         with:
           projectPath: apps/desktop
           tauriScript: npx tauri
-          args: --target ${{ matrix.target }}
+          args: --target ${{ matrix.target }}${{ matrix.bundles && format(' --bundles {0}', matrix.bundles) || '' }}
           tagName: ${{ github.ref_name }}
           releaseName: InkTrace desktop ${{ github.ref_name }}
           releaseDraft: true
@@ -64,18 +65,18 @@ jobs:
             | macOS, Apple silicon | `InkTrace_…_aarch64.dmg` |
             | macOS, Intel | `InkTrace_…_x64.dmg` |
             | Windows | `InkTrace_…_x64-setup.exe` |
-            | Linux | `InkTrace_…_amd64.AppImage` or `.deb` |
+            | Linux (Debian, Ubuntu) | `InkTrace_…_amd64.deb` |
 
             The installers are not code-signed yet, so the first open asks once:
             - **macOS**: drag InkTrace into Applications and open it. If macOS says it cannot verify the developer, open **System Settings → Privacy & Security**, click **Open Anyway** next to InkTrace, and confirm.
             - **Windows**: SmartScreen says "Windows protected your PC": click **More info**, then **Run anyway**.
-            - **Linux**: `chmod +x InkTrace_*.AppImage` (needs FUSE 2: `libfuse2`), or `sudo apt install ./InkTrace_*.deb`.
+            - **Linux**: `sudo apt install ./InkTrace_*.deb`.
 
             See the [user guide](https://github.com/XuweiyiChen/InkTrace/blob/main/docs/user-guide.md#desktop-app).
       - name: Build only
         if: github.ref_type != 'tag'
         working-directory: apps/desktop
-        run: npx tauri build --target ${{ matrix.target }}
+        run: npx tauri build --target ${{ matrix.target }}${{ matrix.bundles && format(' --bundles {0}', matrix.bundles) || '' }}
       - name: Keep the installers
         if: github.ref_type != 'tag'
         uses: actions/upload-artifact@v4
