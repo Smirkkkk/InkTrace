@@ -202,6 +202,8 @@ fn status_json(app: &AppHandle) -> Value {
         "sources": a.sources,
         "paused": st.settings.lock().unwrap().paused,
         "has_token": read_token(app, &server).is_some(),
+        // exits in a row without connecting: one is a restart, more mean it keeps stopping
+        "failures": a.failures,
         "server": server,
         "version": app.package_info().version.to_string(),
         "update": update.map(|(v, page)| json!({ "version": v, "page": page })),
@@ -599,15 +601,19 @@ fn create_main(app: &AppHandle, visible: bool) -> tauri::Result<()> {
 
 fn status_label(app: &AppHandle) -> String {
     let st = app.state::<Shell>();
-    let (state, code) = {
+    let (state, code, failures) = {
         let a = st.agent.lock().unwrap();
-        (a.state.clone(), a.code.clone())
+        (a.state.clone(), a.code.clone(), a.failures)
     };
     st.tr(match (state.as_str(), code.as_str()) {
         ("connected", _) => "agent：在线",
         ("paused", _) => "agent：已暂停",
         ("starting", _) => "agent：正在启动",
         ("error", "token_refused") => "agent：需要重新连接",
+        // it stops as it starts (not the network): say so, so nobody looks at the connection first
+        ("error", "stopped") if failures >= 2 => "agent：一启动就退出，正在重试",
+        ("error", "stopped") => "agent：正在重新启动",
+        ("error", "missing" | "spawn") => "agent：启动不了",
         ("error", _) => "agent：连不上服务器",
         _ => "agent：没有连接",
     })

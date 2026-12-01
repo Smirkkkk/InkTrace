@@ -44,9 +44,15 @@ function desktopSection(a: DesktopAgent, models: string[]) {
           ? `<span class="chip sm">${tr('正在连接这台电脑上的 agent…')}</span>`
           : a.state === 'error' && a.code === 'token_refused'
             ? `<span class="chip warn sm">${tr('需要重新连接')}</span>`
-            : a.state === 'error'
-              ? `<span class="chip warn sm">${tr('连不上服务器')}</span>`
-              : `<span class="chip sm">${tr('还没有连接')}</span>`
+            : a.state === 'error' && a.code === 'stopped' && (a.failures ?? 2) < 2
+              ? `<span class="chip sm">${tr('正在重新启动这台电脑上的 agent…')}</span>`
+              : a.state === 'error' && a.code === 'stopped'
+                ? `<span class="chip warn sm">${tr('这台电脑上的 agent 一启动就退出')}</span><br><span class="muted small">${tr('不是网络的问题：应用会自动重试。如果一直这样，请更新到最新的桌面应用。')}</span>`
+                : a.state === 'error' && (a.code === 'missing' || a.code === 'spawn')
+                  ? `<span class="chip warn sm">${tr('这台电脑上的 agent 启动不了')}</span>${a.message ? `<br><span class="muted small">${esc(a.message)}</span>` : ''}`
+                  : a.state === 'error'
+                    ? `<span class="chip warn sm">${tr('连不上服务器')}</span>`
+                    : `<span class="chip sm">${tr('还没有连接')}</span>`
   const connect = !a.has_token || a.code === 'token_refused'
   return `<section class="mine-sec">
       <h4>${icon('laptop')}${tr('这台电脑上的 agent')}</h4>

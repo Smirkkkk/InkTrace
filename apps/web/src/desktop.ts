@@ -6,9 +6,11 @@
 import { api } from './api'
 
 export interface DesktopAgent {
-  /** off: no token yet; starting; connected; error (code: token_refused, unreachable, …); paused */
+  /** off: no token yet; starting; connected; error (code: token_refused, unreachable, stopped, missing, spawn…); paused */
   state: 'off' | 'starting' | 'connected' | 'error' | 'paused'
   code: string
+  /** exits in a row without connecting (desktop 0.1.6 on; older apps leave it out) */
+  failures?: number
   message: string
   host: string
   paused: boolean
