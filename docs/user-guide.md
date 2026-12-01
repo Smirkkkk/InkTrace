@@ -48,7 +48,7 @@ The workspace has three columns. Each side column can be hidden.
 
 **From the PDF to the source.** Press and hold, double-click, or ⌘/Ctrl-click anywhere on the PDF, and the editor jumps to the line it came from (SyncTeX), in whichever file that is. This works for text, formulas and tables alike.
 
-Edits save as you type, and everyone sees everyone's cursor. Two seconds after you stop typing, the project compiles. Errors and warnings are listed under **Log** with file and line; click one to jump to it. Errors always show. Warnings are folded into one line per package (for example `tagpdf · 38`), and repeats that differ only in a line number appear once with a count; open a group, or **Expand all**, to read them. The compile status shows which engine ran (for example `lualatex-dev`).
+Edits save as you type, and everyone sees everyone's cursor. Two seconds after you stop typing, the project compiles. In a LuaLaTeX project a change then usually shows within a second or two: only the pages it touched are typeset again (the status says **Preview**), and the whole compile follows and replaces them. Errors and warnings are listed under **Log** with file and line; click one to jump to it. Errors always show. Warnings are folded into one line per package (for example `tagpdf · 38`), and repeats that differ only in a line number appear once with a count; open a group, or **Expand all**, to read them. The compile status shows which engine ran (for example `lualatex-dev`).
 
 **Download** gives you the PDF, Word (converted from LaTeX), the LaTeX source as a `.zip`, or the imported original.
 

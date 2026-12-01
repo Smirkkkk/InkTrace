@@ -9,8 +9,9 @@
  */
 import { spawn } from 'node:child_process'
 import { createHash, randomBytes } from 'node:crypto'
-import { existsSync, lstatSync, readlinkSync } from 'node:fs'
-import { copyFile, mkdir, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { constants, existsSync, lstatSync, readlinkSync, realpathSync } from 'node:fs'
+import { totalmem } from 'node:os'
+import { copyFile, mkdir, open, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { unzipSync } from 'fflate'
 import { texLang, docxLanguage, strikePackages } from './texlang'
@@ -31,6 +32,25 @@ export interface TexConfig {
   maxConcurrent?: number
   /** Python with matplotlib (scripts/setup-figures.sh); without it figures don't build */
   figurePython?: string | null
+  /**
+   * Fast preview for LuaTeX documents: a compile keeps page snapshots, and a later change is typeset
+   * from the page before it, in about a second (see assets/tex/inktrace-snap.lua). Needs the bwrap
+   * sandbox; on by default there.
+   */
+  fastPreview?: boolean
+  /** seconds of typesetting between snapshots (default 1) */
+  snapEvery?: number
+  /**
+   * Memory all documents' snapshots may hold together, in MB (default 30% of the machine's).
+   * The most recently compiled document keeps its snapshots; the others go, oldest first.
+   */
+  previewMemoryMb?: number
+  /** how long a preview may take before the full compile is left to answer (default 20 s) */
+  previewTimeoutMs?: number
+  /** documents that keep their snapshots at once (each holds memory; default 4) */
+  maxSessions?: number
+  /** a document's snapshots end after this long without use (default 20 minutes) */
+  sessionIdleMs?: number
   log: (msg: string, extra?: Record<string, unknown>) => void
 }
 
@@ -64,6 +84,112 @@ export interface CompileResult {
   engine?: string
   cached?: boolean
   timedOut?: boolean
+  /** a fingerprint of every page (fast preview: LuaTeX documents) */
+  pages?: string[]
+}
+
+/**
+ * A change typeset from a snapshot: the pages that changed, on top of the PDF of the compile
+ * the snapshots came from (`base`).
+ */
+export interface PreviewResult {
+  id: string
+  /** the hash of the document text it shows */
+  hash: string
+  /** the compile whose PDF it goes on top of */
+  base: string
+  /** a PDF with only the changed pages (null: no page changed) */
+  pdf: string | null
+  /** page `page` of the document is page `from` of `pdf` */
+  pages: Array<{ page: number; from: number }>
+  /** pages in the document now */
+  total: number
+  /** a fingerprint of every page now */
+  fingerprints: string[]
+  /** the snapshot it started from (0: the start of the document) */
+  from: number
+  ms: number
+}
+
+interface Session {
+  docId: string
+  slot: string
+  /** the build folder of its compile, and the folder TeX ran in (real paths) */
+  dir: string
+  cwd: string
+  ctl: string
+  kill: () => void
+  hash: string
+  main: string
+  compiler: Compiler
+  texts: Map<string, string>
+  blobs: Map<string, string>
+  pages: string[]
+  pdfName: string
+  /** memory its processes hold (MB, proportional share), measured after its compile */
+  mb: number
+  used: number
+  busy: number
+  retired: boolean
+  timer: NodeJS.Timeout | null
+  n: number
+}
+
+interface SnapMeta {
+  n: number
+  page: number
+  open: Array<{ pos: number; path: string }>
+  closed: Set<string>
+}
+
+const SNAP_LUA = 'tex/inktrace-snap.lua'
+const MARK = '@@INKTRACE-EXIT'
+/**
+ * Changes near these are left to the whole compile: they can change what TeX remembers (macros,
+ * category codes, lengths, files read) in ways the snapshots cannot compare.
+ */
+const RISKY = /\\(?:[egx]?def|let|futurelet|(?:re)?newcommand|providecommand|Declare\w*|(?:New|Renew|Provide)Document\w*|(?:re)?newenvironment|newtheorem|newif|(?:set|addto|step|refstep|new)counter|(?:set|addto|new)length|(?:new)?savebox|sbox|setbox|catcode|makeat(?:letter|other)|usepackage|RequirePackage|input|include|subimport|import|csname|expandafter|global|(?:char|count|dimen|skip|toks)def|every\w+|At(?:Begin|End)Document|AddToHook|directlua|luaexec|hypersetup|tikzset|pgfplotsset|definecolor|colorlet|setlist|setmainfont|fontspec|selectfont|newfontfamily)(?![a-zA-Z])/
+
+/** files TeX writes that the next run reads: carried to the other build folder */
+const CARRY = /\.(aux|bbl|bcf|toc|lof|lot|out|nav|snm|idx|ind|ilg|glo|gls|glg|ist|acn|acr|alg|xdy|thm|loa|lol|run\.xml)$/i
+
+/**
+ * The newest snapshot that has not read any changed text yet: each changed file is either
+ * not opened at that point, or open and read only up to before its first changed byte.
+ */
+export function pickSnapshot(metas: SnapMeta[], edits: Array<{ path: string; a: number }>): SnapMeta | null {
+  let best: SnapMeta | null = null
+  for (const m of metas) {
+    const ok = edits.every((e) => !m.closed.has(e.path) && m.open.every((o) => o.path !== e.path || o.pos - 1 <= e.a))
+    if (ok && (!best || m.page > best.page || (m.page === best.page && m.n > best.n))) best = m
+  }
+  return best
+}
+
+export function parseMeta(text: string): SnapMeta | null {
+  const n = Number(/^snap (\d+)$/m.exec(text)?.[1])
+  const page = Number(/^page (\d+)$/m.exec(text)?.[1])
+  if (!Number.isFinite(n) || !Number.isFinite(page)) return null
+  const open: SnapMeta['open'] = []
+  const closed = new Set<string>()
+  for (const line of text.split('\n')) {
+    let m = /^open (\d+) (.+)$/.exec(line)
+    if (m) open.push({ pos: Number(m[1]), path: m[2] })
+    m = /^closed (.+)$/.exec(line)
+    if (m) closed.add(m[1])
+  }
+  return { n, page, open, closed }
+}
+
+/** First and last changed byte between two texts (UTF-8): the common prefix and suffix are left out. */
+export function changedRange(before: string, after: string) {
+  const a = Buffer.from(before)
+  const b = Buffer.from(after)
+  let start = 0
+  while (start < a.length && start < b.length && a[start] === b[start]) start++
+  let tail = 0
+  while (tail < a.length - start && tail < b.length - start && a[a.length - 1 - tail] === b[b.length - 1 - tail]) tail++
+  return { a: start, oldEnd: a.length - tail, newEnd: b.length - tail, bytes: b }
 }
 
 export interface FigureBuild {
@@ -92,12 +218,30 @@ export class TexToolchain {
   private running = 0
   private queue: Array<() => void> = []
   private byDoc = new Map<string, { hash: string; promise: Promise<CompileResult> }>()
+  /** the newest version of each document someone asked to compile: older waiting ones give way */
+  private wanted = new Map<string, { hash: string; snap: Snapshot; blobs: BlobStore }>()
   private last = new Map<string, CompileResult>()
   private texRoot: string | null
+  private sessions = new Map<string, Session>()
+  private readonly fast: boolean
+  private readonly snapLua: string
+  private pdfTool: Promise<'qpdf' | 'poppler' | null> | null = null
 
   constructor(private cfg: TexConfig) {
     this.texRoot = cfg.texBin ? path.resolve(cfg.texBin, '..', '..') : null
     if (cfg.sandbox === 'none') cfg.log('tex sandbox disabled: tools run without isolation')
+    this.snapLua = path.join(cfg.assetsDir, SNAP_LUA)
+    this.fast = (cfg.fastPreview ?? cfg.sandbox === 'bwrap') && process.platform === 'linux' && existsSync(this.snapLua)
+  }
+
+  /** Whether a change to a LuaTeX document can be previewed from page snapshots. */
+  get fastPreview() {
+    return this.fast
+  }
+
+  /** End every document's snapshots (the server is stopping). */
+  close() {
+    for (const id of [...this.sessions.keys()]) this.endSession(id)
   }
 
   // ---------------------------------------------------------------- running
@@ -126,13 +270,19 @@ export class TexToolchain {
     if (this.texRoot) a.push('--ro-bind', this.texRoot, this.texRoot)
     const pandocRoot = path.resolve(path.dirname(this.cfg.pandoc), '..')
     if (path.isAbsolute(this.cfg.pandoc) && !pandocRoot.startsWith('/usr')) a.push('--ro-bind', pandocRoot, pandocRoot)
+    // after /tmp: a folder of these may live under /tmp
+    a.push('--tmpfs', '/tmp', '--proc', '/proc', '--dev', '/dev')
     for (const d of ro) if (d && path.isAbsolute(d) && !d.startsWith('/usr')) a.push('--ro-bind', d, d)
-    a.push('--tmpfs', '/tmp', '--proc', '/proc', '--dev', '/dev', '--bind', jobDir, jobDir)
+    a.push('--bind', jobDir, jobDir)
     return a
   }
 
-  /** Run a tool in `cwd` (which must be inside `jobDir`). */
-  run(cmd: string, args: string[], opts: { jobDir: string; cwd: string; timeoutMs: number; env?: Record<string, string>; ro?: string[] }): Promise<RunResult> {
+  /**
+   * Run a tool in `cwd` (which must be inside `jobDir`). With `keep`, what the tool started stays
+   * alive after it finishes (a compile's snapshots): the result comes when the tool is done, and
+   * `kill` ends everything it left.
+   */
+  run(cmd: string, args: string[], opts: { jobDir: string; cwd: string; timeoutMs: number; env?: Record<string, string>; ro?: string[]; keep?: boolean }): Promise<RunResult & { kill?: () => void }> {
     const env: Record<string, string> = {
       PATH: [this.cfg.texBin, '/usr/bin', '/bin'].filter(Boolean).join(':'),
       HOME: opts.jobDir,
@@ -149,10 +299,15 @@ export class TexToolchain {
     }
     let file = cmd
     let argv = args
+    if (opts.keep) {
+      // the shell stays (and with it, in the sandbox, everything the tool left) until killed
+      file = '/bin/sh'
+      argv = ['-c', `"$@"; echo "${MARK} $?"; exec sleep 2147483647`, 'sh', cmd, ...args]
+    }
     if (this.cfg.sandbox === 'bwrap') {
       const inner = [...this.sandboxArgs(opts.jobDir, opts.ro)]
       for (const [k, v] of Object.entries(env)) inner.push('--setenv', k, v)
-      inner.push('--chdir', opts.cwd, '--', cmd, ...args)
+      inner.push('--chdir', opts.cwd, '--', file, ...argv)
       file = 'prlimit'
       argv = ['--as=' + 6 * 1024 ** 3, '--cpu=600', '--fsize=' + 512 * 1024 ** 2, '--nofile=1024', '--', 'bwrap', ...inner]
     }
@@ -166,8 +321,26 @@ export class TexToolchain {
       })
       let stdout = ''
       let stderr = ''
+      let tail = ''
+      let settled = false
+      const kill = () => {
+        try {
+          process.kill(-child.pid!, 'SIGKILL')
+        } catch {
+          child.kill('SIGKILL')
+        }
+      }
       child.stdout.on('data', (d: Buffer) => {
-        if (stdout.length < CAP) stdout += d.toString('utf8')
+        const text = d.toString('utf8')
+        if (stdout.length < CAP) stdout += text
+        if (!opts.keep || settled) return
+        tail = (tail + text).slice(-400)
+        const m = new RegExp(`(?:^|\\n)${MARK} (\\d+)\\n`).exec(tail)
+        if (m) {
+          settled = true
+          clearTimeout(timer)
+          resolve({ code: Number(m[1]), stdout: stdout.replace(new RegExp(`\\n?${MARK} \\d+\\n?$`), ''), stderr, timedOut, ms: Date.now() - t0, kill })
+        }
       })
       child.stderr.on('data', (d: Buffer) => {
         if (stderr.length < CAP) stderr += d.toString('utf8')
@@ -175,14 +348,12 @@ export class TexToolchain {
       let timedOut = false
       const timer = setTimeout(() => {
         timedOut = true
-        try {
-          process.kill(-child.pid!, 'SIGKILL')
-        } catch {
-          child.kill('SIGKILL')
-        }
+        kill()
       }, opts.timeoutMs)
       const done = (code: number | null) => {
         clearTimeout(timer)
+        if (settled) return
+        settled = true
         resolve({ code, stdout, stderr, timedOut, ms: Date.now() - t0 })
       }
       child.on('error', (err) => {
@@ -263,9 +434,14 @@ export class TexToolchain {
     const cur = this.byDoc.get(docId)
     if (cur) {
       if (cur.hash === hash) return cur.promise
+      this.wanted.set(docId, { hash, snap, blobs })
       await cur.promise.catch(() => {})
+      // a newer version came in while this one waited: compile that one (once) instead
+      const want = this.wanted.get(docId)
+      if (want && want.hash !== hash) return this.compile(docId, want.snap, want.blobs)
       return this.compile(docId, snap, blobs)
     }
+    this.wanted.delete(docId)
     const promise = this.slot(() => this.doCompile(docId, snap, blobs, hash))
     this.byDoc.set(docId, { hash, promise })
     try {
@@ -281,9 +457,18 @@ export class TexToolchain {
     const at = new Date().toISOString()
     const fail = (m: LocalMsg): CompileResult => ({ ok: false, hash, pdf: null, pdfBytes: 0, log: String(m), issues: [{ level: 'error', file: null, line: null, message: String(m), i18n: m.toJSON() }], ms: 0, at })
     if (!snap.main) return fail(L('没有找到主文件（需要一个含 \\documentclass 的 .tex 文件）'))
-    const jobDir = path.join(this.cfg.dataDir, 'build', docId)
-    await this.materialize(jobDir, snap, blobs)
     const mainText = snap.texts.find((t) => t.path === snap.main)?.text ?? ''
+    // the main file may ask for its engine (% !TeX program = lualatex-dev) or need one (\RequireLuaTeX)
+    const eng = engineFor(mainText, snap.compiler)
+    const root = path.join(this.cfg.dataDir, 'build', docId)
+    // fast preview: two build folders in turn, so this compile never writes where the snapshots
+    // of the last one read from; the files TeX wrote last time come along
+    const fast = this.fast && eng.compiler === 'lualatex'
+    const live = this.sessions.get(docId)
+    const slot = fast ? (live?.slot === '.slot-a' ? '.slot-b' : '.slot-a') : ''
+    const jobDir = slot ? path.join(root, slot) : root
+    if (slot) await carryOver(live?.dir ?? root, jobDir, snap)
+    await this.materialize(jobDir, snap, blobs)
     // run where the main file's paths resolve (project root or its own folder); the other one is searched too
     const cwdRel = compileDir(snap.main, mainText, [...snap.texts.map((t) => t.path), ...snap.blobs.map((b) => b.path)])
     const cwd = path.join(jobDir, cwdRel)
@@ -295,14 +480,24 @@ export class TexToolchain {
     const logFile = path.join(cwd, base + '.log')
     await rm(pdfFile, { force: true })
     const latexmk = this.cfg.texBin ? path.join(this.cfg.texBin, 'latexmk') : 'latexmk'
-    // the main file may ask for its engine (% !TeX program = lualatex-dev) or need one (\RequireLuaTeX)
-    const eng = engineFor(mainText, snap.compiler)
     const dev = eng.dev && (!this.cfg.texBin || existsSync(path.join(this.cfg.texBin, eng.compiler + '-dev')))
     const program = eng.compiler + (dev ? '-dev' : '')
+    const ctl = path.join(jobDir, '.inktrace', 'ctl')
+    if (fast) {
+      await rm(path.join(jobDir, '.inktrace'), { recursive: true, force: true })
+      await mkdir(ctl, { recursive: true })
+    }
+    const engineCmd = fast ? [`-${eng.compiler}=${program} --lua="${this.snapLua}" %O %S`] : dev ? [`-${eng.compiler}=${program} %O %S`] : []
     const r = await this.run(
       latexmk,
-      [ENGINE_FLAG[eng.compiler], ...(dev ? [`-${eng.compiler}=${program} %O %S`] : []), '-norc', '-f', '-g', '-interaction=nonstopmode', '-file-line-error', '-synctex=1', '-no-shell-escape', path.posix.relative(cwdRel || '.', snap.main)],
-      { jobDir, cwd, env: { TEXINPUTS: search, BIBINPUTS: search, BSTINPUTS: search }, timeoutMs: this.cfg.compileTimeoutMs ?? 240_000 },
+      [ENGINE_FLAG[eng.compiler], ...engineCmd, '-norc', '-f', '-g', '-interaction=nonstopmode', '-file-line-error', '-synctex=1', '-no-shell-escape', path.posix.relative(cwdRel || '.', snap.main)],
+      {
+        jobDir,
+        cwd,
+        env: { TEXINPUTS: search, BIBINPUTS: search, BSTINPUTS: search, ...(fast ? { SNAP_CTL: ctl, SNAP_EVERY: String(this.cfg.snapEvery ?? 1) } : {}) },
+        timeoutMs: this.cfg.compileTimeoutMs ?? 240_000,
+        ...(fast ? { keep: true, ro: [path.dirname(this.snapLua)] } : {}),
+      },
     )
     let log = ''
     try {
@@ -339,7 +534,36 @@ export class TexToolchain {
       issues.unshift(tail ? { level: 'error', file: null, line: null, message: tail } : { level: 'error', file: null, line: null, message: String(m), i18n: m.toJSON() })
     }
     const res: CompileResult = { ok: !!pdf && !issues.some((i) => i.level === 'error'), hash, pdf, pdfBytes, log: log.slice(-200_000), issues, ms: r.ms, at, engine: program, ...(r.timedOut ? { timedOut: true } : {}) }
-    this.cfg.log('compile', { docId, engine: program, ok: res.ok, ms: r.ms, issues: issues.length, pdfBytes, code: r.code })
+    if (fast) {
+      // the run's snapshots become this document's: the next change is typeset from them
+      const pages = parsePages(await readFile(path.join(ctl, 'pages'), 'utf8').catch(() => ''))
+      const done = Number((await readFile(path.join(ctl, 'done'), 'utf8').catch(() => '')).trim())
+      if (pages.length) res.pages = pages
+      if (r.kill && pdf && done > 0 && pages.length === done) {
+        this.adopt({
+          docId,
+          slot,
+          dir: realpathSync(jobDir),
+          cwd: realpathSync(cwd),
+          ctl,
+          kill: r.kill,
+          hash,
+          main: snap.main,
+          compiler: snap.compiler,
+          texts: new Map(snap.texts.map((t) => [t.path, t.text])),
+          blobs: new Map(snap.blobs.map((b) => [b.path, b.sha256])),
+          pages,
+          pdfName: base + '.pdf',
+          mb: 0,
+          used: Date.now(),
+          busy: 0,
+          retired: false,
+          timer: null,
+          n: 0,
+        })
+      } else r.kill?.()
+    }
+    this.cfg.log('compile', { docId, engine: program, ok: res.ok, ms: r.ms, issues: issues.length, pdfBytes, code: r.code, ...(fast ? { snapshots: this.sessions.get(docId)?.hash === hash } : {}) })
     return res
   }
 
@@ -359,11 +583,194 @@ export class TexToolchain {
     const line = Number(/^Line:(-?\d+)$/m.exec(r.stdout)?.[1])
     const column = Number(/^Column:(-?\d+)$/m.exec(r.stdout)?.[1] ?? -1)
     if (!input || !(line > 0)) return null
-    // the build folder holds the project's files under their own paths
-    const jobDir = path.join(this.cfg.dataDir, 'build', docId)
-    const rel = path.relative(jobDir, path.resolve(jobDir, input))
+    // the build folder holds the project's files under their own paths (fast preview: in .slot-a or .slot-b)
+    const jobDir = realpathOr(path.join(this.cfg.dataDir, 'build', docId))
+    const rel = path.relative(jobDir, path.resolve(jobDir, input)).replace(/^\.slot-[ab][\\/]/, '')
     if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) return null
     return { path: rel.split(path.sep).join('/'), line, column }
+  }
+
+  // ---------------------------------------------------------------- fast preview
+  private adopt(s: Session) {
+    const old = this.sessions.get(s.docId)
+    this.sessions.set(s.docId, s)
+    if (old) this.retire(old)
+    this.touch(s)
+    void this.budget(s)
+  }
+
+  /**
+   * Snapshots hold memory (a long tagged paper: a GB or two). Keep the newest document's; drop
+   * the others, oldest first, beyond the budget or the number of documents; drop all when the
+   * machine runs short.
+   */
+  private async budget(newest: Session) {
+    newest.mb = await processMemory(newest.dir)
+    const limit = this.cfg.previewMemoryMb ?? Math.round((totalmem() / 2 ** 20) * 0.3)
+    const max = this.cfg.maxSessions ?? 4
+    const others = [...this.sessions.values()].filter((x) => x !== newest).sort((a, b) => a.used - b.used)
+    let total = newest.mb + others.reduce((n, x) => n + x.mb, 0)
+    for (const x of others) {
+      if (total <= limit && this.sessions.size <= max) break
+      total -= x.mb
+      this.endSession(x.docId)
+    }
+    this.cfg.log('preview snapshots', { docId: newest.docId, mb: newest.mb, totalMb: total, limitMb: limit })
+    const free = await availableMb()
+    if (free !== null && free < 700) {
+      this.cfg.log('preview snapshots dropped: memory is short', { availableMb: free })
+      for (const id of [...this.sessions.keys()]) this.endSession(id)
+    }
+  }
+
+  private touch(s: Session) {
+    s.used = Date.now()
+    if (s.timer) clearTimeout(s.timer)
+    s.timer = setTimeout(() => this.sessions.get(s.docId) === s && this.endSession(s.docId), this.cfg.sessionIdleMs ?? 20 * 60_000)
+    s.timer.unref()
+  }
+
+  /** A session that is no longer the document's: ends once no preview is using it. */
+  private retire(s: Session) {
+    s.retired = true
+    if (s.timer) clearTimeout(s.timer)
+    if (!s.busy) s.kill()
+  }
+
+  endSession(docId: string) {
+    const s = this.sessions.get(docId)
+    if (!s) return
+    this.sessions.delete(docId)
+    this.retire(s)
+  }
+
+  /**
+   * Typeset a change from the document's snapshots: about a second instead of a whole compile.
+   * Null when it cannot (no snapshots, another engine, a changed image or package file, or a
+   * change before the first snapshot); the full compile answers then.
+   */
+  async quick(docId: string, snap: Snapshot): Promise<PreviewResult | null> {
+    const s = this.sessions.get(docId)
+    if (!s || s.retired) return null
+    const t0 = Date.now()
+    const hash = snapshotHash(snap)
+    if (hash === s.hash) return null
+    // why a change goes to the whole compile instead (in the log, to see how often)
+    const skip = (reason: string) => (this.cfg.log('preview skipped', { docId, reason }), null)
+    if (snap.main !== s.main || snap.compiler !== s.compiler) return skip('main file or compiler')
+    if (snap.texts.length !== s.texts.size || snap.blobs.length !== s.blobs.size) return skip('files added or removed')
+    if (snap.blobs.some((b) => s.blobs.get(b.path) !== b.sha256)) return skip('a binary file changed')
+    const edits: Array<{ path: string; a: number; oldEnd: number; newEnd: number; bytes: Buffer }> = []
+    for (const t of snap.texts) {
+      const before = s.texts.get(t.path)
+      if (before === undefined) return skip('files renamed')
+      if (before === t.text) continue
+      const r = changedRange(before, t.text)
+      // the change with some text around it, before and after: no definitions there
+      const near = (text: Buffer, end: number) => text.subarray(Math.max(0, r.a - 80), Math.min(text.length, end + 80)).toString('utf8')
+      if (RISKY.test(near(Buffer.from(before), r.oldEnd)) || RISKY.test(near(r.bytes, r.newEnd))) return skip('a definition near the change')
+      edits.push({ path: path.join(s.dir, t.path), ...r })
+    }
+    if (!edits.length) return null
+    const metas: SnapMeta[] = []
+    for (const f of await readdir(s.ctl).catch(() => [] as string[])) {
+      if (!/^snap-\d+\.meta$/.test(f)) continue
+      const m = parseMeta(await readFile(path.join(s.ctl, f), 'utf8').catch(() => ''))
+      if (m) metas.push(m)
+    }
+    const from = pickSnapshot(metas, edits)
+    if (!from) return skip(metas.length ? 'the change is before the first snapshot' : 'no snapshots')
+
+    s.busy++
+    this.touch(s)
+    const id = `${Date.now().toString(36)}${(++s.n).toString(36)}`
+    const dir = path.join(s.dir, '.inktrace', 'r-' + id)
+    try {
+      await mkdir(dir, { recursive: true })
+      const lines = [`resume ${dir}`]
+      for (const [i, e] of edits.entries()) {
+        const file = path.join(dir, `edit-${i}`)
+        await writeFile(file, e.bytes)
+        lines.push(['file', e.a, e.oldEnd, e.newEnd, file, e.path].join('\t'))
+      }
+      // the snapshot waits on its pipe; if it is gone, opening fails at once instead of hanging
+      let fh
+      try {
+        fh = await open(path.join(s.ctl, `snap-${from.n}.fifo`), constants.O_WRONLY | constants.O_NONBLOCK)
+      } catch {
+        this.endSession(docId)
+        return skip('the snapshot is gone')
+      }
+      await fh.write(lines.join('\n') + '\n')
+      await fh.close()
+      const limit = t0 + (this.cfg.previewTimeoutMs ?? 20_000)
+      let status = ''
+      while (Date.now() < limit) {
+        status = await readFile(path.join(dir, 'status'), 'utf8').catch(() => '')
+        if (/^(finished|error) /m.test(status)) break
+        await new Promise((r) => setTimeout(r, 25))
+      }
+      if (!/^finished /m.test(status)) {
+        // too slow, or it failed: the full compile answers; this run stops at its next page
+        await writeFile(path.join(dir, 'stop'), '').catch(() => {})
+        this.cfg.log('preview failed', { docId, from: from.page, status: status.trim().split('\n').pop() ?? 'timeout' })
+        return null
+      }
+      const typeset = new Map<number, string>()
+      for (const m of status.matchAll(/^page (\d+) (\S+) /gm)) typeset.set(Number(m[1]), m[2])
+      const realigned = Number(/^realigned (\d+) /m.exec(status)?.[1] ?? 0)
+      const last = Number(/^finished \S+ (\d+)/m.exec(status)?.[1] ?? 0)
+      const total = realigned ? s.pages.length : last
+      const fingerprints: string[] = []
+      for (let p = 1; p <= total; p++) fingerprints.push(p > from.page && typeset.has(p) ? typeset.get(p)! : s.pages[p - 1] ?? '')
+      const changed = fingerprints.map((f, i) => i + 1).filter((p) => p > from.page && fingerprints[p - 1] !== s.pages[p - 1])
+      let pdf: string | null = null
+      let pages: PreviewResult['pages'] = []
+      if (changed.length) {
+        const out = await this.pickPages(path.join(dir, s.pdfName), changed, dir)
+        if (!out) return skip('the preview wrote no PDF')
+        const target = path.join(this.cfg.dataDir, 'pdf', docId, 'preview')
+        await mkdir(target, { recursive: true })
+        pdf = path.join(target, id + '.pdf')
+        await rename(out.file, pdf).catch(async () => copyFile(out.file, pdf!))
+        await pruneDir(target, 6)
+        pages = changed.map((page, i) => ({ page, from: out.whole ? page : i + 1 }))
+      }
+      const res: PreviewResult = { id, hash, base: s.hash, pdf, pages, total, fingerprints, from: from.page, ms: Date.now() - t0 }
+      this.cfg.log('preview', { docId, from: from.page, changed: changed.length, total, ms: res.ms })
+      return res
+    } finally {
+      await rm(dir, { recursive: true, force: true }).catch(() => {})
+      s.busy--
+      if (s.retired && !s.busy) s.kill()
+    }
+  }
+
+  /**
+   * A PDF of just these pages of `pdf` (qpdf, or poppler's pdfseparate and pdfunite), made in the
+   * sandbox; without either tool, the whole PDF (`whole`) and the viewer takes the pages it needs.
+   */
+  private async pickPages(pdf: string, pages: number[], dir: string): Promise<{ file: string; whole: boolean } | null> {
+    if (!existsSync(pdf)) return null
+    this.pdfTool ??= (async () => (existsSync('/usr/bin/qpdf') ? 'qpdf' : existsSync('/usr/bin/pdfseparate') && existsSync('/usr/bin/pdfunite') ? 'poppler' : null))()
+    const tool = await this.pdfTool
+    const out = path.join(dir, 'pages.pdf')
+    if (tool === 'qpdf') {
+      const r = await this.run('/usr/bin/qpdf', ['--empty', '--pages', pdf, pages.join(','), '--', out], { jobDir: dir, cwd: dir, timeoutMs: 30_000 })
+      if (r.code === 0 || (r.code === 3 && existsSync(out))) return { file: out, whole: false }
+    } else if (tool === 'poppler') {
+      const one: string[] = []
+      for (const p of pages) {
+        const f = path.join(dir, `p-${p}.pdf`)
+        const r = await this.run('/usr/bin/pdfseparate', ['-f', String(p), '-l', String(p), pdf, f], { jobDir: dir, cwd: dir, timeoutMs: 30_000 })
+        if (r.code !== 0) return { file: pdf, whole: true }
+        one.push(f)
+      }
+      if (one.length === 1) return { file: one[0], whole: false }
+      const r = await this.run('/usr/bin/pdfunite', [...one, out], { jobDir: dir, cwd: dir, timeoutMs: 30_000 })
+      if (r.code === 0) return { file: out, whole: false }
+    }
+    return { file: pdf, whole: true }
   }
 
   // ---------------------------------------------------------------- figures
@@ -493,7 +900,7 @@ export class TexToolchain {
     }
   }
 
-  async version(): Promise<{ latexmk: string | null; pandoc: string | null; sandbox: string }> {
+  async version(): Promise<{ latexmk: string | null; pandoc: string | null; sandbox: string; fastPreview: boolean }> {
     const jobDir = path.join(this.cfg.dataDir, 'jobs', 'version')
     await mkdir(jobDir, { recursive: true })
     const first = (r: RunResult) => (r.code === 0 ? r.stdout.split('\n').find((l) => l.trim())?.trim() ?? null : null)
@@ -502,7 +909,7 @@ export class TexToolchain {
       this.run(latexmk, ['-v'], { jobDir, cwd: jobDir, timeoutMs: 10_000 }),
       this.run(this.cfg.pandoc, ['--version'], { jobDir, cwd: jobDir, timeoutMs: 10_000 }),
     ])
-    return { latexmk: first(a), pandoc: first(b), sandbox: this.cfg.sandbox }
+    return { latexmk: first(a), pandoc: first(b), sandbox: this.cfg.sandbox, fastPreview: this.fast }
   }
 }
 
@@ -524,8 +931,63 @@ async function collect(root: string, rel: string, out: ImportedProject) {
   }
 }
 
+/** Memory held by the processes working in `dir` (a document's snapshots), in MB. */
+async function processMemory(dir: string): Promise<number> {
+  let kb = 0
+  for (const pid of await readdir('/proc').catch(() => [] as string[])) {
+    if (!/^\d+$/.test(pid)) continue
+    try {
+      if (!readlinkSync(`/proc/${pid}/cwd`).startsWith(dir)) continue
+      kb += Number(/^Pss:\s+(\d+)/m.exec(await readFile(`/proc/${pid}/smaps_rollup`, 'utf8'))?.[1] ?? 0)
+    } catch {
+      /* gone, or not ours */
+    }
+  }
+  return Math.round(kb / 1024)
+}
+
+async function availableMb(): Promise<number | null> {
+  const m = /^MemAvailable:\s+(\d+)/m.exec(await readFile('/proc/meminfo', 'utf8').catch(() => ''))
+  return m ? Math.round(Number(m[1]) / 1024) : null
+}
+
+/** The fingerprint of each page, from the snapshot script's list. */
+function parsePages(text: string): string[] {
+  const out: string[] = []
+  for (const m of text.matchAll(/^page (\d+) (\S+)/gm)) out[Number(m[1]) - 1] = m[2]
+  return out.length && !out.includes(undefined as unknown as string) ? out : []
+}
+
+function realpathOr(p: string) {
+  try {
+    return realpathSync(p)
+  } catch {
+    return p
+  }
+}
+
+/** Files TeX wrote last time (.aux, .bbl ...) into the folder this compile uses: fewer passes. */
+async function carryOver(from: string, to: string, snap: Snapshot) {
+  if (from === to || !existsSync(from)) return
+  const project = new Set([...snap.texts.map((t) => t.path), ...snap.blobs.map((b) => b.path)])
+  const walk = async (rel: string, depth: number): Promise<void> => {
+    if (depth > 6) return
+    for (const ent of await readdir(path.join(from, rel), { withFileTypes: true }).catch(() => [])) {
+      const p = rel ? rel + '/' + ent.name : ent.name
+      if (ent.isDirectory()) {
+        if (!ent.name.startsWith('.')) await walk(p, depth + 1)
+      } else if (ent.isFile() && CARRY.test(ent.name) && !project.has(p)) {
+        await mkdir(path.dirname(path.join(to, p)), { recursive: true })
+        await copyFile(path.join(from, p), path.join(to, p)).catch(() => {})
+      }
+    }
+  }
+  await walk('', 0)
+}
+
 async function pruneDir(dir: string, keep: number) {
-  const files = await Promise.all((await readdir(dir)).map(async (f) => ({ f, m: (await stat(path.join(dir, f))).mtimeMs })))
+  const all = await Promise.all((await readdir(dir)).map(async (f) => ({ f, st: await stat(path.join(dir, f)) })))
+  const files = all.filter((x) => x.st.isFile()).map((x) => ({ f: x.f, m: x.st.mtimeMs }))
   files.sort((a, b) => b.m - a.m)
   for (const x of files.slice(keep)) await rm(path.join(dir, x.f), { force: true })
 }

@@ -130,6 +130,21 @@ interface CompileView {
   issues: Issue[]
   errors: number
   warnings: number
+  /** fast preview (LuaTeX): a fingerprint per page */
+  pages?: string[]
+}
+/** Fast preview: the pages a change touched, typeset from snapshots, on top of the PDF of compile `base`. */
+interface PreviewView {
+  id: string
+  hash: string
+  base: string
+  base_pdf_url: string
+  pdf_url: string | null
+  pages: Array<{ page: number; from: number }>
+  total: number
+  fingerprints: string[]
+  from: number
+  ms: number
 }
 
 const STATUS: Record<Task['status'], [string, string]> = {
@@ -1275,6 +1290,11 @@ export async function renderWorkspace(mount: HTMLElement, projectId: string, doc
   let lastCompile: CompileView | null = null
   let lastPdf = ''
   let compileTimer = 0
+  // fast preview: the compile whose PDF the viewer holds, and the fingerprints of what it shows
+  let shownBase = ''
+  let shownPages: string[] | null = null
+  let previews = false
+  let round = 0
   const paintCompileMenu = () => {
     const c = compilerOf(ydoc)
     app.querySelector('[data-auto]')!.classList.toggle('on', auto)
@@ -1307,11 +1327,16 @@ export async function renderWorkspace(mount: HTMLElement, projectId: string, doc
       return
     }
     compiling = true
+    const mine = ++round
     $('#compile').classList.add('busy')
     status('', `<span class="spin"></span>${tr('编译中')}`)
     try {
-      const r = await api<{ compile: CompileView }>(`/v1/docs/${docId}/compile`, {})
-      showCompile(r.compile)
+      // the changed pages first when the server can (LuaTeX: about a second), then the full compile
+      const r = await api<{ compile?: CompileView; preview?: PreviewView }>(`/v1/docs/${docId}/compile?preview=1`, {})
+      if (r.preview) {
+        previews = await showPreview(r.preview).catch(() => false)
+        void finish(mine)
+      } else if (r.compile) showCompile(r.compile)
     } catch (err) {
       status('warn', tr('编译请求失败'))
       toast(err instanceof ApiError ? err.message : String(err), 'err')
@@ -1328,7 +1353,30 @@ export async function renderWorkspace(mount: HTMLElement, projectId: string, doc
   const scheduleCompile = () => {
     if (!auto) return
     clearTimeout(compileTimer)
-    compileTimer = window.setTimeout(compile, 2000)
+    // previews take a second: they can follow typing more closely than whole compiles
+    compileTimer = window.setTimeout(compile, previews ? 900 : 2000)
+  }
+  /** The full compile behind a preview; a newer change makes this one moot. */
+  const finish = async (mine: number) => {
+    try {
+      const r = await api<{ compile: CompileView }>(`/v1/docs/${docId}/compile`, {})
+      if (mine === round && !disposed) showCompile(r.compile)
+    } catch (err) {
+      if (mine === round) status('warn', tr('编译请求失败'))
+    }
+  }
+  const showPreview = async (p: PreviewView) => {
+    // the pages go on top of the PDF of compile `base`: the viewer must hold that one
+    if (shownBase !== p.base) {
+      lastPdf = p.base_pdf_url
+      await pdf.load(withToken(p.base_pdf_url))
+      shownBase = p.base
+    }
+    if (!(await pdf.patch(p.pdf_url ? withToken(p.pdf_url) : null, p.pages, p.total))) return false
+    shownPages = p.fingerprints
+    status('', `<span class="spin"></span>${tr('已预览，完整编译中')}`)
+    $('#c-meta').textContent = tr('预览 {0} 秒', (p.ms / 1000).toFixed(1))
+    return true
   }
 
   const showCompile = (c: CompileView | null) => {
@@ -1347,10 +1395,22 @@ export async function renderWorkspace(mount: HTMLElement, projectId: string, doc
     if (c.errors && $('#issues').hidden && !c.ok) toggleIssues(true)
     if (c.pdf_url && c.pdf_url !== lastPdf) {
       lastPdf = c.pdf_url
-      pdf.load(withToken(c.pdf_url)).catch((err) => {
-        console.error('PDF preview failed', err)
-        toast(tr('PDF 预览失败：') + String(err?.message ?? err), 'err')
-      })
+      // the full compile shows exactly what a preview already shows: keep it, nothing to download
+      const same = !!c.pages && !!shownPages && pdf.pageCount === c.pages.length && c.pages.every((h, i) => h === shownPages![i])
+      if (same) {
+        pdf.rebase()
+        shownBase = c.hash
+      } else {
+        shownBase = ''
+        pdf
+          .load(withToken(c.pdf_url))
+          .then(() => (shownBase = c.hash))
+          .catch((err) => {
+            console.error('PDF preview failed', err)
+            toast(tr('PDF 预览失败：') + String(err?.message ?? err), 'err')
+          })
+      }
+      shownPages = c.pages ?? null
     } else if (!c.pdf_url && !lastPdf) pdf.clear(tr('没有生成 PDF，请查看日志里的错误'))
     applyDiagnostics()
   }

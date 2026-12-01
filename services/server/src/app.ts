@@ -52,7 +52,7 @@ import { PROVIDERS, effortsOf, keyVendor, listKeyModels, type KeyProvider, type 
 import { BlobStore, mimeOf } from './blobs'
 import { GitHubError, authorizeUrl, deviceStart, devicePoll, gitBlobSha, github, repoName, webExchange, type GitHub, type RepoInfo } from './github'
 import { Rooms, type Room } from './room'
-import { TexToolchain, type CompileResult, type FigureBuild } from './tex'
+import { TexToolchain, type CompileResult, type FigureBuild, type PreviewResult } from './tex'
 import { texLang } from './texlang'
 import { type Intent, asksForHelp, parseIntent } from './intent'
 import { L, LocalMsg, MsgError, render, requestLang } from './i18n'
@@ -70,6 +70,8 @@ export interface AppConfig {
   tex?: TexToolchain
   /** per-compile limit; LuaLaTeX papers with PDF tagging need a few minutes */
   compileTimeoutMs?: number
+  /** fast preview of LuaTeX documents from page snapshots (default: on with the bwrap sandbox) */
+  fastPreview?: boolean
   texBin?: string | null
   pandoc?: string
   /** Python with matplotlib, for figures (scripts/setup-figures.sh) */
@@ -273,6 +275,7 @@ export function createApp(store: Store, cfg: AppConfig) {
       assetsDir: cfg.assetsDir,
       compileTimeoutMs: cfg.compileTimeoutMs,
       figurePython: cfg.figurePython ?? null,
+      fastPreview: cfg.fastPreview,
       log,
     })
   let server!: http.Server
@@ -939,7 +942,22 @@ export function createApp(store: Store, cfg: AppConfig) {
       issues: r.issues.map((i) => (i.i18n ? { ...i, message: render(i.i18n, lang) } : i)),
       errors: r.issues.filter((i) => i.level === 'error').length,
       warnings: r.issues.filter((i) => i.level === 'warning').length,
+      // fast preview: a fingerprint per page, so the page can tell whether what it shows is this
+      ...(r.pages ? { pages: r.pages } : {}),
     }
+  /** A change typeset from snapshots: the changed pages, on top of the PDF of compile `base`. */
+  const previewView = (docId: string, p: PreviewResult) => ({
+    id: p.id,
+    hash: p.hash,
+    base: p.base,
+    base_pdf_url: `/v1/docs/${docId}/pdf/${encodeURIComponent(p.base)}`,
+    pdf_url: p.pdf ? `/v1/docs/${docId}/preview/${encodeURIComponent(p.id)}` : null,
+    pages: p.pages,
+    total: p.total,
+    fingerprints: p.fingerprints,
+    from: p.from,
+    ms: p.ms,
+  })
 
   // ---------------------------------------------------------------- routes
   const routes: Array<[string, RegExp, string[], Handler]> = []
@@ -1494,7 +1512,16 @@ export function createApp(store: Store, cfg: AppConfig) {
     const { u } = await onDoc(ctx, ctx.params.docId, 'view')
     const { doc, room } = await readyRoom(ctx.params.docId)
     const failed = await syncFigures(room, u!.uid).catch((err) => (log('figures failed', { docId: doc.id, err: String(err?.message ?? err) }), []))
-    const res = await tex.compile(doc.id, snapshot(room.doc), blobs)
+    const snap = snapshot(room.doc)
+    // ?preview=1: the changed pages first (LuaTeX, about a second), the full compile goes on behind it
+    if (ctx.query.get('preview') === '1' && !failed.length) {
+      const p = await tex.quick(doc.id, snap).catch((err) => (log('preview failed', { docId: doc.id, err: String(err?.message ?? err) }), null))
+      if (p) {
+        void tex.compile(doc.id, snap, blobs).catch((err) => log('compile failed', { docId: doc.id, err: String(err?.message ?? err) }))
+        return { preview: previewView(doc.id, p), revision: room.seq }
+      }
+    }
+    const res = await tex.compile(doc.id, snap, blobs)
     const view = compileView(doc.id, res, ctx.lang)!
     if (failed.length) {
       view.issues = [...failed.map((f) => figureIssue(f, ctx.lang)), ...view.issues]
@@ -1526,6 +1553,13 @@ export function createApp(store: Store, cfg: AppConfig) {
     const { doc } = await onDoc(ctx, ctx.params.docId, 'view', { query: true })
     const r = tex.lastResult(doc.id)
     return { __bytes: { data: Buffer.from(r?.log ?? ''), name: 'output.log', type: 'text/plain; charset=utf-8', inline: true } }
+  })
+
+  on('GET', '/v1/docs/:docId/preview/:id', async (ctx): Promise<FileReply> => {
+    const { doc } = await onDoc(ctx, ctx.params.docId, 'view', { query: true })
+    const file = path.join(cfg.dataDir, 'pdf', doc.id, 'preview', ctx.params.id.replace(/[^0-9a-z]/gi, '') + '.pdf')
+    if (!existsSync(file)) throw new HttpError(404, L('这个版本的 PDF 已经不在了，请重新编译'))
+    return { __file: { path: file, name: `${doc.title}.pdf`, type: 'application/pdf', inline: true } }
   })
 
   on('GET', '/v1/docs/:docId/pdf/:hash', async (ctx): Promise<FileReply> => {
@@ -2965,6 +2999,7 @@ export function createApp(store: Store, cfg: AppConfig) {
     },
     hasFace: () => !!cfg.face,
     async close() {
+      tex.close()
       for (const c of wss.clients) c.terminate()
       await new Promise<void>((r) => server.close(() => r()))
       await rooms.closeAll()

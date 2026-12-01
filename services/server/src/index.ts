@@ -36,6 +36,8 @@ const app = createApp(store, {
   sandbox: process.env.INKTRACE_SANDBOX === 'none' ? 'none' : process.env.INKTRACE_SANDBOX === 'bwrap' ? 'bwrap' : undefined,
   devLogin: process.env.INKTRACE_DEV_LOGIN === '1',
   compileTimeoutMs: Number(process.env.INKTRACE_COMPILE_TIMEOUT || 0) * 1000 || undefined,
+  // fast preview of LuaTeX documents: on with the bwrap sandbox unless INKTRACE_FAST_PREVIEW=0
+  fastPreview: process.env.INKTRACE_FAST_PREVIEW === '0' ? false : process.env.INKTRACE_FAST_PREVIEW === '1' ? true : undefined,
   models,
   trustProxy: process.env.INKTRACE_TRUST_PROXY === '1',
   allowPrivateModels: process.env.INKTRACE_ALLOW_PRIVATE_MODELS === '1',
@@ -68,6 +70,9 @@ app.server.listen(port, host, async () => {
   }
   console.log(JSON.stringify({ t: new Date().toISOString(), msg: v.latexmk && v.pandoc ? 'tex toolchain ready' : 'tex toolchain incomplete: compile or conversion will fail', ...v }))
 })
+
+// a compile's snapshots live in its sandbox; end them with the server, however it ends
+process.on('exit', () => app.tex.close())
 
 let closing = false
 for (const sig of ['SIGINT', 'SIGTERM'] as const) {

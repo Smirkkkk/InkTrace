@@ -93,6 +93,7 @@ All settings live in `.env`.
 | `INKTRACE_TEXLIVE_BIN`, `INKTRACE_PANDOC` | from `PATH` | the TeX toolchain |
 | `INKTRACE_SANDBOX` | `bwrap` when installed | `none` turns the sandbox off; development only |
 | `INKTRACE_COMPILE_TIMEOUT` | `240` | seconds per compile; tagged LuaLaTeX papers can take a minute or two |
+| `INKTRACE_FAST_PREVIEW` | on with bwrap | `0` turns off [fast preview](architecture.md#fast-preview) of LuaLaTeX projects; it keeps memory per open project (a long tagged paper: one to two GB, capped at 30% of the machine's) |
 | `INKTRACE_FACE_PYTHON`, `INKTRACE_FACE_MODELS` | | face check for signing |
 | `INKTRACE_FIGURE_PYTHON` | | Python with matplotlib, for figures |
 | `INKTRACE_GITHUB_CLIENT_ID` | | a GitHub OAuth app's client ID with device flow on: people sign in with GitHub instead of pasting a token |

@@ -33,6 +33,8 @@ export interface PdfMark {
   data?: unknown
 }
 
+type PageSource = { doc: pdfjs.PDFDocumentProxy; n: number; w: number; h: number; text: any }
+
 interface PageSlot {
   el: HTMLDivElement
   n: number
@@ -41,12 +43,22 @@ interface PageSlot {
   rendered: number
   task: { cancel(): void; promise: Promise<unknown> } | null
   textDivs: HTMLElement[] | null
+  /** fast preview: this page comes from another PDF (null: the loaded document's page n) */
+  src: PageSource | null
+  /** what the page goes back to when a later preview no longer changes it */
+  home: PageSource | null
+  ver: number
 }
+
+const OPEN = { cMapUrl: '/pdfjs/cmaps/', cMapPacked: true, standardFontDataUrl: '/pdfjs/standard_fonts/', wasmUrl: '/pdfjs/wasm/', iccUrl: '/pdfjs/iccs/' }
+const strings = (tc: any) => tc.items.filter((it: any) => typeof it.str === 'string').map((it: any) => it.str as string)
 
 export class PdfViewer {
   private doc: pdfjs.PDFDocumentProxy | null = null
   private pages: PageSlot[] = []
   private texts: Array<any> = []
+  private baseTexts: Array<any> = []
+  private baseSizes: Array<{ w: number; h: number }> = []
   private wrap: HTMLDivElement | null = null
   private zoom: Zoom = 'fit'
   private scale = 1
@@ -208,12 +220,12 @@ export class PdfViewer {
   }
 
   get pageCount() {
-    return this.doc?.numPages ?? 0
+    return this.pages.length
   }
 
   async load(url: string): Promise<void> {
     const my = ++this.seq
-    const task = pdfjs.getDocument({ url, cMapUrl: '/pdfjs/cmaps/', cMapPacked: true, standardFontDataUrl: '/pdfjs/standard_fonts/', wasmUrl: '/pdfjs/wasm/', iccUrl: '/pdfjs/iccs/' } as any)
+    const task = pdfjs.getDocument({ url, ...OPEN } as any)
     const doc = await task.promise
     if (my !== this.seq) {
       doc.destroy()
@@ -235,7 +247,9 @@ export class PdfViewer {
     const old = { doc: this.doc, wrap: this.wrap, pages: this.pages }
     this.doc = doc
     this.texts = texts
-    this.pageTexts = texts.map((tc) => tc.items.filter((it: any) => typeof it.str === 'string').map((it: any) => it.str as string))
+    this.baseTexts = texts.slice()
+    this.baseSizes = sizes
+    this.pageTexts = texts.map(strings)
     this.marks = []
     this.scale = this.computeScale(sizes[0]?.w ?? 600)
     const wrap = document.createElement('div')
@@ -249,7 +263,7 @@ export class PdfViewer {
       el.className = 'pdf-page'
       el.dataset.n = String(i + 1)
       wrap.appendChild(el)
-      return { el, n: i + 1, w: s.w, h: s.h, rendered: 0, task: null, textDivs: null }
+      return { el, n: i + 1, w: s.w, h: s.h, rendered: 0, task: null, textDivs: null, src: null, home: null, ver: 0 }
     })
     this.pages = pages
     this.wrap = wrap
@@ -265,6 +279,7 @@ export class PdfViewer {
     })
     old.wrap?.remove()
     old.doc?.destroy()
+    this.dropExtras()
     this.root.querySelector('.pdf-empty')?.remove()
     wrap.style.visibility = ''
     wrap.style.position = ''
@@ -285,7 +300,95 @@ export class PdfViewer {
     this.wrap = null
     this.doc?.destroy()
     this.doc = null
+    this.dropExtras()
     this.root.innerHTML = `<div class="pdf-empty">${message}</div>`
+  }
+
+  // ------------------------------------------------------------------ fast preview
+  /** PDFs that some pages come from, besides the loaded document */
+  private extras = new Set<pdfjs.PDFDocumentProxy>()
+  private dropExtras() {
+    for (const d of this.extras) d.destroy()
+    this.extras.clear()
+  }
+  private sweepExtras() {
+    const used = new Set<pdfjs.PDFDocumentProxy>()
+    for (const p of this.pages) for (const x of [p.src, p.home]) if (x) used.add(x.doc)
+    for (const d of this.extras) if (!used.has(d)) (d.destroy(), this.extras.delete(d))
+  }
+
+  /**
+   * Show pages typeset from a change (fast preview): `changes` say which page of the document
+   * comes from which page of the PDF at `url`; every other page shows what it showed before the
+   * changes started (its home), and the document now has `total` pages.
+   */
+  async patch(url: string | null, changes: Array<{ page: number; from: number }>, total: number): Promise<boolean> {
+    if (!this.doc || !this.wrap) return false
+    const my = this.seq
+    let doc: pdfjs.PDFDocumentProxy | null = null
+    const got: Array<{ page: number; src: PageSource }> = []
+    if (url && changes.length) {
+      doc = await pdfjs.getDocument({ url, ...OPEN } as any).promise
+      for (const c of changes) {
+        const page = await doc.getPage(c.from)
+        const vp = page.getViewport({ scale: 1 })
+        got.push({ page: c.page, src: { doc, n: c.from, w: vp.width, h: vp.height, text: await page.getTextContent() } })
+      }
+    }
+    if (my !== this.seq || !this.wrap) {
+      doc?.destroy()
+      return false
+    }
+    if (doc) this.extras.add(doc)
+    // fewer pages now
+    while (this.pages.length > total) {
+      const p = this.pages.pop()!
+      p.task?.cancel()
+      this.io.unobserve(p.el)
+      p.el.remove()
+    }
+    const changed = new Map(got.map((g) => [g.page, g.src]))
+    // more pages now (they are all among the changed ones)
+    for (let n = this.pages.length + 1; n <= total && changed.has(n); n++) {
+      const el = document.createElement('div')
+      el.className = 'pdf-page'
+      el.dataset.n = String(n)
+      this.wrap.appendChild(el)
+      this.pages.push({ el, n, w: 0, h: 0, rendered: 0, task: null, textDivs: null, src: null, home: null, ver: 0 })
+      this.io.observe(el)
+    }
+    for (const p of this.pages) {
+      const want = changed.get(p.n) ?? p.home
+      if (want === p.src) continue
+      p.task?.cancel()
+      p.src = want
+      p.ver++
+      p.rendered = 0
+    }
+    for (const p of this.pages) {
+      const src = p.src
+      if (src) {
+        p.w = src.w
+        p.h = src.h
+      } else {
+        p.w = this.baseSizes[p.n - 1]?.w ?? p.w
+        p.h = this.baseSizes[p.n - 1]?.h ?? p.h
+      }
+      this.texts[p.n - 1] = src ? src.text : this.baseTexts[p.n - 1]
+    }
+    this.texts.length = this.pages.length
+    this.pageTexts = this.texts.map(strings)
+    this.sweepExtras()
+    this.layout()
+    this.renderVisible()
+    this.onLoaded?.()
+    return true
+  }
+
+  /** What the pages show now becomes what they go back to (the full compile turned out the same). */
+  rebase() {
+    for (const p of this.pages) p.home = p.src
+    this.sweepExtras()
   }
 
   setMarks(marks: PdfMark[]) {
@@ -379,12 +482,14 @@ export class PdfViewer {
 
   private async render(p: PageSlot | undefined) {
     if (!p || !this.doc || p.rendered === this.scale) return
-    const doc = this.doc
+    const doc = p.src?.doc ?? this.doc
+    const base = this.doc
+    const ver = p.ver
     const scale = this.scale
     p.rendered = scale
     p.task?.cancel()
-    const page = await doc.getPage(p.n)
-    if (doc !== this.doc) return
+    const page = await doc.getPage(p.src?.n ?? p.n)
+    if (base !== this.doc || ver !== p.ver) return
     const dpr = Math.min(window.devicePixelRatio || 1, 2.5)
     const vp = page.getViewport({ scale: scale * dpr })
     const canvas = document.createElement('canvas')
@@ -583,6 +688,7 @@ export class PdfViewer {
     this.ro.disconnect()
     this.pages.forEach((p) => p.task?.cancel())
     this.doc?.destroy()
+    this.dropExtras()
     this.tip.remove()
   }
 }

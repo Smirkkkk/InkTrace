@@ -96,6 +96,12 @@ The server writes the project to a build folder and runs `latexmk` inside **bubb
 
 Results are cached by the content of the project, and one document compiles at a time. Each PDF keeps its SyncTeX file next to it, so a point on a page leads back to a file and line: the server runs `synctex edit` in the same sandbox and maps the path back into the project.
 
+### Fast preview
+
+A LuaLaTeX project's compile keeps snapshots of TeX: LuaTeX loads `assets/tex/inktrace-snap.lua` first, which forks the running TeX at `\begin{document}` and about every second of typesetting after that. Each copy waits in the sandbox. When the text changes, the server finds the newest copy that has not read the changed text yet and tells it to go on with the new text, into its own folder. It stops as soon as a page and everything TeX will build on (registers, material read but not on a page yet, float queues, marks, where every file is read) match the original run again. Only the pages in between are sent, as a small PDF made with qpdf; the browser puts them in place of the old ones. A one-word change in a 43-page tagged paper shows in about two seconds instead of forty.
+
+The whole compile still runs behind it and is what counts: its pages carry fingerprints, and when they match what a preview showed, nothing is downloaded again. Changes near definitions (`\newcommand`, `\setlength`, `\usepackage` …), to images or packages, or before `\begin{document}` go straight to the whole compile. The document cannot reach the forking code: without shell escape, LuaTeX's startup empties the `ffi` library right after the script has taken what it needs. Snapshots need the bubblewrap sandbox and Linux, and hold memory: the most recent project keeps its own, others are dropped beyond 30% of the machine's memory.
+
 Word import runs pandoc with a custom template and a Lua filter. The document's language is read from its script and from Word's `w:lang` tags, and the LaTeX setup matches it (see [Languages](user-guide.md#languages)). Word export uses the original `.docx` as the style reference when there is one.
 
 ## Signing

@@ -59,6 +59,7 @@
 | 编译沙箱 | bubblewrap：不能联网，TeX Live 与 pandoc 只读，只有本次任务目录可写；限制 CPU、内存、文件大小和时长（默认 240 秒，可配置） | ✅ | 测试（在沙箱里跑全部编译） |
 | 内容缓存 | 源稿没变就直接返回上次结果 | ✅ | 测试 |
 | PDF 预览 | 右半边；适应宽度或缩放；按页懒渲染；重新编译不闪、不跳位置；PDF 里的文字可以选中复制 | ✅ | 实测 |
+| 快速预览（LuaLaTeX） | 编译时每隔约一秒保存一份 TeX 的状态；改动后从改动前最近的一份接着排，排到和原来对上就停，只把变了的几页发给浏览器；完整编译随后跟上，页面一样就不再下载。靠近定义（`\newcommand` 等）、图片或宏包的改动直接完整编译 | ✅ | 测试（与完整编译逐页比对）+ 实测（43 页带标签的论文：改一个词约 2 秒，完整编译约 40 秒） |
 | 模型来源 | 每个人用自己的：自己电脑上的 agent（`npm run agent`，个人令牌，只接自己的任务，用那台电脑上的 Claude Code / Codex / Ollama），或自己的 API key（Anthropic、OpenAI、OpenRouter、兼容 OpenAI 的服务；加密保存，只用于自己的请求，不再显示）；服务器也可以提供已登录的 Claude Code / Codex（无工具、空目录、最小环境）、Ollama、OpenAI 兼容服务；界面标明文字去向 | ✅ | 测试 + 实测（本机 agent 用 Claude Code 完成任务） |
 | 切换模型 | 输入框上方的菜单随时切换模型和思考强度，只影响自己的请求；按具体版本列出（Claude Fable 5.2、Opus 5.5、Sonnet 5.5、Haiku 5.5 等，Codex 读它自己的模型目录），逐个试过账户能不能用；所有者可设为项目默认；服务器默认 Claude Code | ✅ | 测试 + 实测 |
 | 桌面应用 | Tauri 做的原生应用（apps/desktop），Windows、macOS、Linux；自带 agent（Node 打包成一个程序），在后台用这台电脑的 Claude Code / Codex / Ollama：模型菜单点“用这台电脑上的 agent”即连上；关窗口 agent 不停，托盘里打开、暂停、开机启动、更换服务器、退出；令牌失效时自动停下等重新连接；有新版本时托盘提示；安装包由 GitHub Actions 打包（未签名） | ✅ | macOS 实测（连上、检测到 Claude Code 和 Codex、吊销令牌、退出时 agent 一起停） |
