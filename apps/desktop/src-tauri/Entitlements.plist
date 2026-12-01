@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Tauri signs every program in the Mac app with the hardened runtime, the bundled
+  agent (binaries/inktrace-agent) included, and gives each of them these entitlements.
+  - allow-jit: the agent is Node, and V8 compiles JavaScript to machine code as it
+    runs. Without this, the agent stops at start with "Fatal process out of memory:
+    Failed to reserve virtual memory for CodeRange", and the app says it cannot reach
+    the server.
+  - device.camera: the face check before signing or sealing.
+-->
+<plist version="1.0">
+<dict>
+  <key>com.apple.security.cs.allow-jit</key>
+  <true/>
+  <key>com.apple.security.device.camera</key>
+  <true/>
+</dict>
+</plist>
