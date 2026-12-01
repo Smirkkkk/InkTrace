@@ -258,6 +258,19 @@ export function filesFromZip(bytes: Buffer): ProjectFiles {
   return out
 }
 
+/**
+ * The request's URL, whatever a client sent. Never throws: new URL(req.url, base) reads a
+ * path starting with "//" as a host, and a bad one ("//%2e%2e%2f%2eenv") throws.
+ */
+export function requestUrl(req: { url?: string }): URL {
+  const raw = req.url ?? '/'
+  try {
+    return new URL('http://local' + (raw.startsWith('/') ? raw : '/' + raw))
+  } catch {
+    return new URL('http://local/')
+  }
+}
+
 export function createApp(store: Store, cfg: AppConfig) {
   const log = cfg.log ?? ((msg: string, extra?: Record<string, unknown>) => console.log(JSON.stringify({ t: new Date().toISOString(), msg, ...extra })))
   const rooms = new Rooms({ store, log, snapshotEvery: cfg.snapshotEvery ?? 200 })
@@ -2937,8 +2950,13 @@ export function createApp(store: Store, cfg: AppConfig) {
 
   const gzCache = new Map<string, { mtime: number; data: Buffer }>()
   async function serveStatic(req: http.IncomingMessage, res: http.ServerResponse, root: string) {
-    const url = new URL(req.url ?? '/', 'http://local')
-    let rel = decodeURIComponent(url.pathname)
+    let rel: string
+    try {
+      rel = decodeURIComponent(requestUrl(req).pathname)
+    } catch {
+      res.writeHead(400).end() // a path that is not valid percent-encoding
+      return
+    }
     if (rel.endsWith('/')) rel += 'index.html'
     let file = path.resolve(root, '.' + path.posix.normalize(rel))
     if (!file.startsWith(path.resolve(root))) {
@@ -2977,8 +2995,18 @@ export function createApp(store: Store, cfg: AppConfig) {
     }
   }
 
-  server = http.createServer(async (req, res) => {
-    const url = new URL(req.url ?? '/', 'http://local')
+  // Nothing a request does may stop the server: Node ends the process on an error nobody
+  // catches, and the handler's promise is not awaited by http. (A scanner's
+  // "//%2e%2e%2f%2eenv" once did, through new URL.)
+  server = http.createServer((req, res) => {
+    handle(req, res).catch((err) => {
+      log('request failed', { method: req.method, path: String(req.url ?? '').slice(0, 200), err: String((err as Error)?.stack ?? err) })
+      if (!res.headersSent) res.writeHead(500, { 'content-type': 'text/plain' }).end('internal error')
+      else res.destroy()
+    })
+  })
+  const handle = async (req: http.IncomingMessage, res: http.ServerResponse) => {
+    const url = requestUrl(req)
     const method = req.method ?? 'GET'
     const sendJson = (status: number, body: unknown) => {
       res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
@@ -2991,7 +3019,13 @@ export function createApp(store: Store, cfg: AppConfig) {
       if (!match) continue
       try {
         const params: Record<string, string> = {}
-        keys.forEach((k, i) => (params[k] = decodeURIComponent(match[i + 1])))
+        keys.forEach((k, i) => {
+          try {
+            params[k] = decodeURIComponent(match[i + 1])
+          } catch {
+            throw new HttpError(400, 'bad path') // not valid percent-encoding
+          }
+        })
         let bodyP: Promise<any> | null = null
         const ctx: Ctx = {
           req,
@@ -3034,7 +3068,7 @@ export function createApp(store: Store, cfg: AppConfig) {
     if (url.pathname.startsWith('/v1/')) return sendJson(404, { error: 'not found' })
     if (cfg.webRoot && (method === 'GET' || method === 'HEAD')) return serveStatic(req, res, cfg.webRoot)
     sendJson(404, { error: 'not found' })
-  })
+  }
 
   // ---------------------------------------------------------------- websocket rooms
   const wss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 * 1024 })
@@ -3044,7 +3078,7 @@ export function createApp(store: Store, cfg: AppConfig) {
   }
   server.on('upgrade', async (req, socket, head) => {
     try {
-      const url = new URL(req.url ?? '/', 'http://local')
+      const url = requestUrl(req)
       const m = /^\/v1\/rooms\/([^/]+)$/.exec(url.pathname)
       if (!m || !DOC_ID.test(m[1])) return rejectUpgrade(socket, 404, 'Not Found')
       const docId = m[1]

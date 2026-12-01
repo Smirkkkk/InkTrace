@@ -285,6 +285,10 @@ export class PgStore implements Store {
   pool: pg.Pool
   constructor(url: string) {
     this.pool = new pg.Pool({ connectionString: url, max: 10 })
+    // An idle connection that breaks (Postgres restarting: "terminating connection due to
+    // administrator command") is reported here; unheard, it ends the whole server. The pool
+    // drops that connection and opens a new one when it is next needed.
+    this.pool.on('error', (err) => console.error(JSON.stringify({ t: new Date().toISOString(), msg: 'database connection lost', err: String(err?.message ?? err) })))
   }
   async init() {
     // Schema v1 (M0) used different tables; a dev database from M0 must be reset.
