@@ -73,6 +73,8 @@ export class PdfViewer {
   onZoom?: (label: string) => void
   onLoaded?: () => void
   onMarkClick?: (m: PdfMark) => void
+  /** after a page's marks are drawn (pages are drawn as they come near the view, and again on zoom) */
+  onMarksDrawn?: () => void
   /** press and hold, double-click or ⌘/Ctrl-click on a page: `page` from 1, `x`/`y` in PDF points from the top left */
   onSourceRequest?: (page: number, x: number, y: number) => void
 
@@ -608,6 +610,40 @@ export class PdfViewer {
         })
       }
     })
+    this.onMarksDrawn?.()
+  }
+
+  /**
+   * Where the marks matching `pick` are drawn, in the scrolling area's own coordinates (what
+   * `overlay` puts there scrolls with the pages); null while none is drawn (a page is drawn
+   * when it comes near the view).
+   */
+  markBox(pick: (m: PdfMark) => boolean): { left: number; top: number; right: number; bottom: number } | null {
+    const want = new Set<number>()
+    this.marks.forEach((m, i) => pick(m) && want.add(i))
+    if (!want.size) return null
+    const root = this.root.getBoundingClientRect()
+    const dx = this.root.scrollLeft - root.left
+    const dy = this.root.scrollTop - root.top
+    let box: { left: number; top: number; right: number; bottom: number } | null = null
+    for (const el of this.root.querySelectorAll<HTMLElement>('.pdf-mark')) {
+      if (!want.has(Number(el.dataset.idx))) continue
+      const r = el.getBoundingClientRect()
+      box = box
+        ? { left: Math.min(box.left, r.left + dx), top: Math.min(box.top, r.top + dy), right: Math.max(box.right, r.right + dx), bottom: Math.max(box.bottom, r.bottom + dy) }
+        : { left: r.left + dx, top: r.top + dy, right: r.right + dx, bottom: r.bottom + dy }
+    }
+    return box
+  }
+
+  /** Put `el` in the scrolling area, over the pages (it is positioned by its owner). */
+  overlay(el: HTMLElement) {
+    if (el.parentElement !== this.root) this.root.appendChild(el)
+  }
+
+  /** the scrolling area's width (wider than the view when zoomed in), for keeping an overlay inside it */
+  get areaWidth() {
+    return Math.max(this.root.clientWidth, this.root.scrollWidth)
   }
 
   /**

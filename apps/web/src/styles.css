@@ -484,6 +484,28 @@ details.receipts summary { cursor: pointer; color: var(--mute); font-size: 12.5p
 .pdf-mark:hover { background: color-mix(in srgb, var(--c) 36%, transparent); }
 .pdf-mark.flash { animation: markflash 1.4s ease-out; }
 @keyframes markflash { 0%, 40% { box-shadow: 0 0 0 3px var(--c), 0 0 18px var(--c); } }
+/* review on the PDF: the card under a proposal's mark */
+.pdf-mark.prop.current { background: color-mix(in srgb, var(--c) 48%, transparent); outline: 1.5px solid var(--c); outline-offset: 1px; }
+.pdf-card { position: absolute; z-index: 6; display: grid; gap: 7px; padding: 10px 12px 9px; border-radius: 10px; background: #170d33f7; color: var(--ink); border: 1px solid #fee440; box-shadow: 0 12px 36px rgba(0, 0, 0, .55), 0 0 18px rgba(254, 228, 64, .16); font: 13px/1.5 var(--sans); text-align: start; }
+.pdf-card[hidden] { display: none; }
+.pdf-card.busy { opacity: .7; pointer-events: none; }
+.pdf-card .pc-head { display: flex; align-items: center; gap: 4px; }
+.pdf-card .pc-head b { color: #fee440; font-size: 12.5px; }
+.pdf-card .pc-head button { background: none; border: 0; color: var(--ink-2); cursor: pointer; padding: 1px 7px; border-radius: 6px; font: 15px/1.4 var(--sans); }
+.pdf-card .pc-head button:hover:not(:disabled) { background: var(--side-2); color: var(--cyan); }
+.pdf-card .pc-head button:disabled { opacity: .3; cursor: default; }
+.pdf-card .pc-n { color: var(--mute); font-size: 12px; min-width: 40px; text-align: center; }
+.pdf-card .pc-task { color: var(--mute); font-size: 12px; }
+.pdf-card .pc-why { color: var(--ink-2); font-size: 12.5px; }
+.pdf-card .pc-diff { background: var(--night); border-radius: 8px; padding: 8px 10px; font-size: 14px; line-height: 1.65; overflow-wrap: anywhere; max-height: 220px; overflow: auto; }
+.pdf-card .pc-diff del { color: #ff6b93; text-decoration: line-through; text-decoration-thickness: 1.5px; }
+.pdf-card .pc-diff ins { color: var(--mint); text-decoration: underline; text-underline-offset: 3px; }
+.pdf-card .pc-diff del + ins { margin-inline-start: 3px; }
+.pdf-card .pc-ctx { color: var(--mute); }
+.pdf-card .pc-acts { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.pdf-card textarea { width: 100%; min-height: 64px; resize: vertical; }
+.pdf-card .pc-foot { display: flex; align-items: center; gap: 8px; color: var(--mute); font-size: 11.5px; }
+.pdf-card .pc-foot .link { font-size: 12px; }
 .pdf-tip { position: fixed; z-index: 300; pointer-events: none; max-width: 320px; padding: 7px 10px; border-radius: 8px; background: #0a0518f2; color: #fff; font-size: 12.5px; line-height: 1.5; border: 1px solid var(--c, var(--cyan)); box-shadow: 0 0 16px color-mix(in srgb, var(--c, #05d9e8) 45%, transparent); display: grid; gap: 2px; }
 .pdf-tip b { font-weight: 700; }
 .pdf-tip span { color: var(--mute); }

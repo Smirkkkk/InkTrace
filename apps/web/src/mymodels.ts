@@ -61,7 +61,8 @@ function desktopSection(a: DesktopAgent, models: string[]) {
     </section>`
 }
 
-export function myModelsDialog(onChange?: () => void) {
+/** `focus` 'keys': opened from "add your own API key", so it starts at that form. */
+export function myModelsDialog(onChange?: () => void, focus: 'keys' | null = null) {
   const { root, close } = modal(tr('我的连接'), `<div class="mine"><p class="muted">${tr('加载中…')}</p></div>`)
   const box = root.querySelector<HTMLElement>('.mine')!
   let token: string | null = null
@@ -118,7 +119,7 @@ cd InkTrace &amp;&amp; npm install</pre></li>
              </form>${gh.web ? '</details>' : ''}`}
       </section>
 
-      <section class="mine-sec">
+      <section class="mine-sec" id="mine-keys">
         <h4>${icon('key')}${tr('我的 API key')}</h4>
         <ul class="mine-keys">${keys
           .map((k) => `<li><b>${esc(k.name)}</b>${k.label ? ` · ${esc(k.label)}` : ''} <span class="muted small">····${esc(k.last4)} · ${tr('{0} 个模型', k.models.length)}${k.vendor ? ` · ${esc(tr('文字发给 {0}', k.vendor))}` : ''}</span><button class="btn sm ghost" data-del="${esc(k.id)}" title="${tr('删除')}">${icon('trash')}</button></li>`)
@@ -161,6 +162,11 @@ cd InkTrace &amp;&amp; npm install</pre></li>
     const paintUrl = () => ((box.querySelector<HTMLElement>('[data-for=compatible]')!.hidden = sel.value !== 'compatible'))
     sel.onchange = paintUrl
     paintUrl()
+    if (focus === 'keys') {
+      focus = null
+      box.querySelector('#mine-keys')?.scrollIntoView({ block: 'start' })
+      form.querySelector<HTMLInputElement>('input[name=key]')?.focus({ preventScroll: true })
+    }
     form.onsubmit = async (e) => {
       e.preventDefault()
       const f = new FormData(form)

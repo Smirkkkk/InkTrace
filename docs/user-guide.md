@@ -98,6 +98,7 @@ The chip above the input shows the model and where the text goes (**text goes to
   - **✕ Reject** drops it.
   - **✎ Reject with comment**: write what is wrong. The agent proposes that piece again, following your comment, and the new proposal appears in the same place.
   - A whole edit or task can be accepted or rejected at once. In the panel, `J`/`K` move between pieces, `A` accepts, `R` rejects, `C` comments.
+  - **On the PDF**: click a yellow mark. A card opens under it with the change in plain words (old text struck out, new text after it) and the same choices; after each one it moves to the next piece, so you can review the paper by reading it. `J`/`K`, `A`, `R`, `C` work there too, `Esc` closes it.
   - If someone changes the original text before you decide, the piece is marked **the original text has changed** and can't be accepted; reject it, with a comment if you want the agent to try again.
   - **Proposals** in the PDF bar (LuaLaTeX projects) shows the PDF as it would look with every pending piece accepted, typeset in a second or so; nothing is written. Turn it off to see the document as it is. It ends by itself once every piece is decided.
 - **Edit directly**. The agent writes each edit into the source as it goes.

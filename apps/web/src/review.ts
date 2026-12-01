@@ -358,6 +358,11 @@ export function createReview(d: ReviewDeps) {
     },
     render,
     placed: placeAll,
+    /** pending proposals in review order (task, edit, position in the text) */
+    order: flat,
+    /** accept, or reject (with a comment the agent proposes it again); done once the list is fresh */
+    decide: (id: string, action: 'accept' | 'reject', comment?: string) => (action === 'accept' ? accept(id) : reject(id, comment)),
+    decideMany: many,
     pendingCount: () => pending().length,
     /** marks for the editor, in one file */
     marksFor(fileId: string): ProposalMark[] {

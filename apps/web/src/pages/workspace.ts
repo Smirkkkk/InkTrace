@@ -34,6 +34,7 @@ import {
 import { api, auth, uploadFile, withToken, wsBase, ApiError } from '../api'
 import { createEditor, type AuthorMark } from '../editor'
 import { createReview, type ProposalView } from '../review'
+import { createPdfReview } from '../pdfreview'
 import { myModelsDialog } from '../mymodels'
 import { connectThisComputer, desktop, untilOnline } from '../desktop'
 import { githubDialog } from '../github'
@@ -994,7 +995,10 @@ export async function renderWorkspace(mount: HTMLElement, projectId: string, doc
     return marks
   }
   const PROPOSAL_COLOR = '#fee440'
+  /** the proposals marked on the PDF now: the review card steps through these */
+  let propMarked = new Set<string>()
   const proposalMarks = (): PdfMark[] => {
+    propMarked = new Set()
     if (proposalView) return []
     const placed = review.placed().filter((x) => !x.stale && x.start !== null)
     if (!placed.length) return []
@@ -1002,15 +1006,33 @@ export async function renderWorkspace(mount: HTMLElement, projectId: string, doc
     const proj = projectDocument(ydoc)
     const ptext = pdfText(pdf.pageTexts)
     for (const x of placed) {
-      // an insertion has no original text: mark the character before it
-      const a = x.end! > x.start! ? x.start! : Math.max(0, x.start! - 1)
-      const b = x.end! > x.start! ? x.end! : x.start!
+      let a = x.start!
+      let b = x.end!
+      // an insertion, or a change of spacing alone, has no letters of its own on the PDF (and a
+      // space no box): mark the word before it, or after it at the start of the text
+      const src = fileById(ydoc, x.p.file_id)?.text?.toString() ?? ''
+      if (!src.slice(a, b).trim()) {
+        let e = a
+        while (e > 0 && /\s/.test(src[e - 1])) e--
+        let s = e
+        while (s > 0 && !/\s/.test(src[s - 1])) s--
+        if (e > s) [a, b] = [s, e]
+        else {
+          s = b
+          while (s < src.length && /\s/.test(src[s])) s++
+          e = s
+          while (e < src.length && !/\s/.test(src[e])) e++
+          ;[a, b] = [s, e]
+        }
+      }
       const pr = projectRange(proj, x.p.file_id, a, Math.max(b, a + 1))
       if (!pr) continue
       const hit = locate(proj.text, ptext.text, pr[0], pr[1])
       if (!hit) continue
-      const title = `<b style="color:${PROPOSAL_COLOR}">${tr('agent 提议 · 待审')}</b><span>${x.p.before ? `<del>${esc(x.p.before)}</del> ` : ''}→ ${x.p.after ? `<ins>${esc(x.p.after)}</ins>` : tr('（删除）')}</span><span>${tr('点击去审阅')}</span>`
-      for (const sg of segments(ptext, hit[0], hit[1])) marks.push({ ...sg, color: PROPOSAL_COLOR, cls: 'prop', title, data: { kind: 'proposal', id: x.p.id } })
+      const title = `<b style="color:${PROPOSAL_COLOR}">${tr('agent 提议 · 待审')}</b><span>${x.p.before ? `<del>${esc(x.p.before)}</del> ` : ''}→ ${x.p.after ? `<ins>${esc(x.p.after)}</ins>` : tr('（删除）')}</span><span>${tr('点击在这里审阅')}</span>`
+      const cls = x.p.id === pdfCard.current ? 'prop current' : 'prop'
+      for (const sg of segments(ptext, hit[0], hit[1])) marks.push({ ...sg, color: PROPOSAL_COLOR, cls, title, data: { kind: 'proposal', id: x.p.id } })
+      propMarked.add(x.p.id)
     }
     return marks
   }
@@ -1049,12 +1071,49 @@ export async function renderWorkspace(mount: HTMLElement, projectId: string, doc
     openFile(f.id, at, at + lines[ln - 1].length)
     return true
   }
+  // review on the PDF: a card at each proposal's mark
+  const pdfCard = createPdfReview({
+    pdf,
+    canEdit,
+    order: () => review.order(),
+    marked: () => propMarked,
+    around: (x) => {
+      const t = fileById(ydoc, x.p.file_id)?.text?.toString() ?? ''
+      if (x.start === null) return { before: '', after: '' }
+      const a = Math.max(0, x.start - 60)
+      const b = Math.min(t.length, (x.end ?? x.start) + 60)
+      // whole words of the same paragraph: whole lines outward, up to a blank line or a line of
+      // commands (\section{…})
+      const stop = (l: string) => !l.trim() || /^\s*\\[a-zA-Z]/.test(l)
+      const pre = t.slice(a, x.start).replace(a > 0 ? /^\S*\s/ : /^/, '').split('\n')
+      const post = t.slice(x.end ?? x.start, b).replace(b < t.length ? /\s\S*$/ : /$/, '').split('\n')
+      const before = [pre.pop()!]
+      while (pre.length && !stop(pre[pre.length - 1])) before.unshift(pre.pop()!)
+      const after = [post.shift()!]
+      while (post.length && !stop(post[0])) after.push(post.shift()!)
+      return { before: before.join('\n'), after: after.join('\n') }
+    },
+    task: (id) => {
+      const t = tasks.find((x) => x.id === id)
+      return { title: t ? taskTitle(t) : tr('任务'), owner: nameOf(t?.created_by ?? null), model: modelLabel(t?.params) }
+    },
+    decide: (id, action, comment) => review.decide(id, action, comment),
+    decideMany: (ids, action) => review.decideMany(ids, action),
+    inPanel: (id) => {
+      showTab('review')
+      review.focus(id)
+    },
+    changed: () => schedulePdfMarks(0),
+  })
+  pdf.onMarksDrawn = () => pdfCard.update()
+  // a click elsewhere on the PDF puts the card away
+  $('#pdf').addEventListener('click', (e) => {
+    if (pdfCard.current && !(e.target as HTMLElement).closest('.pdf-card, .pdf-mark')) pdfCard.close()
+  })
   pdf.onMarkClick = (m) => {
     const d = m.data as { kind: string; fileId: string; start: number; end: number; id?: string }
-    if (d?.kind === 'proposal') {
-      showTab('review')
-      review.focus(d.id!)
-    } else if (d?.kind === 'author') openFile(d.fileId, d.start, d.end)
+    if (d?.kind === 'proposal') pdfCard.open(d.id!)
+    else if (d?.kind === 'author') openFile(d.fileId, d.start, d.end)
     else onSpotClick(m)
   }
   const onSpotClick = (m: PdfMark) => {
@@ -2187,8 +2246,8 @@ export async function renderWorkspace(mount: HTMLElement, projectId: string, doc
       return list.length || extra ? `<div class="m-group">${title}</div>${list.map(sourceHtml).join('')}${extra}` : ''
     }
     const groups =
-      group('local', `${icon('laptop')}${tr('我的电脑')}${loc?.online && loc.host ? ` · ${esc(loc.host)}` : ''}`, loc?.online ? '' : `<button type="button" data-model-act="mine">${icon('laptop')}<span><span class="m-t">${desktop ? tr('用这台电脑上的 agent') : loc ? tr('你电脑上的 agent 没有连上') : tr('在你的电脑上运行 agent')}</span><span class="m-d">${tr('用你电脑上的 Claude Code、Codex 或 Ollama')}</span></span></button>`) +
-      group('key', `${icon('key')}${tr('我的 key')}`, (agentInfo.mine?.keys ?? []).length ? '' : `<button type="button" data-model-act="mine">${icon('plus')}<span><span class="m-t">${tr('添加自己的 API key')}</span><span class="m-d">Anthropic · OpenAI · OpenRouter · …</span></span></button>`) +
+      group('local', `${icon('laptop')}${tr('我的电脑')}${loc?.online && loc.host ? ` · ${esc(loc.host)}` : ''}`, loc?.online ? '' : `<button type="button" data-model-act="local">${icon('laptop')}<span><span class="m-t">${desktop ? tr('用这台电脑上的 agent') : loc ? tr('你电脑上的 agent 没有连上') : tr('在你的电脑上运行 agent')}</span><span class="m-d">${tr('用你电脑上的 Claude Code、Codex 或 Ollama')}</span></span></button>`) +
+      group('key', `${icon('key')}${tr('我的 key')}`, (agentInfo.mine?.keys ?? []).length ? '' : `<button type="button" data-model-act="keys">${icon('plus')}<span><span class="m-t">${tr('添加自己的 API key')}</span><span class="m-d">Anthropic · OpenAI · OpenRouter · …</span></span></button>`) +
       group('server', `${icon('spark')}${tr('服务器提供')}`)
     const efforts = cur ? effortsFor(cur.source, cur.model) : []
     const effortRow =
@@ -2226,10 +2285,10 @@ export async function renderWorkspace(mount: HTMLElement, projectId: string, doc
       else localStorage.removeItem(EFFORT)
       paintModel()
       renderModelMenu()
-    } else if (act === 'mine') {
+    } else if (act === 'local' || act === 'mine' || act === 'keys') {
       $('#model-menu').hidden = true
       // in the desktop app, one click: a token for its agent, which starts here
-      if (desktop) {
+      if (act === 'local' && desktop) {
         const st = await desktop.status().catch(() => null)
         if (st && (!st.has_token || st.code === 'token_refused')) {
           toast(tr('正在连接这台电脑上的 agent…'))
@@ -2243,7 +2302,7 @@ export async function renderWorkspace(mount: HTMLElement, projectId: string, doc
           return void (await loadAgent(true))
         }
       }
-      myModelsDialog(() => loadAgent())
+      myModelsDialog(() => loadAgent(), act === 'keys' ? 'keys' : null)
     } else if (act === 'rescan') {
       const b = t.closest<HTMLButtonElement>('[data-model-act]')!
       b.disabled = true
