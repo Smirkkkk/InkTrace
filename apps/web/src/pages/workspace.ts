@@ -376,6 +376,11 @@ export async function renderWorkspace(mount: HTMLElement, projectId: string, doc
   const pdf = new PdfViewer($('#pdf'), $('.pdf-head'))
 
   // ------------------------------------------------------------ review (the agent's proposals)
+  // the proposal chosen in the review panel or the editor: the PDF goes to its mark (once the
+  // marks are drawn again) and draws it stronger
+  let pdfFocus: string | null = null
+  let revealAfterMarks: string | null = null
+  const isProposal = (m: PdfMark, id: string | null) => (m.data as { kind?: string; id?: string } | undefined)?.kind === 'proposal' && (m.data as { id: string }).id === id
   const review = createReview({
     root: $('#review'),
     ydoc,
@@ -389,6 +394,11 @@ export async function renderWorkspace(mount: HTMLElement, projectId: string, doc
     refresh: async () => {
       agentJson = ''
       await pollAgent()
+    },
+    reveal: (id) => {
+      pdfFocus = id
+      revealAfterMarks = id
+      if (pdfCard.current && pdfCard.current !== id) pdfCard.close()
     },
     changed: () => {
       scheduleProposals(0)
@@ -1030,7 +1040,7 @@ export async function renderWorkspace(mount: HTMLElement, projectId: string, doc
       const hit = locate(proj.text, ptext.text, pr[0], pr[1])
       if (!hit) continue
       const title = `<b style="color:${PROPOSAL_COLOR}">${tr('agent 提议 · 待审')}</b><span>${x.p.before ? `<del>${esc(x.p.before)}</del> ` : ''}→ ${x.p.after ? `<ins>${esc(x.p.after)}</ins>` : tr('（删除）')}</span><span>${tr('点击在这里审阅')}</span>`
-      const cls = x.p.id === pdfCard.current ? 'prop current' : 'prop'
+      const cls = x.p.id === (pdfCard.current ?? pdfFocus) ? 'prop current' : 'prop'
       for (const sg of segments(ptext, hit[0], hit[1])) marks.push({ ...sg, color: PROPOSAL_COLOR, cls, title, data: { kind: 'proposal', id: x.p.id } })
       propMarked.add(x.p.id)
     }
@@ -1039,6 +1049,11 @@ export async function renderWorkspace(mount: HTMLElement, projectId: string, doc
   const refreshPdfMarks = async () => {
     if (!pdf.pageTexts.length) return
     pdf.setMarks([...(await authorMarks()), ...proposalMarks(), ...spotMarks()])
+    if (revealAfterMarks) {
+      const id = revealAfterMarks
+      revealAfterMarks = null
+      pdf.reveal((m) => isProposal(m, id))
+    }
   }
   const schedulePdfMarks = (ms = 500) => {
     clearTimeout(pdfMarksTimer)

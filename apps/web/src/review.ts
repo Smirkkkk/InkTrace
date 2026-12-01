@@ -50,6 +50,8 @@ export interface ReviewDeps {
   refresh(): Promise<void>
   /** after a change of what is shown: redraw marks in the editor and on the PDF */
   changed(): void
+  /** a proposal was chosen (in the panel, with J/K, in the editor): show it on the PDF too */
+  reveal(id: string): void
   onCount(n: number): void
 }
 
@@ -287,6 +289,7 @@ export function createReview(d: ReviewDeps) {
     el?.scrollIntoView({ block: 'nearest' })
     const x = placeAll().find((y) => y.p.id === id)
     if (open && x && x.start !== null) d.openAt(x.p.file_id, x.start, x.end ?? x.start)
+    d.reveal(id)
     d.changed()
   }
 
