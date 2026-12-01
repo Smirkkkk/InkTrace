@@ -74,7 +74,7 @@ A figure is a folder `figures/<name>/` with two files: `data.json`, the data and
 
 ## Working with the agent
 
-The agent lives in the chat under the editor. The whole project shares one conversation, so everyone sees what was asked and by whom.
+The agent lives in the chat under the editor. The whole project shares one conversation, so everyone sees what was asked and by whom. Shift + Enter sends, Enter starts a new line. The microphone button types what you say (Chrome, Edge and Safari; the browser sends the sound to its own speech service, Chrome to Google; not in the desktop app yet).
 
 Tell it what you want in your own words, in any interface language:
 

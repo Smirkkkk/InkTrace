@@ -46,6 +46,7 @@ import { ROLE_LABEL } from './projects'
 import { shareDialog, type Role } from '../share'
 import { AGENT_COLOR, REVERT_COLOR, ago, esc, icon, initials, modal, toast, toggleMenu, userColor } from '../ui'
 import { tr } from '../i18n'
+import { dictate, voiceStopTitle, voiceSupported, voiceTitle, type Dictation } from '../voice'
 
 interface Doc {
   id: string
@@ -300,6 +301,7 @@ export async function renderWorkspace(mount: HTMLElement, projectId: string, doc
               </div>
               <div class="chat-box">
                 <textarea id="chat-text" rows="1" maxlength="20000" placeholder="${tr('告诉 agent 要改什么，例如：把“方法”替换为“分析框架”（Shift + Enter 发送，Enter 换行）')}"></textarea>
+                ${voiceSupported ? `<button class="btn ghost" type="button" id="chat-mic" aria-pressed="false" title="${voiceTitle()}">${icon('mic')}</button>` : ''}
                 <button class="btn primary" type="submit" title="${tr('发送')}">${icon('send')}</button>
               </div>
             </form>
@@ -1963,10 +1965,13 @@ export async function renderWorkspace(mount: HTMLElement, projectId: string, doc
   every(1000, pollAgent)
   pollAgent().then(() => (chatLog.scrollTop = chatLog.scrollHeight))
 
+  // voice input into the chat box, while it listens
+  let voice: Dictation | null = null
   // `command`: what the chat buttons mean, so they work whatever the interface language
   const send = async (text: string, command?: string, extra: Record<string, unknown> = {}) => {
     text = text.trim()
     if (!text) return
+    voice?.abort() // what it would still hear would land in the emptied box
     const ta = $<HTMLTextAreaElement>('#chat-text')
     ta.value = ''
     sizeInput()
@@ -1998,8 +2003,38 @@ export async function renderWorkspace(mount: HTMLElement, projectId: string, doc
     if (e.key === 'Enter' && e.shiftKey && !e.isComposing) {
       e.preventDefault()
       send($<HTMLTextAreaElement>('#chat-text').value)
+    } else if (e.key === 'Escape' && voice) {
+      e.preventDefault()
+      voice.stop()
     }
   })
+  const mic = app.querySelector<HTMLButtonElement>('#chat-mic')
+  const paintMic = () => {
+    if (!mic) return
+    mic.setAttribute('aria-pressed', String(!!voice))
+    mic.classList.toggle('listening', !!voice)
+    mic.title = voice ? voiceStopTitle() : voiceTitle()
+  }
+  if (mic)
+    mic.onclick = () => {
+      if (voice) return voice.stop()
+      const ta = $<HTMLTextAreaElement>('#chat-text')
+      ta.focus()
+      try {
+        voice = dictate(ta, {
+          change: sizeInput,
+          end: (error) => {
+            voice = null
+            paintMic()
+            if (error) toast(error, 'err')
+          },
+        })
+      } catch (err) {
+        toast(String(err), 'err')
+      }
+      paintMic()
+    }
+  left.addEventListener('abort', () => voice?.abort())
   app.querySelectorAll<HTMLButtonElement>('[data-say]').forEach((b) => (b.onclick = () => send(b.dataset.say!, b.dataset.cmd)))
 
   const paintMode = () => app.querySelectorAll<HTMLButtonElement>('#agent-mode [data-mode]').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.mode === agentMode)))

@@ -381,8 +381,10 @@ details.receipts summary { cursor: pointer; color: var(--mute); font-size: 12.5p
 .chat-chips button:hover { border-color: var(--cyan); color: var(--cyan); }
 .chat-box { display: flex; gap: 8px; align-items: flex-end; background: var(--night); border: 1px solid var(--line-2); border-radius: 10px; padding: 6px 6px 6px 10px; }
 .chat-box:focus-within { border-color: var(--cyan); box-shadow: var(--glow-cyan); }
-.chat-box textarea { flex: 1; resize: none; border: 0; outline: none; background: transparent; color: var(--ink); font: 13.5px/1.6 var(--sans); min-height: 22px; max-height: 140px; padding: 3px 0; }
+.chat-box textarea { flex: 1; resize: none; border: 0; outline: none; background: transparent; color: var(--ink); font: 13.5px/1.6 var(--sans); min-height: 22px; max-height: 320px; padding: 3px 0; }
 .chat-box textarea::placeholder { color: #6e609c; }
+.chat-box .btn.listening { color: var(--pink); background: var(--accent-soft); box-shadow: 0 0 0 0 rgba(255, 42, 109, .7); animation: pulse 1.4s infinite; }
+@media (prefers-reduced-motion: reduce) { .chat-box .btn.listening { animation: none; } }
 .chat-box .btn { height: 32px; width: 36px; padding: 0; justify-content: center; flex: none; }
 .ed .cm-editor { height: 100%; }
 .ed .cm-editor.cm-focused { outline: none; }
