@@ -99,6 +99,7 @@ chmodSync(out, 0o755)
 if (mac) execFileSync('codesign', ['--remove-signature', out])
 const postject = path.join(root, 'node_modules/.bin', windows && process.platform === 'win32' ? 'postject.cmd' : 'postject')
 execFileSync(postject, [out, 'NODE_SEA_BLOB', blob, '--sentinel-fuse', 'NODE_SEA_FUSE_fce680ab2cc467b6e072b8b5df1996b2', ...(mac ? ['--macho-segment-name', 'NODE_SEA'] : [])], { stdio: 'inherit', shell: process.platform === 'win32' })
-// macOS runs only signed code on Apple silicon: an ad-hoc signature is enough here (the app is signed as a whole later, if at all)
+// macOS runs only signed code on Apple silicon: an ad-hoc signature here; Tauri then signs the whole app
+// (bundle.macOS.signingIdentity "-"), without which a downloaded copy counts as damaged
 if (mac) execFileSync('codesign', ['--sign', '-', '--force', out])
 say(`built ${path.relative(root, out)} (${(readFileSync(out).length / 1048576).toFixed(0)} MB)`)
