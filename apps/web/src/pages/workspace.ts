@@ -299,7 +299,7 @@ export async function renderWorkspace(mount: HTMLElement, projectId: string, doc
                 <span class="sel-chip" id="sel-chip" hidden></span>
               </div>
               <div class="chat-box">
-                <textarea id="chat-text" rows="1" maxlength="2000" placeholder="${tr('告诉 agent 要改什么，例如：把“方法”替换为“分析框架”（Enter 发送，Shift + Enter 换行）')}"></textarea>
+                <textarea id="chat-text" rows="1" maxlength="20000" placeholder="${tr('告诉 agent 要改什么，例如：把“方法”替换为“分析框架”（Enter 发送，Shift + Enter 换行）')}"></textarea>
                 <button class="btn primary" type="submit" title="${tr('发送')}">${icon('send')}</button>
               </div>
             </form>
@@ -311,6 +311,7 @@ export async function renderWorkspace(mount: HTMLElement, projectId: string, doc
             <span class="chip" id="c-status">${tr('尚未编译')}</span>
             <span class="muted small num" id="c-meta"></span>
             <span class="grow"></span>
+            <button class="btn ghost sm" id="pdf-prop" aria-pressed="false" hidden title="${tr('PDF 显示接受这些提议之后的样子，不改文件')}">${icon('eye')}<span>${tr('提议效果')}</span></button>
             <button class="btn ghost sm" id="pdf-src" aria-pressed="true" title="${tr('在 PDF 上按作者标色，悬停查看是谁写的')}">${icon('source')}<span>${tr('来源')}</span></button>
             <button class="btn ghost sm" id="issues-btn" aria-pressed="false">${icon('alert')}<span>${tr('日志')}</span><span class="count" id="issues-count" hidden></span></button>
             <button class="btn ghost sm" data-zoom="out" title="${tr('缩小')}">−</button>
@@ -389,11 +390,13 @@ export async function renderWorkspace(mount: HTMLElement, projectId: string, doc
     changed: () => {
       scheduleProposals(0)
       schedulePdfMarks(0)
+      if (proposalView) scheduleProposalView()
     },
     onCount: (n) => {
       const c = $('#review-count')
       c.hidden = !n
       if (c.textContent !== String(n)) c.textContent = String(n)
+      paintPropBtn()
     },
   })
   let proposalsTimer = 0
@@ -990,6 +993,7 @@ export async function renderWorkspace(mount: HTMLElement, projectId: string, doc
   }
   const PROPOSAL_COLOR = '#fee440'
   const proposalMarks = (): PdfMark[] => {
+    if (proposalView) return []
     const placed = review.placed().filter((x) => !x.stale && x.start !== null)
     if (!placed.length) return []
     const marks: PdfMark[] = []
@@ -1334,7 +1338,7 @@ export async function renderWorkspace(mount: HTMLElement, projectId: string, doc
       // the changed pages first when the server can (LuaTeX: about a second), then the full compile
       const r = await requestCompile(true)
       if (r.preview) {
-        previews = await showPreview(r.preview).catch(() => false)
+        previews = await showPreview(r.preview).catch((err) => (console.error('preview failed', err), false))
         void finish(mine)
       } else if (r.compile) showCompile(r.compile)
     } catch (err) {
@@ -1375,6 +1379,91 @@ export async function renderWorkspace(mount: HTMLElement, projectId: string, doc
     }
     return r
   }
+  // ------------------------------------------------------------ proposals on the PDF
+  // The PDF as if the pending proposals were accepted (typeset from snapshots, nothing written);
+  // off: the document as it is. Normal previews and compiles step it aside and bring it back.
+  let proposalView = false
+  let propRound = 0
+  let propTimer = 0
+  // the viewer remembers what the document showed before the proposals went on (pdf.save)
+  let docSaved = false
+  const paintPropBtn = () => {
+    const b = app.querySelector<HTMLButtonElement>('#pdf-prop')
+    if (!b) return
+    b.setAttribute('aria-pressed', String(proposalView))
+    b.hidden = !proposalView && !review.pendingCount()
+  }
+  const WHY: Record<string, string> = {
+    nothing: tr('没有可以套用的提议'),
+    off: tr('这台服务器没有开快速预览，没法在 PDF 里看提议的效果'),
+    engine: tr('只有 LuaLaTeX 项目能在 PDF 里看提议的效果'),
+    'no snapshots': tr('先完整编译一次，之后就能在 PDF 里看提议的效果'),
+    definition: tr('有提议靠近定义（\\newcommand 等），接受后完整编译才能看到效果'),
+    preamble: tr('有提议在 \\begin{document} 之前，接受后完整编译才能看到效果'),
+  }
+  const scheduleProposalView = (ms = 700) => {
+    clearTimeout(propTimer)
+    propTimer = window.setTimeout(() => {
+      // every proposal decided: the view ends by itself
+      if (!review.pendingCount()) return void (proposalView && setProposalView(false))
+      void showProposalView()
+    }, ms)
+  }
+  const showProposalView = async () => {
+    const mine = ++propRound
+    status('', `<span class="spin"></span>${tr('正在排版提议…')}`)
+    const r = await api<{ preview: PreviewView | null; why?: string; applied: number; stale: number }>(`/v1/docs/${docId}/proposals/preview`, {}).catch((err) => {
+      toast(err instanceof ApiError ? err.message : String(err), 'err')
+      return null
+    })
+    if (mine !== propRound || !proposalView || disposed) return
+    if (!r?.preview) {
+      if (r) toast(WHY[r.why ?? ''] ?? tr('这次没法在 PDF 里预览提议的效果'))
+      proposalView = false
+      paintPropBtn()
+      showCompile(lastCompile)
+      return
+    }
+    const p = r.preview
+    if (shownBase !== p.base) {
+      lastPdf = p.base_pdf_url
+      await pdf.load(withToken(p.base_pdf_url))
+      shownBase = p.base
+      docSaved = false
+    }
+    if (mine !== propRound || !proposalView) return
+    if (!docSaved) {
+      pdf.save()
+      docSaved = true
+    }
+    await pdf.patch(p.pdf_url ? withToken(p.pdf_url) : null, p.pages, p.total)
+    if (mine !== propRound || !proposalView) return
+    status('', `${icon('eye')}${tr('显示提议效果')}`)
+    $('#c-meta').textContent = tr('{0} 处提议', r.applied) + (r.stale ? ' · ' + tr('{0} 处原文已改，没算进去', r.stale) : '')
+    schedulePdfMarks(0)
+  }
+  /** Back to the document as it showed (before a normal preview or compile, or when turned off). */
+  const stepAside = () => {
+    if (!proposalView) return false
+    propRound++
+    clearTimeout(propTimer)
+    if (docSaved) pdf.restore()
+    docSaved = false
+    return true
+  }
+  const setProposalView = (on: boolean) => {
+    if (on === proposalView) return
+    if (!on) stepAside()
+    proposalView = on
+    paintPropBtn()
+    if (on) void showProposalView()
+    else {
+      showCompile(lastCompile)
+      schedulePdfMarks(0)
+    }
+  }
+  $('#pdf-prop').onclick = () => setProposalView(!proposalView)
+
   /** The full compile behind a preview; a newer change makes this one moot. */
   const finish = async (mine: number) => {
     try {
@@ -1385,6 +1474,14 @@ export async function renderWorkspace(mount: HTMLElement, projectId: string, doc
     }
   }
   const showPreview = async (p: PreviewView) => {
+    const back = stepAside()
+    try {
+      return await showDocPreview(p)
+    } finally {
+      if (back) scheduleProposalView(300)
+    }
+  }
+  const showDocPreview = async (p: PreviewView) => {
     // the pages go on top of the PDF of compile `base`: the viewer must hold that one
     if (shownBase !== p.base) {
       lastPdf = p.base_pdf_url
@@ -1401,6 +1498,8 @@ export async function renderWorkspace(mount: HTMLElement, projectId: string, doc
   const showCompile = (c: CompileView | null) => {
     lastCompile = c
     if (!c) return
+    // the proposal view steps aside while the document's own PDF changes, and comes back after
+    const back = proposalView && stepAside()
     if (c.ok) status('ok', `${icon('check')}${tr('已编译')}`)
     else if (c.pdf_url) status('warn', `${icon('alert')}${tr('{0} 个错误', c.errors)}`)
     else status('red', `${icon('alert')}${tr('编译失败')}`)
@@ -1419,18 +1518,26 @@ export async function renderWorkspace(mount: HTMLElement, projectId: string, doc
       if (same) {
         pdf.rebase()
         shownBase = c.hash
+        if (back) scheduleProposalView(300)
       } else {
         shownBase = ''
         pdf
           .load(withToken(c.pdf_url))
-          .then(() => (shownBase = c.hash))
+          .then(() => {
+            shownBase = c.hash
+            if (back) scheduleProposalView(0)
+          })
           .catch((err) => {
             console.error('PDF preview failed', err)
             toast(tr('PDF 预览失败：') + String(err?.message ?? err), 'err')
           })
       }
       shownPages = c.pages ?? null
-    } else if (!c.pdf_url && !lastPdf) pdf.clear(tr('没有生成 PDF，请查看日志里的错误'))
+    } else {
+      if (!c.pdf_url && !lastPdf) pdf.clear(tr('没有生成 PDF，请查看日志里的错误'))
+      // the same PDF as before: the proposal view comes straight back
+      if (back) scheduleProposalView(300)
+    }
     applyDiagnostics()
   }
   // Warnings fold into one group per package (tagpdf, acmart …) and repeats that differ only in
@@ -1880,7 +1987,7 @@ export async function renderWorkspace(mount: HTMLElement, projectId: string, doc
   const sizeInput = () => {
     const ta = $<HTMLTextAreaElement>('#chat-text')
     ta.style.height = 'auto'
-    ta.style.height = Math.min(140, ta.scrollHeight) + 'px'
+    ta.style.height = Math.min(320, ta.scrollHeight) + 'px'
   }
   $('#chat-form').addEventListener('submit', (e) => {
     e.preventDefault()
@@ -2012,7 +2119,7 @@ export async function renderWorkspace(mount: HTMLElement, projectId: string, doc
       ? `${icon(c.source.group === 'local' ? 'laptop' : c.source.group === 'key' ? 'key' : 'spark')}<span>${esc(c.source.name)}${c.model ? ' · ' + esc(titleOf(c.source, c.model)) : ''}${myEffort() ? ' · ' + esc(myEffort()) : ''}</span><span class="where ${c.source.vendor ? 'out' : 'here'}">${esc(where(c.source))}</span>${icon('chevron')}`
       : `${icon('key')}<span>${tr('没有模型 · 添加自己的 key')}</span>${icon('chevron')}`
     const ta = app.querySelector<HTMLTextAreaElement>('#chat-text')
-    if (ta && c) ta.placeholder = tr('告诉 agent 要改什么，例如：把摘要压缩到 150 词（Enter 发送，Shift + Enter 换行）')
+    if (ta && c) ta.placeholder = tr('告诉 agent 要改什么，例如：把“方法”替换为“分析框架”（Enter 发送，Shift + Enter 换行）')
   }
   const renderModelMenu = () => {
     const menu = app.querySelector<HTMLElement>('#model-menu')

@@ -2522,7 +2522,8 @@ export function createApp(store: Store, cfg: AppConfig) {
     const { doc, room } = await readyRoom(ctx.params.docId)
     const body = (await ctx.body()) ?? {}
     const text = String(body.text ?? '').trim()
-    if (!text || text.length > 2000) throw new HttpError(400, L('消息需要 1 到 2000 个字符'))
+    // long instructions are fine (reviewers' comments pasted in): up to 20,000 characters
+    if (!text || text.length > 20_000) throw new HttpError(400, L('消息需要 1 到 {0} 个字符', '20000'))
     const mode: 'review' | 'direct' = body.mode === 'direct' ? 'direct' : 'review'
     const mine = await store.addChat({ id: rid('m'), doc_id: doc.id, role: 'user', user_id: u.uid, text, task_id: null })
     const say = (reply: LocalMsg, task_id: string | null = null) => store.addChat({ id: rid('m'), doc_id: doc.id, role: 'agent', user_id: null, text: String(reply), i18n: reply.toJSON(), task_id })
@@ -2634,6 +2635,51 @@ export function createApp(store: Store, cfg: AppConfig) {
   })
 
   // ---- review
+  /**
+   * The PDF as if the pending proposals (all, or `ids`) were accepted: the text with them applied,
+   * typeset from snapshots like any change, nothing written to the document. Proposals whose text
+   * changed since are left out. Without a preview, `why` says why (no snapshots yet, a definition
+   * near a change …).
+   */
+  on('POST', '/v1/docs/:docId/proposals/preview', async (ctx) => {
+    const { doc } = await onDoc(ctx, ctx.params.docId, 'view')
+    const { room } = await readyRoom(doc.id)
+    const body = (await ctx.body()) ?? {}
+    const only = Array.isArray(body.ids) ? new Set(body.ids.map(String)) : null
+    const pending = (await store.listProposals(doc.id, { status: ['pending'] })).filter((p) => !only || only.has(p.id))
+    const snap = snapshot(room.doc)
+    const texts = new Map<string, string>()
+    const cuts = new Map<string, Array<{ start: number; end: number; after: string }>>()
+    let stale = 0
+    for (const p of pending) {
+      const pl = placeOf(room.doc, p, texts)
+      const file = fileById(room.doc, p.file_id)
+      if (pl.stale || pl.start === null || pl.end === null || !file) {
+        stale++
+        continue
+      }
+      cuts.set(file.path, [...(cuts.get(file.path) ?? []), { start: pl.start, end: pl.end, after: p.after }])
+    }
+    let applied = 0
+    for (const t of snap.texts) {
+      const list = (cuts.get(t.path) ?? []).sort((a, b) => b.start - a.start || b.end - a.end)
+      let text = t.text
+      let limit = Infinity
+      for (const c of list) {
+        // pieces that overlap one already applied (from the end backwards) are left out
+        if (c.end > limit) continue
+        text = text.slice(0, c.start) + c.after + text.slice(c.end)
+        limit = c.start
+        applied++
+      }
+      t.text = text
+    }
+    if (!applied) return { preview: null, why: 'nothing', applied, stale }
+    const r = await tex.preview(doc.id, snap).catch(() => 'failed' as const)
+    if (typeof r === 'string') return { preview: null, why: r, applied, stale }
+    return { preview: previewView(doc.id, r), applied, stale }
+  })
+
   on('GET', '/v1/docs/:docId/proposals', async (ctx) => {
     const { doc } = await onDoc(ctx, ctx.params.docId, 'view', { worker: true })
     const { room } = await readyRoom(doc.id)
@@ -2664,7 +2710,7 @@ export function createApp(store: Store, cfg: AppConfig) {
     if (!p) throw new HttpError(404, L('没有找到这处提议'))
     const u = (await onDoc(ctx, p.doc_id, 'edit')).u!
     const body = (await ctx.body()) ?? {}
-    const comment = String(body.comment ?? '').trim().slice(0, 2000) || null
+    const comment = String(body.comment ?? '').trim().slice(0, 20_000) || null
     return rejectProposal(u, p.id, comment, ctx.lang, comment ? pickOf(body) : null)
   })
 

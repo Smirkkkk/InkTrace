@@ -111,6 +111,9 @@ export interface PreviewResult {
   ms: number
 }
 
+/** Why a change could not be previewed: the whole compile shows it instead. */
+export type PreviewWhy = 'off' | 'engine' | 'no snapshots' | 'no change' | 'other change' | 'definition' | 'preamble' | 'failed'
+
 interface Session {
   docId: string
   slot: string
@@ -650,28 +653,35 @@ export class TexToolchain {
    * change before the first snapshot); the full compile answers then.
    */
   async quick(docId: string, snap: Snapshot): Promise<PreviewResult | null> {
+    const r = await this.preview(docId, snap)
+    return typeof r === 'string' ? null : r
+  }
+
+  /** As quick(), or why not: one of PreviewWhy. */
+  async preview(docId: string, snap: Snapshot): Promise<PreviewResult | PreviewWhy> {
+    if (!this.fast) return 'off'
     const s = this.sessions.get(docId)
-    if (!s || s.retired) return null
+    if (!s || s.retired) return this.last.get(docId)?.engine?.startsWith('lualatex') === false ? 'engine' : 'no snapshots'
     const t0 = Date.now()
     const hash = snapshotHash(snap)
-    if (hash === s.hash) return null
+    if (hash === s.hash) return 'no change'
     // why a change goes to the whole compile instead (in the log, to see how often)
-    const skip = (reason: string) => (this.cfg.log('preview skipped', { docId, reason }), null)
-    if (snap.main !== s.main || snap.compiler !== s.compiler) return skip('main file or compiler')
-    if (snap.texts.length !== s.texts.size || snap.blobs.length !== s.blobs.size) return skip('files added or removed')
-    if (snap.blobs.some((b) => s.blobs.get(b.path) !== b.sha256)) return skip('a binary file changed')
+    const skip = <R extends PreviewWhy>(reason: string, why: R) => (this.cfg.log('preview skipped', { docId, reason }), why)
+    if (snap.main !== s.main || snap.compiler !== s.compiler) return skip('main file or compiler', 'other change')
+    if (snap.texts.length !== s.texts.size || snap.blobs.length !== s.blobs.size) return skip('files added or removed', 'other change')
+    if (snap.blobs.some((b) => s.blobs.get(b.path) !== b.sha256)) return skip('a binary file changed', 'other change')
     const edits: Array<{ path: string; a: number; oldEnd: number; newEnd: number; bytes: Buffer }> = []
     for (const t of snap.texts) {
       const before = s.texts.get(t.path)
-      if (before === undefined) return skip('files renamed')
+      if (before === undefined) return skip('files renamed', 'other change')
       if (before === t.text) continue
       const r = changedRange(before, t.text)
       // the change with some text around it, before and after: no definitions there
       const near = (text: Buffer, end: number) => text.subarray(Math.max(0, r.a - 80), Math.min(text.length, end + 80)).toString('utf8')
-      if (RISKY.test(near(Buffer.from(before), r.oldEnd)) || RISKY.test(near(r.bytes, r.newEnd))) return skip('a definition near the change')
+      if (RISKY.test(near(Buffer.from(before), r.oldEnd)) || RISKY.test(near(r.bytes, r.newEnd))) return skip('a definition near the change', 'definition')
       edits.push({ path: path.join(s.dir, t.path), ...r })
     }
-    if (!edits.length) return null
+    if (!edits.length) return 'no change'
     const metas: SnapMeta[] = []
     for (const f of await readdir(s.ctl).catch(() => [] as string[])) {
       if (!/^snap-\d+\.meta$/.test(f)) continue
@@ -679,7 +689,7 @@ export class TexToolchain {
       if (m) metas.push(m)
     }
     const from = pickSnapshot(metas, edits)
-    if (!from) return skip(metas.length ? 'the change is before the first snapshot' : 'no snapshots')
+    if (!from) return metas.length ? skip('the change is before the first snapshot', 'preamble') : skip('no snapshots', 'no snapshots')
 
     s.busy++
     this.touch(s)
@@ -699,7 +709,7 @@ export class TexToolchain {
         fh = await open(path.join(s.ctl, `snap-${from.n}.fifo`), constants.O_WRONLY | constants.O_NONBLOCK)
       } catch {
         this.endSession(docId)
-        return skip('the snapshot is gone')
+        return skip('the snapshot is gone', 'no snapshots')
       }
       await fh.write(lines.join('\n') + '\n')
       await fh.close()
@@ -714,7 +724,7 @@ export class TexToolchain {
         // too slow, or it failed: the full compile answers; this run stops at its next page
         await writeFile(path.join(dir, 'stop'), '').catch(() => {})
         this.cfg.log('preview failed', { docId, from: from.page, status: status.trim().split('\n').pop() ?? 'timeout' })
-        return null
+        return 'failed'
       }
       const typeset = new Map<number, string>()
       for (const m of status.matchAll(/^page (\d+) (\S+) /gm)) typeset.set(Number(m[1]), m[2])
@@ -728,7 +738,7 @@ export class TexToolchain {
       let pages: PreviewResult['pages'] = []
       if (changed.length) {
         const out = await this.pickPages(path.join(dir, s.pdfName), changed, dir)
-        if (!out) return skip('the preview wrote no PDF')
+        if (!out) return skip('the preview wrote no PDF', 'failed')
         const target = path.join(this.cfg.dataDir, 'pdf', docId, 'preview')
         await mkdir(target, { recursive: true })
         pdf = path.join(target, id + '.pdf')

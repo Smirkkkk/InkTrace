@@ -279,6 +279,7 @@ export class PdfViewer {
     })
     old.wrap?.remove()
     old.doc?.destroy()
+    this.saved = null
     this.dropExtras()
     this.root.querySelector('.pdf-empty')?.remove()
     wrap.style.visibility = ''
@@ -307,6 +308,7 @@ export class PdfViewer {
   // ------------------------------------------------------------------ fast preview
   /** PDFs that some pages come from, besides the loaded document */
   private extras = new Set<pdfjs.PDFDocumentProxy>()
+  private saved: { srcs: Array<PageSource | null>; total: number } | null = null
   private dropExtras() {
     for (const d of this.extras) d.destroy()
     this.extras.clear()
@@ -314,6 +316,7 @@ export class PdfViewer {
   private sweepExtras() {
     const used = new Set<pdfjs.PDFDocumentProxy>()
     for (const p of this.pages) for (const x of [p.src, p.home]) if (x) used.add(x.doc)
+    for (const x of this.saved?.srcs ?? []) if (x) used.add(x.doc)
     for (const d of this.extras) if (!used.has(d)) (d.destroy(), this.extras.delete(d))
   }
 
@@ -340,6 +343,27 @@ export class PdfViewer {
       return false
     }
     if (doc) this.extras.add(doc)
+    const changed = new Map(got.map((g) => [g.page, g.src]))
+    this.place(total, (p) => changed.get(p.n) ?? p.home)
+    return true
+  }
+
+  /** Remember what the pages show now; restore() brings it back after other patches. */
+  save() {
+    this.saved = { srcs: this.pages.map((p) => p.src), total: this.pages.length }
+  }
+
+  /** What save() remembered (or, without it, what the pages go back to). */
+  restore() {
+    const s = this.saved
+    this.saved = null
+    if (!s || !this.wrap) return void this.reset()
+    this.place(s.total, (p) => s.srcs[p.n - 1] ?? null)
+  }
+
+  /** Set the page count and where each page comes from, and show it. */
+  private place(total: number, want: (p: PageSlot) => PageSource | null) {
+    if (!this.wrap) return
     // fewer pages now
     while (this.pages.length > total) {
       const p = this.pages.pop()!
@@ -347,9 +371,8 @@ export class PdfViewer {
       this.io.unobserve(p.el)
       p.el.remove()
     }
-    const changed = new Map(got.map((g) => [g.page, g.src]))
-    // more pages now (they are all among the changed ones)
-    for (let n = this.pages.length + 1; n <= total && changed.has(n); n++) {
+    // more pages now
+    for (let n = this.pages.length + 1; n <= total; n++) {
       const el = document.createElement('div')
       el.className = 'pdf-page'
       el.dataset.n = String(n)
@@ -358,10 +381,10 @@ export class PdfViewer {
       this.io.observe(el)
     }
     for (const p of this.pages) {
-      const want = changed.get(p.n) ?? p.home
-      if (want === p.src) continue
+      const next = want(p)
+      if (next === p.src) continue
       p.task?.cancel()
-      p.src = want
+      p.src = next
       p.ver++
       p.rendered = 0
     }
@@ -382,7 +405,13 @@ export class PdfViewer {
     this.layout()
     this.renderVisible()
     this.onLoaded?.()
-    return true
+  }
+
+  /** Every page back to what it went back to before the last patches (pages they added go). */
+  reset() {
+    let total = this.baseSizes.length
+    for (const p of this.pages) if (p.home && p.n > total) total = p.n
+    return this.patch(null, [], total)
   }
 
   /** What the pages show now becomes what they go back to (the full compile turned out the same). */

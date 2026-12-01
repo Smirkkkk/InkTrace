@@ -162,7 +162,7 @@ export function createReview(d: ReviewDeps) {
         .join('')}
       ${comment
         ? `<div class="rv-comment">
-            <textarea data-rv-draft="${esc(comment.p.id)}" rows="2" maxlength="2000" placeholder="${tr('写给 agent：哪里不对，希望怎么改（Enter 发送）')}"></textarea>
+            <textarea data-rv-draft="${esc(comment.p.id)}" rows="2" maxlength="20000" placeholder="${tr('写给 agent：哪里不对，希望怎么改（Enter 发送）')}"></textarea>
             <div class="rv-comment-acts"><button type="button" class="btn sm danger" data-rv="send-comment" data-pid="${esc(comment.p.id)}">${tr('拒绝并请 agent 重改')}</button><button type="button" class="btn sm ghost" data-rv="cancel-comment">${tr('取消')}</button></div>
           </div>`
         : ''}
