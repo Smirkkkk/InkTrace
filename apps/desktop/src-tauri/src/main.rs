@@ -471,6 +471,10 @@ fn js_log(app: AppHandle, level: String, msg: String, url: String) {
     }
 }
 
+/// what this app lets its pages do, read by the web app (apps/web/src/voice.ts)
+#[cfg(target_os = "macos")]
+const APP_FEATURES: &str = "window.__INKTRACE_APP__ = Object.freeze({ mic: true });";
+
 /// sends the pages' uncaught errors and console errors to js_log
 const ERROR_BRIDGE: &str = r#"(() => {
   const send = (level, msg) => {
@@ -524,6 +528,12 @@ fn create_main(app: &AppHandle, visible: bool) -> tauri::Result<()> {
     let downloads = app.path().download_dir().ok();
     let reveal = app.clone();
     let mut builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into())).initialization_script(ERROR_BRIDGE);
+    // tells the page it may offer voice input: on macOS the app declares the microphone and
+    // speech recognition (Info.plist, Entitlements.plist); without them macOS would stop the app
+    #[cfg(target_os = "macos")]
+    {
+        builder = builder.initialization_script(APP_FEATURES);
+    }
     // debug builds only, for testing the app against a test server: sign in a test account and open a page
     #[cfg(debug_assertions)]
     if let (Ok(origin), Ok(auth)) = (std::env::var("INKTRACE_TEST_ORIGIN"), std::env::var("INKTRACE_TEST_AUTH")) {

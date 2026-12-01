@@ -77,6 +77,20 @@ jobs:
         if: github.ref_type != 'tag'
         working-directory: apps/desktop
         run: npx tauri build --target ${{ matrix.target }}${{ matrix.bundles && format(' --bundles {0}', matrix.bundles) || '' }}
+      # The app is signed with the hardened runtime; without the entitlements in
+      # src-tauri/Entitlements.plist the agent (Node) dies as it starts. It must get as far
+      # as trying the server.
+      - name: The agent in the Mac app starts
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          app=$(ls -d apps/desktop/src-tauri/target/${{ matrix.target }}/release/bundle/macos/*.app | head -1)
+          set +e
+          INKTRACE_SERVER=http://127.0.0.1:9 INKTRACE_AGENT_TOKEN=itk_startup_check perl -e 'alarm 20; exec @ARGV' "$app/Contents/MacOS/inktrace-agent" > agent.log 2>&1
+          code=$?
+          set -e
+          head -c 600 agent.log
+          grep -q '"code":"unreachable"' agent.log || { echo "::error::the agent in the Mac app did not start (exit $code)"; exit 1; }
       - name: Keep the installers
         if: github.ref_type != 'tag'
         uses: actions/upload-artifact@v4

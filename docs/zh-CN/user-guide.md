@@ -74,7 +74,7 @@
 
 ## 让 agent 干活
 
-agent 在编辑器下方的对话框里。整个项目共用一段对话，谁让它做了什么，大家都看得到。Shift + Enter 发送，Enter 换行。点麦克风按钮可以直接说（Chrome、Edge、Safari；声音由浏览器发给它自己的语音服务，Chrome 是发给 Google；桌面 app 暂时没有）。
+agent 在编辑器下方的对话框里。整个项目共用一段对话，谁让它做了什么，大家都看得到。Shift + Enter 发送，Enter 换行。点麦克风按钮可以直接说（Chrome、Edge、Safari；声音由浏览器发给它自己的语音服务，Chrome 是发给 Google；桌面 app 在 Mac 上 0.1.5 起也有，第一次用时 macOS 会问一次麦克风和语音识别）。
 
 用自己的话告诉它要改什么，任何一种界面语言都行：
 

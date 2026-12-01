@@ -1,8 +1,9 @@
 /**
  * Voice input for a text box, with the browser's own speech recognition (Chrome, Edge,
  * Safari). The browser sends the sound to its maker's speech service; InkTrace never
- * receives it. Not offered where the browser has none (Firefox), nor in the desktop app,
- * which does not ask macOS for the microphone yet.
+ * receives it. Not offered where the browser has none (Firefox), nor in a desktop app that
+ * does not say it may use the microphone: the Mac app does from 0.1.5 (macOS would stop an
+ * older one), Windows and Linux do not.
  */
 import { desktop } from './desktop'
 import { lang, tr } from './i18n'
@@ -21,10 +22,10 @@ interface Recognition {
   onend: (() => void) | null
 }
 type Ctor = new () => Recognition
-const w = window as unknown as { SpeechRecognition?: Ctor; webkitSpeechRecognition?: Ctor }
+const w = window as unknown as { SpeechRecognition?: Ctor; webkitSpeechRecognition?: Ctor; __INKTRACE_APP__?: { mic?: boolean } }
 const Speech = w.SpeechRecognition ?? w.webkitSpeechRecognition
 
-export const voiceSupported = !!Speech && !desktop
+export const voiceSupported = !!Speech && (!desktop || w.__INKTRACE_APP__?.mic === true)
 
 /** The interface language, with the region this browser prefers for it (en → en-GB in Britain). */
 function speechLang(): string {
