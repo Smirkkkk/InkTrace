@@ -299,7 +299,7 @@ export async function renderWorkspace(mount: HTMLElement, projectId: string, doc
                 <span class="sel-chip" id="sel-chip" hidden></span>
               </div>
               <div class="chat-box">
-                <textarea id="chat-text" rows="1" maxlength="20000" placeholder="${tr('告诉 agent 要改什么，例如：把“方法”替换为“分析框架”（Enter 发送，Shift + Enter 换行）')}"></textarea>
+                <textarea id="chat-text" rows="1" maxlength="20000" placeholder="${tr('告诉 agent 要改什么，例如：把“方法”替换为“分析框架”（Shift + Enter 发送，Enter 换行）')}"></textarea>
                 <button class="btn primary" type="submit" title="${tr('发送')}">${icon('send')}</button>
               </div>
             </form>
@@ -1995,7 +1995,7 @@ export async function renderWorkspace(mount: HTMLElement, projectId: string, doc
   })
   $('#chat-text').addEventListener('input', sizeInput)
   $('#chat-text').addEventListener('keydown', (e: KeyboardEvent) => {
-    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+    if (e.key === 'Enter' && e.shiftKey && !e.isComposing) {
       e.preventDefault()
       send($<HTMLTextAreaElement>('#chat-text').value)
     }
@@ -2119,7 +2119,7 @@ export async function renderWorkspace(mount: HTMLElement, projectId: string, doc
       ? `${icon(c.source.group === 'local' ? 'laptop' : c.source.group === 'key' ? 'key' : 'spark')}<span>${esc(c.source.name)}${c.model ? ' · ' + esc(titleOf(c.source, c.model)) : ''}${myEffort() ? ' · ' + esc(myEffort()) : ''}</span><span class="where ${c.source.vendor ? 'out' : 'here'}">${esc(where(c.source))}</span>${icon('chevron')}`
       : `${icon('key')}<span>${tr('没有模型 · 添加自己的 key')}</span>${icon('chevron')}`
     const ta = app.querySelector<HTMLTextAreaElement>('#chat-text')
-    if (ta && c) ta.placeholder = tr('告诉 agent 要改什么，例如：把“方法”替换为“分析框架”（Enter 发送，Shift + Enter 换行）')
+    if (ta && c) ta.placeholder = tr('告诉 agent 要改什么，例如：把“方法”替换为“分析框架”（Shift + Enter 发送，Enter 换行）')
   }
   const renderModelMenu = () => {
     const menu = app.querySelector<HTMLElement>('#model-menu')
