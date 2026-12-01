@@ -30,6 +30,8 @@ import {
   deleteFile,
   merge3,
   lineEdits,
+  diffLines,
+  splitLines,
   FIGURE_DIR,
   figureNameOk,
   figureNames,
@@ -58,7 +60,7 @@ import { texLang } from './texlang'
 import { type Intent, asksForHelp, parseIntent } from './intent'
 import { L, LocalMsg, MsgError, render, requestLang } from './i18n'
 import { MATCH_THRESHOLD, checkPhoto, cosine, type FaceVerifier } from './face'
-import { ROLES, type NewProposal, type Proposal, type SignatureRow, type DocumentRow, type GithubLink, type ProjectRow, type Role, type SessionKind, type SessionRow, type Store, type Task, type TaskStatus } from './store/types'
+import { ROLES, type ChatMessage, type DecisionPlan, type NewProposal, type Proposal, type SignatureRow, type DocumentRow, type GithubLink, type ProjectRow, type Role, type SessionKind, type SessionRow, type Store, type Task, type TaskStatus } from './store/types'
 
 export interface AppConfig {
   secret: string
@@ -101,6 +103,8 @@ export interface AppConfig {
   /** for GitHub's sign-in endpoints (tests) */
   githubFetch?: typeof fetch
   log?: (msg: string, extra?: Record<string, unknown>) => void
+  /** a running task with no word from its worker for this long is taken over by another (default 3 minutes) */
+  taskStaleMs?: number
 }
 
 type Need = 'view' | 'sign' | 'edit' | 'own'
@@ -495,6 +499,14 @@ export function createApp(store: Store, cfg: AppConfig) {
     if (!t) throw new HttpError(404, L('任务不存在'))
     return t
   }
+  /** a task in one paper (not a person's own agent's, which works across them) */
+  type PaperTask = Task & { doc_id: string }
+  const paper = (t: Task): PaperTask => {
+    if (!t.doc_id) throw new HttpError(404, L('任务不存在'))
+    return t as PaperTask
+  }
+  /** tasks a worker takes over after this long without a word from the one that had it */
+  const staleMs = cfg.taskStaleMs ?? 180_000
   async function newSession(doc_id: string, kind: SessionKind, user_id: string | null, task_id: string | null = null, op_id: string | null = null) {
     return store.createSession({ id: rid('s'), doc_id, kind, user_id, task_id, op_id })
   }
@@ -531,14 +543,14 @@ export function createApp(store: Store, cfg: AppConfig) {
     return next
   }
   async function agentSessions(t: Task) {
+    if (!t.doc_id) return []
     return (await store.listSessions(t.doc_id)).filter((s) => s.kind === 'agent' && s.task_id === t.id).map((s) => s.id)
   }
   function stopTask(t: Task): Promise<Task> {
     return onTask(t.id, async () => {
       const cur = (await store.getTask(t.id))!
       if (TERMINAL.includes(cur.status)) return cur
-      const room = await rooms.get(cur.doc_id)
-      await revoke(room, await agentSessions(cur))
+      if (cur.doc_id) await revoke(await rooms.get(cur.doc_id), await agentSessions(cur))
       const stopped = (await store.updateTask(cur.id, { status: 'cancelled', epoch: cur.epoch + 1 }))!
       await discardPending(stopped)
       return stopped
@@ -740,7 +752,7 @@ export function createApp(store: Store, cfg: AppConfig) {
   }
 
   /** Turn an agent's edits into proposals. Each edit is one group; each changed word run one proposal. */
-  async function addEdits(t: Task, room: Room, edits: any[], revises: string | null) {
+  async function addEdits(t: PaperTask, room: Room, edits: any[], revises: string | null) {
     const rows: NewProposal[] = []
     const skipped: Array<{ path: string; reason: string }> = []
     const covered: Array<{ fileId: string; start: number; end: number }> = []
@@ -793,6 +805,7 @@ export function createApp(store: Store, cfg: AppConfig) {
   }
 
   async function discardPending(t: Task) {
+    if (!t.doc_id) return
     for (const p of await store.listProposals(t.doc_id, { taskId: t.id, status: ['pending'] })) await store.decideProposal(p.id, { status: 'discarded' })
   }
 
@@ -827,15 +840,15 @@ export function createApp(store: Store, cfg: AppConfig) {
     })
   }
 
-  /** Reject; with a comment, the agent proposes this piece again. */
-  async function rejectProposal(u: UserCtx, id: string, comment: string | null, lang: string, pick: { choice: string; effort: string | null } | null = null) {
+  /** Reject; with a comment, the agent proposes this piece again (unless `redo` is false: the comment is kept as a note). */
+  async function rejectProposal(u: UserCtx, id: string, comment: string | null, lang: string, pick: { choice: string; effort: string | null } | null = null, redo = true) {
     const first = await store.getProposal(id)
     if (!first) throw new HttpError(404, L('没有找到这处提议'))
     return onTask('review:' + first.doc_id, async () => {
       const p = (await store.getProposal(id))!
       if (p.status !== 'pending') throw new HttpError(409, L('这一处已经处理过了'))
       const proposal = (await store.decideProposal(id, { status: 'rejected', decided_by: u.uid, comment }))!
-      if (!comment) return { proposal, task: null }
+      if (!comment || !redo) return { proposal, task: null }
       const doc = await docOr404(p.doc_id)
       const say = (m: LocalMsg, task_id: string | null) => store.addChat({ id: rid('m'), doc_id: doc.id, role: 'agent', user_id: null, text: String(m), i18n: m.toJSON(), task_id })
       await store.addChat({ id: rid('m'), doc_id: doc.id, role: 'user', user_id: u.uid, text: comment, task_id: null })
@@ -915,7 +928,7 @@ export function createApp(store: Store, cfg: AppConfig) {
   }
 
   /** Nothing picked: this person's own computer, then their first key, then the project's or the server's default. */
-  async function defaultChoice(doc: DocumentRow, u: UserCtx): Promise<Resolved | null> {
+  async function defaultChoice(doc: Pick<DocumentRow, 'agent_model' | 'agent_effort'>, u: UserCtx): Promise<Resolved | null> {
     const tok = await store.agentTokenOf(u.uid)
     if (localOnline(tok)) {
       const s = (tok!.sources as any[]).find((x) => x.available)
@@ -929,13 +942,14 @@ export function createApp(store: Store, cfg: AppConfig) {
   }
 
   /** A task for a model: the one the person picked, else their own, else the project's or the server's. Null when there is none at all. */
-  async function createModelTask(doc: DocumentRow, u: UserCtx, kind: 'edit' | 'revise', params: Record<string, unknown>, title: string, pick: { choice: string; effort: string | null } | null = null) {
-    const r = pick ? await resolveChoice(u, pick.choice, pick.effort) : await defaultChoice(doc, u)
+  /** `doc` null: a task of the person's own agent, for all their papers */
+  async function createModelTask(doc: DocumentRow | null, u: UserCtx, kind: 'edit' | 'revise' | 'home', params: Record<string, unknown>, title: string, pick: { choice: string; effort: string | null } | null = null) {
+    const r = pick ? await resolveChoice(u, pick.choice, pick.effort) : await defaultChoice(doc ?? { agent_model: null, agent_effort: null }, u)
     if (!r) return null
     const { where, source, model, model_title, model_name, vendor, effort, key_id, local_source, host } = r
     return store.createTask({
       id: rid('t'),
-      doc_id: doc.id,
+      doc_id: doc?.id ?? null,
       kind,
       title: excerpt(title, 80),
       params: { ...params, user_name: u.name, where, source, model, model_title, model_name, vendor, effort, ...(key_id ? { key_id } : {}), ...(local_source ? { local_source, host: host ?? null } : {}) },
@@ -948,6 +962,15 @@ export function createApp(store: Store, cfg: AppConfig) {
   const choiceOf = (p: Record<string, unknown>) =>
     p.where === 'key' ? `key:${p.key_id}:${p.model ?? ''}` : p.where === 'local' ? `local:${p.local_source}:${p.model ?? ''}` : `${p.source}${p.model ? ':' + p.model : ''}`
   const modelLabel = (t: Task) => `${String(t.params.model_name ?? '')}${t.params.model ? ' · ' + String(t.params.model_title || t.params.model) : ''}`
+  /** where the text goes for a task, in words */
+  const whereText = (t: Task) => {
+    const local = t.params.where === 'local'
+    return t.params.vendor
+      ? local ? L('相关的文字会从你的电脑发给 {0}。', String(t.params.vendor)) : L('相关的文字会发给 {0}。', String(t.params.vendor))
+      : local ? L('模型在你自己的电脑上运行。') : L('模型在这台服务器上运行，文字不出服务器。')
+  }
+  /** what a person sees: a task without the agent's working state */
+  const taskView = ({ state: _state, ...t }: Task) => t
 
   const compileView = (docId: string, r: CompileResult | null, lang: string) =>
     r && {
@@ -1673,7 +1696,7 @@ export function createApp(store: Store, cfg: AppConfig) {
       c[p.status]++
       counts.set(p.task_id, c)
     }
-    return { tasks: (await store.listTasks(ctx.params.docId)).map((t) => ({ ...t, review: counts.get(t.id) ?? null })) }
+    return { tasks: (await store.listTasks(ctx.params.docId)).map((t) => ({ ...taskView(t), review: counts.get(t.id) ?? null })) }
   })
 
   async function createReplaceTask(docId: string, uid: string, find: string, replace: string, mode: 'review' | 'direct' = 'direct') {
@@ -1954,7 +1977,9 @@ export function createApp(store: Store, cfg: AppConfig) {
                 applyEditsToYText(e.text, edits)
                 changed++
               }
-              if (m.conflicts) conflicts.set(s.path, { path: s.path, lines: m.at.map((a) => a.line) })
+              // what both sides started from: an earlier conflict's, if it is still open
+              const from = conflicts.get(s.path)?.base ?? base[s.path]
+              if (m.conflicts) conflicts.set(s.path, { path: s.path, lines: m.at.map((a) => a.line), ...(from ? { base: from } : {}) })
               else conflicts.delete(s.path)
             } else conflicts.set(s.path, { path: s.path, lines: [] })
           }
@@ -2269,6 +2294,143 @@ export function createApp(store: Store, cfg: AppConfig) {
     })
   })
 
+  /**
+   * GitHub's version of a conflicted file (the blob the last pull brought) and the version both
+   * sides changed it from, when that is known; null when it is not text.
+   */
+  const theirsText = async (link: GithubLink, uid: string, c: { path: string; base?: string }) => {
+    if (!link.base[c.path]) return { theirs: null, from: null }
+    const acct = await ghAccount(uid, link)
+    if (!acct) throw new HttpError(400, L('请先在头像菜单「我的连接」里连接 GitHub'))
+    const theirs = asText(await acct.api.blob(link.repo, link.base[c.path]).catch(ghFail))
+    const from = c.base ? await acct.api.blob(link.repo, c.base).then(asText, () => null) : null
+    return { theirs, from }
+  }
+  const bare = (l: string) => l.replace(/\r?\n$/, '')
+  type Hunk = { aStart: number; aEnd: number; bStart: number; bEnd: number; who: 'both' | 'here' | 'github' }
+  /**
+   * The places where the file here (`a`) differs from GitHub's (`b`), and who changed each since
+   * the version both started from (`from`): 'both', 'here' (not pushed yet) or 'github' (not taken
+   * in: it was next to a change here). A place with as many lines on each side is split line by
+   * line, so a change here next to one on GitHub stays apart. Without `from`, a place holding the
+   * lines the pull listed counts as 'both', the others as 'here'.
+   */
+  const hunksOf = (a: string[], b: string[], conflictLines: number[], from: string | null): Hunk[] => {
+    // the lines each side changed since `from` (a deletion counts for the line after it)
+    const changed = (to: string[]) => {
+      if (from === null) return null
+      const lines = new Set<number>()
+      for (const r of diffLines(splitLines(from), to)) for (let i = r.bStart; i < Math.max(r.bEnd, r.bStart + 1); i++) lines.add(i)
+      return lines
+    }
+    const mine = changed(a)
+    const gh = changed(b)
+    const touched = (set: Set<number>, start: number, end: number) => {
+      for (let i = start; i < Math.max(end, start + 1); i++) if (set.has(i)) return true
+      return false
+    }
+    const whoOf = (r: Omit<Hunk, 'who'>): Hunk['who'] => {
+      if (!mine || !gh) return conflictLines.some((l) => l - 1 >= r.aStart && l - 1 < Math.max(r.aEnd, r.aStart + 1)) ? 'both' : 'here'
+      const h = touched(mine, r.aStart, r.aEnd)
+      const g = touched(gh, r.bStart, r.bEnd)
+      return h && g ? 'both' : g ? 'github' : 'here'
+    }
+    const out: Hunk[] = []
+    for (const r of diffLines(a, b)) {
+      const n = r.aEnd - r.aStart
+      if (!mine || n < 2 || n !== r.bEnd - r.bStart) {
+        out.push({ ...r, who: whoOf(r) })
+        continue
+      }
+      let cur: Hunk | null = null
+      for (let i = 0; i < n; i++) {
+        const piece = { aStart: r.aStart + i, aEnd: r.aStart + i + 1, bStart: r.bStart + i, bEnd: r.bStart + i + 1 }
+        const w = a[piece.aStart] === b[piece.bStart] ? null : whoOf(piece)
+        if (cur && w === cur.who) {
+          cur.aEnd++
+          cur.bEnd++
+          continue
+        }
+        if (cur) out.push(cur)
+        cur = w ? { ...piece, who: w } : null
+      }
+      if (cur) out.push(cur)
+    }
+    return out
+  }
+  /** The places that differ, with their lines on each side and two lines around each. */
+  const compareView = (p: string, here: string, theirs: string, conflictLines: number[], from: string | null) => {
+    const a = splitLines(here)
+    const b = splitLines(theirs)
+    const hunks = hunksOf(a, b, conflictLines, from)
+    return {
+      path: p,
+      text: true,
+      hunks: hunks.slice(0, 300).map((r) => ({
+        start: r.aStart + 1,
+        github_start: r.bStart + 1,
+        here: a.slice(r.aStart, r.aEnd).map(bare),
+        github: b.slice(r.bStart, r.bEnd).map(bare),
+        before: a.slice(Math.max(0, r.aStart - 2), r.aStart).map(bare),
+        after: a.slice(r.aEnd, r.aEnd + 2).map(bare),
+        who: r.who,
+      })),
+      more: Math.max(0, hunks.length - 300),
+    }
+  }
+
+  /** A conflicted file here and on GitHub, side by side, before deciding. */
+  on('GET', '/v1/docs/:docId/github/compare', async (ctx) => {
+    const { u, doc } = await onDoc(ctx, ctx.params.docId, 'edit')
+    const p = ctx.query.get('path') ?? ''
+    const link = linked(doc).github!
+    const c = link.conflicts.find((x) => x.path === p)
+    if (!c) throw new HttpError(404, L('这个文件没有冲突'))
+    const { theirs, from } = await theirsText(link, u!.uid, c)
+    const here = fileByPath((await readyRoom(doc.id)).room.doc, p)?.text?.toString()
+    if (theirs === null || here === undefined) return { path: p, text: false, hunks: [], more: 0 }
+    return compareView(p, here, theirs, c.lines, from)
+  })
+
+  /** Take GitHub's lines for one region of a conflicted file (the file stays listed until settled). */
+  on('POST', '/v1/docs/:docId/github/take', async (ctx) => {
+    const { u, doc } = await onDoc(ctx, ctx.params.docId, 'edit')
+    const body = (await ctx.body()) ?? {}
+    const p = String(body.path ?? '')
+    const want = { here: Array.isArray(body.here) ? body.here.map(String) : null, github: Array.isArray(body.github) ? body.github.map(String) : null }
+    return withLock('gh:' + doc.id, async () => {
+      const d = linked((await store.getDocument(doc.id))!)
+      const link = d.github!
+      const c = link.conflicts.find((x) => x.path === p)
+      if (!c) throw new HttpError(404, L('这个文件没有冲突'))
+      const { theirs, from } = await theirsText(link, u!.uid, c)
+      const room = (await readyRoom(d.id)).room
+      const here = fileByPath(room.doc, p)?.text?.toString()
+      if (theirs === null || here === undefined || !want.here || !want.github) throw new HttpError(400, L('这个文件不能逐行对比'))
+      const a = splitLines(here)
+      const b = splitLines(theirs)
+      const same = (x: string[], y: string[]) => x.length === y.length && x.every((line, i) => bare(line) === y[i])
+      // the region the person saw: the same lines on both sides, the nearest to where it was
+      const r = hunksOf(a, b, c.lines, from)
+        .filter((x) => same(a.slice(x.aStart, x.aEnd), want.here!) && same(b.slice(x.bStart, x.bEnd), want.github!))
+        .sort((x, y) => Math.abs(x.aStart + 1 - Number(body.start)) - Math.abs(y.aStart + 1 - Number(body.start)))[0]
+      if (!r) throw new HttpError(409, L('这里已经改了，重新对比一下'))
+      const next = [...a.slice(0, r.aStart), ...b.slice(r.bStart, r.bEnd), ...a.slice(r.aEnd)].join('')
+      const sess = await newSession(d.id, 'system', u!.uid, null, `gh:take:${link.sha}:${p}:${r.aStart}`)
+      try {
+        room.applyAs(sess, (y) => {
+          const e = fileByPath(y, p)
+          if (e?.text) applyEditsToYText(e.text, lineEdits(e.text.toString(), next))
+        })
+        await room.flush()
+      } finally {
+        await revoke(room, [sess.id])
+      }
+      log('github take', { docId: d.id, path: p, line: r.aStart + 1 })
+      return compareView(p, fileByPath(room.doc, p)?.text?.toString() ?? next, theirs, c.lines, from)
+    })
+  })
+
   /** A new project from a GitHub repository (or one folder of it), linked to it. */
   on('POST', '/v1/projects/github', async (ctx) => {
     const u = await user(ctx)
@@ -2544,6 +2706,12 @@ export function createApp(store: Store, cfg: AppConfig) {
     // long instructions are fine (reviewers' comments pasted in): up to 20,000 characters
     if (!text || text.length > 20_000) throw new HttpError(400, L('消息需要 1 到 {0} 个字符', '20000'))
     const mode: 'review' | 'direct' = body.mode === 'direct' ? 'direct' : 'review'
+    // said while their own request is being worked on: it goes to that task, heard at its next step
+    const parsed = body.command ? null : parseIntent(text)
+    if (parsed?.kind === 'help' && !body.scope && !body.issue && !asksForHelp(text)) {
+      const live = (await store.listTasks(doc.id)).find((t) => t.status === 'running' && t.kind === 'edit' && t.created_by === u.uid)
+      if (live) return { messages: [await store.addChat({ id: rid('m'), doc_id: doc.id, role: 'user', user_id: u.uid, text, task_id: live.id })], steered: live.id }
+    }
     const mine = await store.addChat({ id: rid('m'), doc_id: doc.id, role: 'user', user_id: u.uid, text, task_id: null })
     const say = (reply: LocalMsg, task_id: string | null = null) => store.addChat({ id: rid('m'), doc_id: doc.id, role: 'agent', user_id: null, text: String(reply), i18n: reply.toJSON(), task_id })
     const titleOf = (t: { params: Record<string, unknown> }) => L('把“{0}”替换为“{1}”', String(t.params.find ?? ''), String(t.params.replace ?? ''))
@@ -2572,7 +2740,7 @@ export function createApp(store: Store, cfg: AppConfig) {
         if (!t) reply = await say(L('没有可以撤回的任务。'))
         else {
           const r = await withLock('task:' + t.id, async () => {
-            const stopped = await stopTask(t)
+            const stopped = paper(await stopTask(t))
             const report = await revertSessions(stopped.doc_id, await agentSessions(stopped), u.uid, stopped.id)
             for (const rc of await store.listReceipts(stopped.doc_id, stopped.id)) if (rc.status === 'applied') await store.markReceiptReverted(rc.op_id)
             await discardPending(stopped)
@@ -2585,15 +2753,13 @@ export function createApp(store: Store, cfg: AppConfig) {
       } else if (intent.kind === 'sign') {
         reply = await say(L('签字和盖章不能由 agent 代办：必须由本人在“签署”里刷脸确认后亲自签。我做的每一处修改也都记在指派我的人名下。'))
       } else if (!asksForHelp(text)) {
-        const t = await createModelTask(doc, u, 'edit', { instruction: text, mode, lang: ctx.lang, scope: scopeOf(room, body.scope), issue: issueOf(body.issue) }, text, pickOf(body))
+        // decisions asked for in words: confirmed in the chat first, unless this person said to go ahead
+        const decide = body.decide === 'auto' ? 'auto' : 'confirm'
+        const t = await createModelTask(doc, u, 'edit', { instruction: text, mode, lang: ctx.lang, scope: scopeOf(room, body.scope), issue: issueOf(body.issue), decide }, text, pickOf(body))
         if (!t) reply = await say(L('还没有可用的模型：在头像菜单「我的连接」里加一把自己的 key，或者在你的电脑上启动 agent。在那之前我只能查找替换，例如“方法 → 分析框架”。'))
         else {
           const how = mode === 'review' ? L('改动会先作为提议标在源稿里，等你逐处审阅。') : L('改动会直接写进源稿，你可以随时停止或撤回。')
-          const local = t.params.where === 'local'
-          const where = t.params.vendor
-            ? local ? L('相关的文字会从你的电脑发给 {0}。', String(t.params.vendor)) : L('相关的文字会发给 {0}。', String(t.params.vendor))
-            : local ? L('模型在你自己的电脑上运行。') : L('模型在这台服务器上运行，文字不出服务器。')
-          reply = await say(L('好的，我请 {0} 来做。{1}{2}', modelLabel(t), how, where), t.id)
+          reply = await say(L('好的，我请 {0} 来做。{1}{2}', modelLabel(t), how, whereText(t)), t.id)
         }
       } else if (await defaultChoice(doc, u)) {
         reply = await say(
@@ -2610,19 +2776,55 @@ export function createApp(store: Store, cfg: AppConfig) {
     return { messages: [mine, reply] }
   })
 
+  /** A plan of decisions in the chat: carry it out (as the person who confirms) or cancel it. */
+  on('POST', '/v1/docs/:docId/plans/:messageId', async (ctx) => {
+    const { u } = await onDoc(ctx, ctx.params.docId, 'edit')
+    const body = (await ctx.body()) ?? {}
+    return withLock('plan:' + ctx.params.messageId, async () => {
+      const m = await store.getChat(ctx.params.messageId)
+      if (!m || m.doc_id !== ctx.params.docId || !m.data?.plan) throw new HttpError(404, L('没有找到这个计划'))
+      if (m.data.plan.status !== 'waiting') throw new HttpError(409, L('这个计划已经处理过了'))
+      if (body.action === 'cancel') {
+        await store.setChatData(m.id, { ...m.data, plan: { ...m.data.plan, status: 'cancelled', by: u!.uid, by_name: u!.name } })
+        return { message: await store.getChat(m.id) }
+      }
+      return { message: await runPlan(m, u!, ctx.lang) }
+    })
+  })
+
+  // ---- what the agent keeps in mind for a person, in all their papers
+  on('GET', '/v1/me/memory', async (ctx) => ({ memories: await store.listMemories((await user(ctx)).uid) }))
+  on('POST', '/v1/me/memory', async (ctx) => {
+    const u = await user(ctx)
+    const text = String(((await ctx.body()) ?? {}).text ?? '').replace(/\s+/g, ' ').trim()
+    if (!text || text.length > 300) throw new HttpError(400, L('需要 1 到 {0} 个字符', '300'))
+    const have = await store.listMemories(u.uid)
+    if (have.length >= 200) throw new HttpError(400, L('最多记住 {0} 条', '200'))
+    if (!have.some((m) => sameText(m.text) === sameText(text))) await store.addMemory({ id: rid('mem'), user_id: u.uid, text, source: 'said', doc_id: null })
+    return { memories: await store.listMemories(u.uid) }
+  })
+  on('POST', '/v1/me/memory/:id/delete', async (ctx) => {
+    const u = await user(ctx)
+    await store.deleteMemory(u.uid, ctx.params.id)
+    return { memories: await store.listMemories(u.uid) }
+  })
+
   on('POST', '/v1/tasks/:taskId/stop', async (ctx) => {
     const t = await taskOr404(ctx.params.taskId)
-    await onDoc(ctx, t.doc_id, 'edit')
+    // a person's own agent: only they stop it
+    if (!t.doc_id) {
+      if ((await user(ctx)).uid !== t.created_by) throw new HttpError(404, L('任务不存在'))
+    } else await onDoc(ctx, t.doc_id, 'edit')
     return { task: await stopTask(t) }
   })
 
   on('POST', '/v1/tasks/:taskId/revert', async (ctx) => {
     const id = ctx.params.taskId
-    const u = (await onDoc(ctx, (await taskOr404(id)).doc_id, 'edit')).u!
+    const u = (await onDoc(ctx, paper(await taskOr404(id)).doc_id, 'edit')).u!
     return withLock('task:' + id, async () => {
-      let t = await taskOr404(id)
+      let t = paper(await taskOr404(id))
       if (t.reverted_at) return { task: t, report: t.revert_report, already: true }
-      t = await stopTask(t)
+      t = paper(await stopTask(t))
       const report = await revertSessions(t.doc_id, await agentSessions(t), u.uid, t.id)
       for (const r of await store.listReceipts(t.doc_id, t.id)) if (r.status === 'applied') await store.markReceiptReverted(r.op_id)
       await discardPending(t)
@@ -2787,7 +2989,7 @@ export function createApp(store: Store, cfg: AppConfig) {
     await agentTask(ctx, ctx.params.taskId)
     const body = (await ctx.body()) ?? {}
     return onTask(ctx.params.taskId, async () => {
-      const t = await taskOr404(ctx.params.taskId)
+      const t = paper(await taskOr404(ctx.params.taskId))
       if (t.status !== 'running' || t.epoch !== Number(body.task_epoch)) {
         return { denied: t.epoch !== Number(body.task_epoch) ? 'stale_epoch' : 'task_not_running' }
       }
@@ -2802,13 +3004,497 @@ export function createApp(store: Store, cfg: AppConfig) {
     const body = (await ctx.body()) ?? {}
     const text = String(body.text ?? '').trim().slice(0, 6000)
     if (!text) throw new HttpError(400, L('消息需要 1 到 2000 个字符'))
+    if (!t.doc_id) {
+      const sent = Array.isArray(body.sent) ? body.sent.slice(0, 50).map((x: any) => ({ doc_id: String(x?.doc_id ?? ''), task_id: x?.task_id ? String(x.task_id) : null, error: x?.error ? String(x.error).slice(0, 300) : null })) : []
+      return { message: await store.addHome({ id: rid('h'), user_id: t.created_by!, role: 'agent', text, task_id: t.id, data: sent.length ? { sent } : null }) }
+    }
     return { message: await store.addChat({ id: rid('m'), doc_id: t.doc_id, role: 'agent', user_id: null, text, task_id: t.id }) }
+  })
+
+  // ---- what the agent keeps in mind: the project's conversation, the person's preferences, decisions asked for in words
+  const sameText = (s: string) => s.toLowerCase().replace(/[\s。.!！]+$/u, '').replace(/\s+/g, ' ').trim()
+  /**
+   * What the agent should know besides the files: this project's conversation (each request,
+   * the agent's reply, and what became of its proposals, with people's notes), the requester's
+   * preferences for all their papers, and the proposals still waiting.
+   */
+  /** what a task did, for the agent to read back: how it ended and what became of its proposals */
+  const outcomeOf = (x: Task, ps: Proposal[]) => {
+    const n = (st: string) => ps.filter((p) => p.status === st).length
+    return {
+      kind: x.kind,
+      status: x.status,
+      mode: (x.params.mode as string) ?? null,
+      reverted: !!x.reverted_at,
+      applied: Number((x.report as any)?.applied ?? 0),
+      proposed: ps.length,
+      accepted: n('accepted'),
+      rejected: n('rejected'),
+      pending: n('pending'),
+      notes: ps
+        .filter((p) => p.status === 'rejected' && p.comment)
+        .slice(-12)
+        .map((p) => ({ before: excerpt(p.before, 100), after: excerpt(p.after, 100), comment: excerpt(p.comment!, 400) })),
+    }
+  }
+  /**
+   * A paper's conversation for the agent: each request, the agent's reply, what became of its
+   * proposals (with people's notes). `self`: the task asking, whose own request is not history.
+   */
+  async function paperHistory(docId: string, lang: string, self: Task | null) {
+    const [chat, props, tasks] = await Promise.all([store.listChat(docId, 400), store.listProposals(docId), store.listTasks(docId)])
+    const byTask = new Map<string, Proposal[]>()
+    for (const p of props) byTask.set(p.task_id, [...(byTask.get(p.task_id) ?? []), p])
+    const taskById = new Map(tasks.map((x) => [x.id, x]))
+    let ask = -1
+    if (self)
+      for (let i = chat.length - 1; i >= 0; i--)
+        if (chat[i].role === 'user' && chat[i].user_id === self.created_by && chat[i].text.trim() === String(self.params.instruction ?? self.params.comment ?? '').trim()) {
+          ask = i
+          break
+        }
+    const kept = chat.filter((m, i) => i !== ask && (!self || m.task_id !== self.id))
+    // a task's outcome goes with its last message
+    const last = new Map<string, number>()
+    kept.forEach((m, i) => m.task_id && last.set(m.task_id, i))
+    const card = (p: DecisionPlan) =>
+      p.status === 'waiting' ? ' [a card of these decisions, waiting for someone to confirm]' : p.status === 'cancelled' ? ' [a card of these decisions: cancelled, nothing decided]' : ` [a card of these decisions: confirmed; ${p.result?.accepted ?? 0} accepted, ${p.result?.rejected ?? 0} rejected${p.result?.failed ? `, ${p.result.failed} failed` : ''}]`
+    // of a task's messages only its last (the reply) is kept; "I asked Claude Code to do it" adds nothing
+    const history = kept.flatMap<object>((m, i) => {
+      if (m.role === 'user') return [{ at: m.created_at, who: 'person' as const, name: m.user_name ?? '', text: m.text }]
+      if (m.task_id && last.get(m.task_id) !== i) return []
+      const text = (m.i18n ? render(m.i18n, lang) : m.text) + (m.data?.plan ? card(m.data.plan) : '')
+      const x = m.task_id && last.get(m.task_id) === i ? taskById.get(m.task_id) : undefined
+      return [{ at: m.created_at, who: 'agent' as const, text, task: x ? outcomeOf(x, byTask.get(x.id) ?? []) : null }]
+    })
+    return { history, props, taskById }
+  }
+
+  on('GET', '/v1/tasks/:taskId/context', async (ctx) => {
+    const t = paper((await agentTask(ctx, ctx.params.taskId)).t)
+    const lang = String(t.params.lang ?? 'en')
+    const [{ history, props, taskById }, memories] = await Promise.all([paperHistory(t.doc_id, lang, t), t.created_by ? store.listMemories(t.created_by) : []])
+    const { room } = await readyRoom(t.doc_id)
+    const texts = new Map<string, string>()
+    const waiting = props.filter((p) => p.status === 'pending')
+    const pending = waiting.slice(0, 400).map((p) => {
+      const pl = placeOf(room.doc, p, texts)
+      return { id: p.id, path: p.path, line: pl.line, before: p.before, after: p.after, why: p.why, task: taskById.get(p.task_id)?.title ?? '', stale: pl.stale }
+    })
+    return { history, preferences: memories.map((m) => m.text), pending, pending_total: waiting.length }
+  })
+
+  /** Preferences the agent learned from what the requester said: kept for all their papers. */
+  on('POST', '/v1/tasks/:taskId/remember', async (ctx) => {
+    const { t } = await agentTask(ctx, ctx.params.taskId)
+    const body = (await ctx.body()) ?? {}
+    const uid = t.created_by
+    if (!uid) return { added: [] }
+    const have = await store.listMemories(uid)
+    const seen = new Set(have.map((m) => sameText(m.text)))
+    const added = []
+    for (const raw of (Array.isArray(body.items) ? body.items : []).slice(0, 10)) {
+      const text = String(raw ?? '').replace(/\s+/g, ' ').trim().slice(0, 300)
+      if (!text || seen.has(sameText(text)) || have.length + added.length >= 200) continue
+      seen.add(sameText(text))
+      added.push(await store.addMemory({ id: rid('mem'), user_id: uid, text, source: 'learned', doc_id: t.doc_id }))
+    }
+    if (added.length) log('memory learned', { uid, n: added.length })
+    return { added }
+  })
+
+  // ---- long work: the worker's heartbeat, where the task stands, and what its requester says meanwhile
+  /** The worker is still at it (a task without word for a while is taken over); says whether it still runs. */
+  on('POST', '/v1/tasks/:taskId/beat', async (ctx) => {
+    const { t } = await agentTask(ctx, ctx.params.taskId)
+    const body = (await ctx.body()) ?? {}
+    if (t.status !== 'running') return { status: t.status }
+    if (body.task_epoch !== undefined && Number(body.task_epoch) !== t.epoch) return { status: 'taken' }
+    return { status: (await store.beatTask(t.id))?.status ?? t.status }
+  })
+  /** Where a long task stands (its steps, its draft), to go on from if its worker stops. */
+  on('POST', '/v1/tasks/:taskId/state', async (ctx) => {
+    const { t } = await agentTask(ctx, ctx.params.taskId)
+    const body = (await ctx.body()) ?? {}
+    if (t.status !== 'running' || Number(body.task_epoch) !== t.epoch) return { ok: false }
+    const state = body.state && typeof body.state === 'object' && !Array.isArray(body.state) ? body.state : {}
+    await store.updateTask(t.id, { state: { ...state, heard: (t.state as any)?.heard ?? [] } })
+    return { ok: true }
+  })
+  /** what the requester said to a task while it worked */
+  async function saidTo(t: Task) {
+    if (!t.created_by) return []
+    const all = t.doc_id ? await store.listChat(t.doc_id, 400) : await store.listHome(t.created_by, 400)
+    return all.filter((m) => m.role === 'user' && m.task_id === t.id).map((m) => ({ id: m.id, text: m.text, at: m.created_at }))
+  }
+  /** What the requester said that the task has not heard yet; heard from now on. */
+  on('GET', '/v1/tasks/:taskId/inbox', async (ctx) => {
+    const { t } = await agentTask(ctx, ctx.params.taskId)
+    const heard = new Set<string>(((t.state as any)?.heard ?? []) as string[])
+    const fresh = (await saidTo(t)).filter((m) => !heard.has(m.id))
+    if (fresh.length) await store.updateTask(t.id, { state: { ...(t.state ?? {}), heard: [...heard, ...fresh.map((m) => m.id)] } })
+    return { messages: fresh }
+  })
+  /** Said while a task worked but too late for it: a task of its own, with the same model. */
+  async function followUp(t: Task) {
+    if (!t.created_by || (t.kind !== 'edit' && t.kind !== 'home')) return
+    const heard = new Set<string>(((t.state as any)?.heard ?? []) as string[])
+    const late = (await saidTo(t)).filter((m) => !heard.has(m.id))
+    if (!late.length) return
+    const who = await store.getUser(t.created_by)
+    const u: UserCtx = { uid: t.created_by, name: who?.name ?? String(t.params.user_name ?? ''), sid: null }
+    const doc = t.doc_id ? await store.getDocument(t.doc_id) : null
+    if (t.doc_id && !doc) return
+    const text = late.map((m) => m.text).join('\n\n')
+    const params = { instruction: text, mode: t.params.mode === 'direct' ? 'direct' : 'review', lang: t.params.lang ?? 'en', decide: t.params.decide === 'auto' ? 'auto' : 'confirm' }
+    const kind = t.doc_id ? 'edit' : 'home'
+    const next =
+      (await createModelTask(doc, u, kind, params, text, { choice: choiceOf(t.params), effort: (t.params.effort as string) || null }).catch(() => null)) ??
+      (await createModelTask(doc, u, kind, params, text).catch(() => null))
+    if (!next) return
+    const msg = L('你在我做的时候说的话，那个任务来不及用上，我另起一个接着做。')
+    if (t.doc_id) await store.addChat({ id: rid('m'), doc_id: t.doc_id, role: 'agent', user_id: null, text: String(msg), i18n: msg.toJSON(), task_id: next.id })
+    else await store.addHome({ id: rid('h'), user_id: t.created_by, role: 'agent', text: String(msg), i18n: msg.toJSON(), task_id: next.id })
+  }
+
+  // ---- a person's own agent: one conversation for all their papers
+  /** the papers' names, for links */
+  async function paperNames(docIds: Array<string | null>) {
+    const out = new Map<string, { title: string; project_id: string }>()
+    for (const id of new Set(docIds.filter((x): x is string => !!x))) {
+      const d = await store.getDocument(id)
+      const p = d && (await store.getProject(d.project_id))
+      if (d && p) out.set(id, { title: (await store.listDocuments(p.id)).length > 1 ? `${p.title} / ${d.title}` : p.title, project_id: p.id })
+    }
+    return out
+  }
+  on('GET', '/v1/home', async (ctx) => {
+    const u = await user(ctx)
+    const [messages, tasks] = await Promise.all([store.listHome(u.uid, 200), store.listTasksByUser(u.uid, { limit: 300 })])
+    const sent = new Set(messages.flatMap((m) => (m.data?.sent ?? []).map((x) => x.task_id).filter(Boolean)))
+    const shown = [...tasks.filter((t) => t.doc_id === null).slice(0, 20), ...tasks.filter((t) => sent.has(t.id))]
+    const names = await paperNames(shown.map((t) => t.doc_id))
+    const views = []
+    for (const t of shown) {
+      const ps = t.doc_id ? await store.listProposals(t.doc_id, { taskId: t.id }) : []
+      const n = (st: string) => ps.filter((p) => p.status === st).length
+      views.push({ ...taskView(t), paper: t.doc_id ? (names.get(t.doc_id) ?? null) : null, review: ps.length ? { pending: n('pending'), accepted: n('accepted'), rejected: n('rejected') } : null })
+    }
+    return { messages, tasks: views }
+  })
+  /** A request to the person's own agent; said while it works on one, it goes to that one. */
+  on('POST', '/v1/home/chat', async (ctx) => {
+    const u = await user(ctx)
+    const body = (await ctx.body()) ?? {}
+    const text = String(body.text ?? '').trim()
+    if (!text || text.length > 20_000) throw new HttpError(400, L('消息需要 1 到 {0} 个字符', '20000'))
+    const live = (await store.listTasksByUser(u.uid, { limit: 50 })).find((t) => t.doc_id === null && (t.status === 'running' || t.status === 'queued'))
+    const say = (reply: LocalMsg, task_id: string | null = null) => store.addHome({ id: rid('h'), user_id: u.uid, role: 'agent', text: String(reply), i18n: reply.toJSON(), task_id })
+    if (body.command === 'stop' || parseIntent(text).kind === 'stop') {
+      const mine = await store.addHome({ id: rid('h'), user_id: u.uid, role: 'user', text, task_id: null })
+      if (!live) return { messages: [mine, await say(L('现在没有正在进行的任务。'))] }
+      await stopTask(live)
+      return { messages: [mine, await say(L('已停止。它已经交给各篇论文的请求不受影响，在那篇论文里可以单独停止。'), live.id)] }
+    }
+    if (live?.status === 'running') return { messages: [await store.addHome({ id: rid('h'), user_id: u.uid, role: 'user', text, task_id: live.id })], steered: live.id }
+    const mine = await store.addHome({ id: rid('h'), user_id: u.uid, role: 'user', text, task_id: null })
+    let reply
+    try {
+      const t = await createModelTask(null, u, 'home', { instruction: text, lang: ctx.lang }, text, pickOf(body))
+      reply = t
+        ? await say(L('好的，我请 {0} 来做。{1}{2}', modelLabel(t), L('它能看你所有的论文；要改的交给各篇论文去做，改动都会作为提议，等你在那篇论文里审阅。'), whereText(t)), t.id)
+        : await say(L('还没有可用的模型：在头像菜单「我的连接」里加一把自己的 key，或者在你的电脑上启动 agent。在那之前我只能查找替换，例如“方法 → 分析框架”。'))
+    } catch (err) {
+      reply = await say(L('没有执行：{0}', err instanceof HttpError && err.msg ? err.msg : String((err as Error)?.message ?? err)))
+    }
+    return { messages: [mine, reply] }
+  })
+
+  /**
+   * What happened since the person was last here, in all their papers: what the agent finished,
+   * what waits for them, what co-authors did, what it learned. Counted, not written by a model.
+   */
+  on('GET', '/v1/me/briefing', async (ctx) => {
+    const u = await user(ctx)
+    const asked = Date.parse(ctx.query.get('since') ?? '')
+    const since = new Date(Number.isFinite(asked) ? Math.max(asked, Date.now() - 60 * 86400_000) : Date.now() - 7 * 86400_000).toISOString()
+    const [projects, mine, memories] = await Promise.all([store.listProjects(u.uid), store.listTasksByUser(u.uid, { since }), store.listMemories(u.uid)])
+    const papers = []
+    for (const p of projects.slice(0, 100)) {
+      for (const d of (await store.listDocuments(p.id)).filter((x) => x.state === 'ready')) {
+        const [props, chat, hist] = await Promise.all([store.listProposals(d.id), store.listChat(d.id, 200), store.history(d.id, 200)])
+        const done = mine.filter((t) => t.doc_id === d.id && TERMINAL.includes(t.status) && t.status !== 'cancelled')
+        const others = new Map<string, { name: string; edits: number; asked: number }>()
+        const other = (name: string) => others.get(name) ?? (others.set(name, { name, edits: 0, asked: 0 }), others.get(name)!)
+        for (const h of hist) if (h.kind === 'human' && h.last_at > since && h.user_name && h.user_name !== u.name) other(h.user_name).edits++
+        for (const m of chat) if (m.role === 'user' && m.created_at > since && m.user_id !== u.uid && m.user_name) other(m.user_name).asked++
+        const canDecide = p.role === 'owner' || p.role === 'editor'
+        const item = {
+          doc_id: d.id,
+          project_id: p.id,
+          title: p.title,
+          /** proposals waiting for a decision */
+          waiting: canDecide ? props.filter((x) => x.status === 'pending').length : 0,
+          /** the agent's work for this person, finished since */
+          finished: done.filter((t) => t.status === 'completed' || t.status === 'partial').length,
+          failed: done.filter((t) => t.status === 'failed').length,
+          /** co-authors: their edits and requests since */
+          others: [...others.values()],
+          /** this person's agent's proposals that co-authors decided on since */
+          decided_by_others: props.filter((x) => x.decided_at && x.decided_at > since && x.decided_by && x.decided_by !== u.uid && mine.some((t) => t.id === x.task_id)).length,
+        }
+        if (item.waiting || item.finished || item.failed || item.others.length || item.decided_by_others) papers.push(item)
+      }
+    }
+    return {
+      since,
+      papers,
+      learned: memories.filter((m) => m.source === 'learned' && m.created_at > since).map((m) => m.text),
+      home: mine.filter((t) => t.doc_id === null && t.status === 'completed').length,
+    }
+  })
+
+  // ---- the person's own agent at work: their papers, read as they may; requests handed to them
+  async function homeTask(ctx: Ctx) {
+    const { t } = await agentTask(ctx, ctx.params.taskId)
+    if (t.doc_id || !t.created_by) throw new HttpError(404, L('任务不存在'))
+    return t as Task & { created_by: string }
+  }
+  const paperFor = async (uid: string, docId: string, need: Need) => {
+    const doc = await docOr404(docId)
+    return { doc, role: await projectAccess({ uid, name: '', sid: null }, doc.project_id, need) }
+  }
+  /** The person's papers, their conversation with their own agent, and their preferences. */
+  on('GET', '/v1/tasks/:taskId/home', async (ctx) => {
+    const t = await homeTask(ctx)
+    const lang = String(t.params.lang ?? 'en')
+    const [projects, memories, home, tasks] = await Promise.all([store.listProjects(t.created_by), store.listMemories(t.created_by), store.listHome(t.created_by, 200), store.listTasksByUser(t.created_by, { limit: 300 })])
+    const papers = []
+    for (const p of projects.slice(0, 100)) {
+      const docs = (await store.listDocuments(p.id)).filter((x) => x.state === 'ready')
+      for (const d of docs) {
+        const [chat, waiting] = await Promise.all([store.listChat(d.id, 40), store.listProposals(d.id, { status: ['pending'] })])
+        const ask = [...chat].reverse().find((m) => m.role === 'user')
+        papers.push({
+          id: d.id,
+          title: docs.length > 1 ? `${p.title} / ${d.title}` : p.title,
+          role: p.role,
+          owner: p.owner_name,
+          updated_at: p.updated_at,
+          pending: waiting.length,
+          last: ask ? { text: excerpt(ask.text, 160), by: ask.user_name ?? '', at: ask.created_at } : null,
+        })
+      }
+    }
+    // the conversation before this request; each reply with what became of the requests it handed on
+    let ask = -1
+    for (let i = home.length - 1; i >= 0; i--)
+      if (home[i].role === 'user' && !home[i].task_id && home[i].text.trim() === String(t.params.instruction ?? '').trim()) {
+        ask = i
+        break
+      }
+    const kept = home.filter((m, i) => i !== ask && m.task_id !== t.id)
+    const last = new Map<string, number>()
+    kept.forEach((m, i) => m.task_id && last.set(m.task_id, i))
+    const byId = new Map(tasks.map((x) => [x.id, x]))
+    const names = await paperNames(kept.flatMap((m) => (m.data?.sent ?? []).map((x) => x.doc_id)))
+    const history = []
+    for (const [i, m] of kept.entries()) {
+      if (m.role === 'user') {
+        history.push({ at: m.created_at, who: 'person' as const, text: m.text })
+        continue
+      }
+      if (m.task_id && last.get(m.task_id) !== i) continue
+      const sent = []
+      for (const x of m.data?.sent ?? []) {
+        const sub = x.task_id ? byId.get(x.task_id) : undefined
+        sent.push({ paper: names.get(x.doc_id)?.title ?? x.doc_id, error: x.error ?? null, task: sub && sub.doc_id ? outcomeOf(sub, await store.listProposals(sub.doc_id, { taskId: sub.id })) : null })
+      }
+      history.push({ at: m.created_at, who: 'agent' as const, text: m.i18n ? render(m.i18n, lang) : m.text, sent })
+    }
+    return { papers, history, preferences: memories.map((m) => m.text) }
+  })
+  /** The text files of a paper the person may read. */
+  on('GET', '/v1/tasks/:taskId/papers/:docId/files', async (ctx) => {
+    const t = await homeTask(ctx)
+    await paperFor(t.created_by, ctx.params.docId, 'view')
+    const { room } = await readyRoom(ctx.params.docId)
+    return {
+      main: mainFile(room.doc)?.path ?? null,
+      files: listFiles(room.doc)
+        .filter((f) => f.kind === 'text')
+        .map((f) => ({ ...f, text: fileById(room.doc, f.id)!.text!.toString() })),
+    }
+  })
+  /** A paper's conversation with its agent, for the person's own agent to read. */
+  on('GET', '/v1/tasks/:taskId/papers/:docId/history', async (ctx) => {
+    const t = await homeTask(ctx)
+    await paperFor(t.created_by, ctx.params.docId, 'view')
+    const { history, props } = await paperHistory(ctx.params.docId, String(t.params.lang ?? 'en'), null)
+    return { history, pending: props.filter((p) => p.status === 'pending').length }
+  })
+  /**
+   * Requests the person's own agent hands to papers (only ones they may edit): each a request
+   * in that paper's conversation, done there by its agent, its changes proposals to review.
+   */
+  on('POST', '/v1/tasks/:taskId/dispatch', async (ctx) => {
+    const t = await homeTask(ctx)
+    const body = (await ctx.body()) ?? {}
+    if (t.status !== 'running' || Number(body.task_epoch) !== t.epoch) return { denied: t.status !== 'running' ? 'task_not_running' : 'stale_epoch' }
+    const who = await store.getUser(t.created_by)
+    const u: UserCtx = { uid: t.created_by, name: who?.name ?? String(t.params.user_name ?? ''), sid: null }
+    const lang = String(t.params.lang ?? 'en')
+    const sent = []
+    for (const r of (Array.isArray(body.requests) ? body.requests : []).slice(0, 30)) {
+      const docId = String(r?.doc_id ?? '')
+      const text = String(r?.text ?? '').trim().slice(0, 20_000)
+      try {
+        if (!text) throw new HttpError(400, L('消息需要 1 到 {0} 个字符', '20000'))
+        const { doc } = await paperFor(u.uid, docId, 'edit')
+        if (doc.state !== 'ready') throw new HttpError(409, L('项目正在导入'))
+        const params = { instruction: text, mode: 'review', lang, decide: 'confirm', parent: t.id }
+        const task =
+          (await createModelTask(doc, u, 'edit', params, text, { choice: choiceOf(t.params), effort: (t.params.effort as string) || null }).catch(() => null)) ??
+          (await createModelTask(doc, u, 'edit', params, text))
+        if (!task) throw new HttpError(400, L('还没有可用的模型：在头像菜单「我的连接」里加一把自己的 key，或者在你的电脑上启动 agent。在那之前我只能查找替换，例如“方法 → 分析框架”。'))
+        await store.addChat({ id: rid('m'), doc_id: doc.id, role: 'user', user_id: u.uid, text, task_id: null, data: { from_home: t.id } })
+        const ack = L('好的，我请 {0} 来做。{1}{2}', modelLabel(task), L('改动会先作为提议标在源稿里，等你逐处审阅。'), whereText(task))
+        await store.addChat({ id: rid('m'), doc_id: doc.id, role: 'agent', user_id: null, text: String(ack), i18n: ack.toJSON(), task_id: task.id })
+        sent.push({ doc_id: doc.id, task_id: task.id, error: null })
+      } catch (err) {
+        sent.push({ doc_id: docId, task_id: null, error: err instanceof HttpError && err.msg ? render(err.msg, lang) : String((err as Error)?.message ?? err) })
+      }
+    }
+    return { sent }
+  })
+
+  // ---- the agent tries its draft before it proposes anything
+  /** the pages of each task's last try, for reading one of them (kept an hour) */
+  const tries = new Map<string, { pages: string[]; at: number }>()
+  const pagesInLog = (log: string) => Number(/Output written on .*?\((\d+) pages?/s.exec(log)?.[1] ?? 0) || null
+  /** what is on a page, in a few lines: how it starts and ends, headings, captions */
+  const layoutOf = (text: string, i: number, lineCounts: number[]) => {
+    const lines = text.split('\n').map((l) => l.trim()).filter(Boolean)
+    const sorted = [...lineCounts].sort((a, b) => a - b)
+    const typical = sorted[Math.floor(sorted.length / 2)] || lines.length || 1
+    return {
+      page: i + 1,
+      starts: excerpt(lines.slice(0, 2).join(' '), 120),
+      ends: excerpt(lines.slice(-2).join(' '), 120),
+      headings: lines.filter((l) => /^(\d+(\.\d+)*|[A-Z](\.\d+)*)\.?\s+\p{Lu}/u.test(l) && l.length < 90).slice(0, 8),
+      captions: lines.filter((l) => /^(Figure|Fig\.|Table|Algorithm|Listing|图|表|Abbildung|Tabelle)\s*\d+[.:：]?/i.test(l)).map((l) => excerpt(l, 90)).slice(0, 8),
+      /** lines on this page against a typical page: how full it is */
+      fill: Math.round((lines.length / typical) * 100) / 100,
+    }
+  }
+  const issueView = (x: { file: string | null; line: number | null; message: string }) => ({ file: x.file, line: x.line, message: excerpt(x.message, 240) })
+
+  /**
+   * The agent's draft, typeset: the project with its edits applied to a copy (nobody's text
+   * changes), compiled on its own (no fast-preview session kept). Back come the pages, errors,
+   * overfull lines, other warnings, and what is on each page.
+   */
+  on('POST', '/v1/tasks/:taskId/try', async (ctx) => {
+    const t = paper((await agentTask(ctx, ctx.params.taskId)).t)
+    if (t.status !== 'running') throw new HttpError(409, 'task_not_running')
+    const body = (await ctx.body()) ?? {}
+    const { room } = await readyRoom(t.doc_id)
+    const snap = snapshot(room.doc)
+    const skipped: Array<{ path: string; find: string; reason: string }> = []
+    let applied = 0
+    for (const e of (Array.isArray(body.edits) ? body.edits : []).slice(0, 300)) {
+      const p = String(e?.path ?? '')
+      const find = String(e?.find ?? '')
+      const f = snap.texts.find((x) => x.path === p)
+      const hit = f && find ? locateText(f.text, find) : ({ error: 'not_found' } as const)
+      if (!f || 'error' in hit) {
+        skipped.push({ path: p, find: excerpt(find, 80), reason: !f ? 'no such file' : 'error' in hit ? hit.error : '' })
+        continue
+      }
+      f.text = f.text.slice(0, hit.at) + String(e?.replace ?? '') + f.text.slice(hit.at + hit.match.length)
+      applied++
+    }
+    for (const n of (Array.isArray(body.files) ? body.files : []).slice(0, 20)) {
+      const p = normalizePath(String(n?.path ?? ''))
+      if (p && isTextPath(p) && !snap.texts.some((x) => x.path === p)) snap.texts.push({ path: p, text: String(n?.content ?? '') })
+    }
+    const r = await tex.compile(`${t.doc_id}.agent`, snap, blobs, { fast: false })
+    const texts = r.pdf ? await tex.pageTexts(r.pdf).catch(() => null) : null
+    const now = Date.now()
+    for (const [k, v] of tries) if (now - v.at > 3600_000) tries.delete(k)
+    if (texts) tries.set(t.id, { pages: texts, at: now })
+    const counts = (texts ?? []).map((x) => x.split('\n').filter((l) => l.trim()).length)
+    return {
+      ok: r.ok,
+      ms: r.ms,
+      applied,
+      skipped,
+      pages: texts?.length ?? pagesInLog(r.log),
+      errors: r.issues.filter((x) => x.level === 'error').slice(0, 20).map(issueView),
+      overfull: r.issues.filter((x) => x.level === 'badbox' && /^Overfull/.test(x.message)).slice(0, 40).map(issueView),
+      warnings: r.issues.filter((x) => x.level === 'warning').slice(0, 20).map(issueView),
+      layout: texts ? texts.map((x, i) => layoutOf(x, i, counts)) : null,
+    }
+  })
+  /** One page of the task's last try, as text. */
+  on('GET', '/v1/tasks/:taskId/try/pages/:n', async (ctx) => {
+    const { t } = await agentTask(ctx, ctx.params.taskId)
+    const got = tries.get(t.id)
+    const n = Number(ctx.params.n)
+    if (!got || !(n >= 1 && n <= got.pages.length)) throw new HttpError(404, 'no such page in the last try')
+    return { page: n, pages: got.pages.length, text: got.pages[n - 1].slice(0, 20_000) }
+  })
+
+  /** Carry out a plan of decisions as `u`: each proposal accepted or rejected (a comment is kept as a note). */
+  async function runPlan(m: ChatMessage, u: UserCtx, lang: string) {
+    const plan = m.data!.plan!
+    let accepted = 0
+    let rejected = 0
+    let failed = 0
+    for (const it of plan.items)
+      for (const id of it.ids) {
+        try {
+          if (it.action === 'accept') await acceptProposal(u.uid, id)
+          else await rejectProposal(u, id, it.comment, lang, null, false)
+          it.action === 'accept' ? accepted++ : rejected++
+        } catch {
+          failed++
+        }
+      }
+    await store.setChatData(m.id, { ...m.data, plan: { ...plan, status: 'done', by: u.uid, by_name: u.name, result: { accepted, rejected, failed } } })
+    log('plan done', { docId: m.doc_id, accepted, rejected, failed })
+    return (await store.getChat(m.id))!
+  }
+
+  /**
+   * Decisions the requester asked for in words ("accept all the dash changes"), picked out by the
+   * agent: a card in the chat to confirm, or carried out at once if they said to go ahead.
+   */
+  on('POST', '/v1/tasks/:taskId/plan', async (ctx) => {
+    const t = paper((await agentTask(ctx, ctx.params.taskId)).t)
+    const body = (await ctx.body()) ?? {}
+    const pending = new Set((await store.listProposals(t.doc_id)).filter((p) => p.status === 'pending').map((p) => p.id))
+    const used = new Set<string>()
+    const items: DecisionPlan['items'] = []
+    for (const x of (Array.isArray(body.items) ? body.items : []).slice(0, 50)) {
+      const action = x?.action === 'accept' || x?.action === 'reject' ? x.action : null
+      const ids = (Array.isArray(x?.ids) ? x.ids : []).map(String).filter((id: string) => pending.has(id) && !used.has(id) && !!used.add(id))
+      const comment = action === 'reject' && typeof x?.comment === 'string' && x.comment.trim() ? x.comment.trim().slice(0, 2000) : null
+      if (action && ids.length) items.push({ ids, action, comment })
+    }
+    if (!items.length) return { message: null }
+    const text = String(body.text ?? '').trim().slice(0, 6000)
+    const fallback = L('按你说的，这些提议这样处理：')
+    let message = await store.addChat({ id: rid('m'), doc_id: t.doc_id, role: 'agent', user_id: null, text: text || String(fallback), i18n: text ? null : fallback.toJSON(), task_id: t.id, data: { plan: { items, status: 'waiting', for: t.created_by ?? '' } } })
+    const by = t.created_by
+    if (t.params.decide === 'auto' && by) message = await withLock('plan:' + message.id, () => runPlan(message, { uid: by, name: String(t.params.user_name ?? ''), sid: null }, String(t.params.lang ?? 'en')))
+    return { message }
   })
 
   on('POST', '/v1/worker/claim', async (ctx) => {
     const a = await agentOf(ctx)
     if (!a.global) await store.seenAgentToken(a.tokenId, {})
-    return { task: await store.claimTask(a.global ? { local: false } : { local: true, userId: a.uid }), ...(a.global ? {} : takeRescan(a.tokenId)) }
+    return { task: await store.claimTask(a.global ? { local: false, staleMs } : { local: true, userId: a.uid, staleMs }), ...(a.global ? {} : takeRescan(a.tokenId)) }
   })
 
   /** A person's agent checks in: which computer, and which models it has there. */
@@ -2856,7 +3542,7 @@ export function createApp(store: Store, cfg: AppConfig) {
     const opId = String(body.op_id ?? '')
     if (!opId) throw new HttpError(400, 'op_id required')
     return onTask(ctx.params.taskId, async () => {
-      const t = await taskOr404(ctx.params.taskId)
+      const t = paper(await taskOr404(ctx.params.taskId))
       if (t.status !== 'running' || t.epoch !== Number(body.task_epoch)) {
         return { denied: t.epoch !== Number(body.task_epoch) ? 'stale_epoch' : 'task_not_running' }
       }
@@ -2868,7 +3554,7 @@ export function createApp(store: Store, cfg: AppConfig) {
   })
 
   on('POST', '/v1/tasks/:taskId/ops/:opId/commit', async (ctx) => {
-    const { t } = await agentTask(ctx, ctx.params.taskId)
+    const t = paper((await agentTask(ctx, ctx.params.taskId)).t)
     const body = (await ctx.body()) ?? {}
     const sid = String(body.session_id ?? '')
     const s = await store.getSession(sid)
@@ -2912,7 +3598,9 @@ export function createApp(store: Store, cfg: AppConfig) {
     if (body.report) patch.report = body.report
     const status = body.status as TaskStatus | undefined
     if (status && t.status !== 'cancelled' && TERMINAL.includes(status)) patch.status = status
-    return { task: await store.updateTask(t.id, patch) }
+    const task = await store.updateTask(t.id, patch)
+    if (task && patch.status && patch.status !== 'cancelled') await followUp(task).catch((err) => log('follow-up failed', { task: t.id, err: String(err?.message ?? err) }))
+    return { task: task && taskView(task) }
   })
 
   // ---------------------------------------------------------------- http plumbing

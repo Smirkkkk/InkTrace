@@ -14,6 +14,8 @@ import type { Invite, SignupCode, GithubLink, UserGithub, NewProposal, Proposal,
   Store,
   StoredReceipt,
   ChatMessage,
+  Memory,
+  HomeMessage,
   SignatureRow,
   Account,
   Member,
@@ -187,6 +189,31 @@ alter table signatures add column if not exists user_agent text;
 alter table signatures add column if not exists prev_hash text not null default '';
 alter table signatures add column if not exists record_hash text not null default '';
 alter table chat_messages add column if not exists i18n jsonb;
+alter table chat_messages add column if not exists data jsonb;
+create table if not exists user_memories (
+  id text primary key,
+  user_id text not null references users(id),
+  text text not null,
+  source text not null default 'said' check (source in ('said','learned')),
+  doc_id text,
+  created_at timestamptz not null default now()
+);
+create index if not exists user_memories_user_idx on user_memories(user_id, created_at);
+alter table tasks alter column doc_id drop not null;
+alter table tasks add column if not exists state jsonb;
+create index if not exists tasks_user_idx on tasks(created_by, created_at);
+create table if not exists home_messages (
+  seq bigserial primary key,
+  id text not null unique,
+  user_id text not null references users(id),
+  role text not null check (role in ('user','agent')),
+  text text not null,
+  i18n jsonb,
+  data jsonb,
+  task_id text,
+  created_at timestamptz not null default now()
+);
+create index if not exists home_messages_user_idx on home_messages(user_id, seq);
 alter table projects add column if not exists deleted_at timestamptz;
 alter table projects add column if not exists deleted_by text;
 create table if not exists project_invites (
@@ -614,21 +641,34 @@ export class PgStore implements Store {
     const r = await this.pool.query(`select * from tasks where doc_id = $1 order by created_at desc limit 100`, [docId])
     return r.rows.map(toTask)
   }
-  async claimTask(filter: { local?: boolean; userId?: string } = {}) {
+  async listTasksByUser(userId: string, opts: { since?: string; limit?: number } = {}) {
+    const r = await this.pool.query(
+      `select * from tasks where created_by = $1 and ($2::timestamptz is null or updated_at >= $2) order by created_at desc limit $3`,
+      [userId, opts.since ?? null, opts.limit ?? 300],
+    )
+    return r.rows.map(toTask)
+  }
+  async beatTask(id: string) {
+    const r = await this.pool.query(`update tasks set updated_at = now() where id = $1 returning *`, [id])
+    return r.rows[0] ? toTask(r.rows[0]) : null
+  }
+  async claimTask(filter: { local?: boolean; userId?: string; staleMs?: number } = {}) {
     try {
       const r = await this.pool.query(
-        `update tasks set status = 'running', updated_at = now()
+        `update tasks set status = 'running', updated_at = now(), epoch = case when status = 'running' then epoch + 1 else epoch end
           where id = (
             select t.id from tasks t
-             where t.status = 'queued'
+             where (t.status = 'queued' or (t.status = 'running' and t.updated_at < now() - $2::int * interval '1 millisecond'))
                and coalesce(t.params->>'source', '') ${filter.local ? "= 'local'" : "<> 'local'"}
                and ($1::text is null or t.created_by = $1)
-               and not exists (select 1 from tasks r where r.doc_id = t.doc_id and r.status = 'running')
+               and (t.status = 'running' or case when t.doc_id is null
+                     then not exists (select 1 from tasks r where r.doc_id is null and r.created_by = t.created_by and r.status = 'running')
+                     else not exists (select 1 from tasks r where r.doc_id = t.doc_id and r.status = 'running') end)
              order by t.created_at
              for update skip locked
              limit 1)
           returning *`,
-        [filter.userId ?? null],
+        [filter.userId ?? null, Math.round(filter.staleMs ?? 180_000)],
       )
       return r.rows[0] ? toTask(r.rows[0]) : null
     } catch (e: any) {
@@ -640,7 +680,7 @@ export class PgStore implements Store {
     const cols: string[] = []
     const vals: unknown[] = []
     for (const [k, v] of Object.entries(patch)) {
-      vals.push(k === 'progress' || k === 'report' || k === 'revert_report' ? JSON.stringify(v) : v)
+      vals.push(k === 'progress' || k === 'report' || k === 'revert_report' || k === 'state' ? JSON.stringify(v) : v)
       cols.push(`${k} = $${vals.length}`)
     }
     if (!cols.length) return this.getTask(id)
@@ -669,9 +709,56 @@ export class PgStore implements Store {
     await this.pool.query(`update receipts set reverted_at = now() where op_id = $1`, [opId])
   }
 
-  async addChat(m: Pick<ChatMessage, 'id' | 'doc_id' | 'role' | 'user_id' | 'text' | 'task_id'> & { i18n?: ChatMessage['i18n'] }) {
-    await this.pool.query(`insert into chat_messages(id, doc_id, role, user_id, text, i18n, task_id) values ($1,$2,$3,$4,$5,$6,$7)`, [m.id, m.doc_id, m.role, m.user_id, m.text, m.i18n ? JSON.stringify(m.i18n) : null, m.task_id])
-    return (await this.listChat(m.doc_id, 1))[0]
+  async addChat(m: Pick<ChatMessage, 'id' | 'doc_id' | 'role' | 'user_id' | 'text' | 'task_id'> & { i18n?: ChatMessage['i18n']; data?: ChatMessage['data'] }) {
+    await this.pool.query(`insert into chat_messages(id, doc_id, role, user_id, text, i18n, task_id, data) values ($1,$2,$3,$4,$5,$6,$7,$8)`, [
+      m.id,
+      m.doc_id,
+      m.role,
+      m.user_id,
+      m.text,
+      m.i18n ? JSON.stringify(m.i18n) : null,
+      m.task_id,
+      m.data ? JSON.stringify(m.data) : null,
+    ])
+    return (await this.getChat(m.id))!
+  }
+  async getChat(id: string) {
+    const r = await this.pool.query(`select c.id, c.doc_id, c.role, c.user_id, u.name as user_name, c.text, c.i18n, c.task_id, c.data, c.created_at from chat_messages c left join users u on u.id = c.user_id where c.id = $1`, [id])
+    return r.rows[0] ? ({ ...r.rows[0], created_at: iso(r.rows[0].created_at)! } as ChatMessage) : null
+  }
+  async setChatData(id: string, data: ChatMessage['data']) {
+    await this.pool.query(`update chat_messages set data = $2 where id = $1`, [id, data ? JSON.stringify(data) : null])
+  }
+  async addHome(m: Pick<HomeMessage, 'id' | 'user_id' | 'role' | 'text' | 'task_id'> & { i18n?: HomeMessage['i18n']; data?: HomeMessage['data'] }) {
+    const r = await this.pool.query(`insert into home_messages(id, user_id, role, text, i18n, data, task_id) values ($1,$2,$3,$4,$5,$6,$7) returning *`, [
+      m.id,
+      m.user_id,
+      m.role,
+      m.text,
+      m.i18n ? JSON.stringify(m.i18n) : null,
+      m.data ? JSON.stringify(m.data) : null,
+      m.task_id,
+    ])
+    const { seq: _seq, ...x } = r.rows[0]
+    return { ...x, created_at: iso(x.created_at)! } as HomeMessage
+  }
+  async listHome(userId: string, limit = 200) {
+    const r = await this.pool.query(`select * from (select * from home_messages where user_id = $1 order by seq desc limit $2) x order by seq`, [userId, limit])
+    return r.rows.map(({ seq: _seq, ...x }) => ({ ...x, created_at: iso(x.created_at)! }) as HomeMessage)
+  }
+  async setHomeData(id: string, data: HomeMessage['data']) {
+    await this.pool.query(`update home_messages set data = $2 where id = $1`, [id, data ? JSON.stringify(data) : null])
+  }
+  async listMemories(userId: string) {
+    const r = await this.pool.query(`select * from user_memories where user_id = $1 order by created_at, id`, [userId])
+    return r.rows.map((x) => ({ ...x, created_at: iso(x.created_at)! }) as Memory)
+  }
+  async addMemory(m: Omit<Memory, 'created_at'>) {
+    const r = await this.pool.query(`insert into user_memories(id, user_id, text, source, doc_id) values ($1,$2,$3,$4,$5) returning *`, [m.id, m.user_id, m.text, m.source, m.doc_id])
+    return { ...r.rows[0], created_at: iso(r.rows[0].created_at)! } as Memory
+  }
+  async deleteMemory(userId: string, id: string) {
+    await this.pool.query(`delete from user_memories where user_id = $1 and id = $2`, [userId, id])
   }
   async addSignature(s: Omit<SignatureRow, 'created_at' | 'removed_at'>) {
     await this.pool.query(
@@ -692,7 +779,7 @@ export class PgStore implements Store {
   }
   async listChat(docId: string, limit = 200) {
     const r = await this.pool.query(
-      `select * from (select c.seq, c.id, c.doc_id, c.role, c.user_id, u.name as user_name, c.text, c.i18n, c.task_id, c.created_at
+      `select * from (select c.seq, c.id, c.doc_id, c.role, c.user_id, u.name as user_name, c.text, c.i18n, c.task_id, c.data, c.created_at
          from chat_messages c left join users u on u.id = c.user_id where c.doc_id = $1 order by c.seq desc limit $2) x order by seq`,
       [docId, limit],
     )

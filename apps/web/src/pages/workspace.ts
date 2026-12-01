@@ -35,6 +35,7 @@ import { api, auth, uploadFile, withToken, wsBase, ApiError } from '../api'
 import { createEditor, type AuthorMark } from '../editor'
 import { createReview, type ProposalView } from '../review'
 import { createPdfReview } from '../pdfreview'
+import { memoryDialog } from '../memory'
 import { myModelsDialog } from '../mymodels'
 import { connectThisComputer, desktop, untilOnline } from '../desktop'
 import { githubDialog } from '../github'
@@ -57,11 +58,21 @@ interface Doc {
   created_at: string
   github?: { repo: string } | null
 }
+/** a tool the agent used in a step (see services/agent-worker/src/agent.ts) */
+interface StepAction {
+  tool: string
+  path?: string
+  text?: string
+  from?: number
+  to?: number
+  page?: number
+}
+type StepSaw = { ok: boolean; pages: number | null; overfull: number; errors: number } | null
 interface Task {
   id: string
   title: string
   status: 'queued' | 'running' | 'completed' | 'partial' | 'cancelled' | 'failed'
-  progress: { applied?: number; total?: number; current_path?: string | null; current_file?: string; current_offset?: number; waiting?: boolean }
+  progress: { applied?: number; total?: number; current_path?: string | null; current_file?: string; current_offset?: number; waiting?: boolean; step?: number; steps?: number; note?: string; doing?: StepAction[] }
   report: Record<string, any> | null
   revert_report: Record<string, any> | null
   reverted_at: string | null
@@ -1838,8 +1849,16 @@ export async function renderWorkspace(mount: HTMLElement, projectId: string, doc
   every(4000, () => !body.classList.contains('no-right') && refreshTab())
 
   // ------------------------------------------------------------ agent chat
+  /** decisions on proposals asked for in words, waiting for a person (or done) */
+  interface Plan {
+    items: Array<{ ids: string[]; action: 'accept' | 'reject'; comment: string | null }>
+    status: 'waiting' | 'done' | 'cancelled'
+    by_name?: string | null
+    result?: { accepted: number; rejected: number; failed: number } | null
+  }
   interface Msg {
     i18n?: { key: string; params: unknown[] } | null
+    data?: { plan?: Plan; from_home?: string } | null
     id: string
     role: 'user' | 'agent'
     user_id: string | null
@@ -1919,6 +1938,11 @@ export async function renderWorkspace(mount: HTMLElement, projectId: string, doc
       .join('')
   }
 
+  /** what the agent did in a step, in the reader's language */
+  const stepAction = (a: StepAction) =>
+    a.tool === 'compile' ? tr('编译') : a.tool === 'outline' ? tr('看大纲') : a.tool === 'search' ? tr('搜索“{0}”', a.text ?? '') : a.tool === 'read' ? tr('读 {0} 第 {1}–{2} 行', a.path ?? '', a.from ?? 1, a.to ?? a.from ?? 1) : a.tool === 'page' ? tr('看第 {0} 页', a.page ?? 1) : String(a.tool)
+  const stepSaw = (s: NonNullable<StepSaw>) =>
+    !s.ok ? tr('编译失败') : [s.pages ? tr('{0} 页', s.pages) : '', s.overfull ? tr('{0} 处 overfull', s.overfull) : '', s.errors ? tr('{0} 个错误', s.errors) : ''].filter(Boolean).join('，')
   const taskCard = (t: Task) => {
     const p = t.progress ?? {}
     const v = reviewTotals(t)
@@ -1930,12 +1954,20 @@ export async function renderWorkspace(mount: HTMLElement, projectId: string, doc
     const pct = total ? Math.round((100 * done) / total) : t.status === 'completed' ? 100 : 0
     const active = t.status === 'queued' || t.status === 'running'
     const [label, cls] = t.reverted_at ? [tr('已撤回'), ''] : STATUS[t.status]
+    // a task the agent worked on in steps: where it is now, and what each step did
+    const steps = (Array.isArray(t.report?.steps) ? t.report.steps : []) as Array<{ step: number; note: string; did: StepAction[]; saw: StepSaw }>
+    const did = (xs: StepAction[] | undefined) => esc((Array.isArray(xs) ? xs : []).map(stepAction).join(' · '))
+    const now = active && p.step ? `<div class="t-step">${tr('第 {0} 步：{1}', p.step, esc(String(p.note ?? '')))} <span class="muted small">${did(p.doing)}</span></div>` : ''
+    const stepList = steps.length
+      ? `<details class="t-steps" ${keepOpen('steps:' + t.id)}><summary>${tr('做了 {0} 步', steps.length)}</summary><ol>${steps.map((x) => `<li>${esc(x.note)} <span class="muted small">${did(x.did)}${x.saw ? ' → ' + esc(stepSaw(x.saw)) : ''}</span></li>`).join('')}</ol></details>`
+      : ''
     return `<div class="task-card st-${t.status}" data-id="${esc(t.id)}">
-      <div class="t-head"><strong>${esc(taskTitle(t))}</strong><span class="chip ${cls}">${label}</span></div>
+      <div class="t-head"><strong>${esc(taskTitle(t))}</strong>${t.params?.parent ? `<span class="chip sm">${icon('spark')}${tr('来自我的 agent')}</span>` : ''}<span class="chip ${cls}">${label}</span></div>
       <div class="t-owner">${icon('user')}${tr('责任人：')}<b>${esc(nameOf(t.created_by))}</b><span class="muted">${tr('（指派 agent 的人；agent 的每处修改都记在这个人名下）')}</span></div>
       ${mdl ? `<div class="t-model">${icon('spark')}<span>${esc(mdl)}</span><span class="where ${t.params?.vendor ? 'out' : 'here'}">${esc(t.params?.where === 'local' ? (t.params?.vendor ? tr('从你的电脑发给 {0}', String(t.params.vendor)) : tr('在你的电脑上')) : whereLabel(String(t.params?.vendor ?? '')))}</span>${t.params?.where === 'local' && t.params?.host ? `<span class="muted small">${icon('laptop')}${esc(String(t.params.host))}</span>` : t.params?.where === 'key' ? `<span class="muted small">${icon('key')}${tr('你的 key')}</span>` : ''}${rv ? `<span class="chip sm">${tr('审阅')}</span>` : `<span class="chip sm">${tr('直接改')}</span>`}</div>` : rv ? `<div class="t-model"><span class="chip sm">${tr('审阅')}</span></div>` : ''}
       <div class="t-meta"><div class="meter"><i style="width:${pct}%"></i></div><span class="num">${done} / ${total || '—'}</span></div>
       <div class="t-note">${note(t)}</div>
+      ${now}${stepList}
       <div class="t-actions">
         ${active ? `<button class="btn sm danger" data-act="stop">${icon('stop')}${tr('停止')}</button>` : ''}
         ${v.pending ? `<button class="btn sm primary" data-act="review">${icon('check')}${tr('去审阅（{0}）', v.pending)}</button>` : ''}
@@ -1955,6 +1987,43 @@ export async function renderWorkspace(mount: HTMLElement, projectId: string, doc
       : `${tr('你好，我是 InkTrace agent。我直接修改这个项目的 LaTeX 源稿，每一处修改都记在我的名下，你可以随时让我停止，或撤回整个任务、其中一项。')}<br>${tr('现在还没有接入语言模型，我能做的是在整个项目里查找替换。命令、注释和 \\label、\\cite 这类参数我不会碰；有人正在输入的段落我先跳过。')}`
     return `<li class="msg agent"><span class="avatar ai">${icon('spark')}</span><div class="bubble"><div class="who">agent</div>${text}</div></li>`
   }
+  /** decisions asked for in words: go ahead without a card from now on (this browser) */
+  const DECIDE = 'inktrace.decide'
+  let proposalsById = new Map<string, ProposalView>()
+  /** lists opened in the chat (a plan's pieces, a task's steps): they stay open when it is drawn again */
+  const keptOpen = new Set<string>()
+  const keepOpen = (key: string) => `data-keep-open="${esc(key)}"${keptOpen.has(key) ? ' open' : ''}`
+  const planCard = (id: string, plan: Plan) => {
+    const count = (a: 'accept' | 'reject') => plan.items.filter((x) => x.action === a).reduce((n, x) => n + x.ids.length, 0)
+    const piece = (pid: string) => {
+      const p = proposalsById.get(pid)
+      if (!p) return ''
+      const open = p.status === 'pending' ? ` <button type="button" class="link" data-plan-show="${esc(pid)}">${tr('定位')}</button>` : ''
+      return `<li>${p.before ? `<del>${esc(p.before)}</del>` : ''}${p.after ? `<ins>${esc(p.after)}</ins>` : ''} <span class="muted small">${esc(p.path)}${p.line ? ':' + p.line : ''}</span>${open}</li>`
+    }
+    const items = plan.items
+      .map(
+        (x, i) => `<li class="plan-item">
+          <span class="chip sm ${x.action === 'accept' ? 'ok' : 'warn'}">${x.action === 'accept' ? tr('接受 {0} 处', x.ids.length) : tr('拒绝 {0} 处', x.ids.length)}</span>
+          ${x.comment ? `<span class="small">${tr('意见：{0}', esc(x.comment))}</span>` : ''}
+          <details ${keepOpen(`${id}:${i}`)}><summary class="small">${tr('看是哪几处')}</summary><ol class="plan-pieces">${x.ids.map(piece).join('')}</ol></details>
+        </li>`,
+      )
+      .join('')
+    const foot =
+      plan.status === 'waiting'
+        ? canEdit
+          ? `<div class="plan-acts"><button type="button" class="btn sm primary" data-plan-go="${esc(id)}">${icon('check')}${tr('确认执行')}</button><button type="button" class="btn sm ghost" data-plan-cancel="${esc(id)}">${tr('取消')}</button>
+             <label class="small plan-auto"><input type="checkbox" data-plan-auto${localStorage.getItem(DECIDE) === 'auto' ? ' checked' : ''}> ${tr('以后直接执行，不用确认')}</label></div>`
+          : ''
+        : plan.status === 'done'
+          ? `<p class="muted small">${tr('{0} 确认执行：接受 {1} 处，拒绝 {2} 处', esc(plan.by_name ?? ''), plan.result?.accepted ?? 0, plan.result?.rejected ?? 0)}${plan.result?.failed ? ' · ' + tr('{0} 处没有成功（原文已改，或已经处理过）', plan.result.failed) : ''}</p>`
+          : `<p class="muted small">${tr('{0} 取消了', esc(plan.by_name ?? ''))}</p>`
+    // a summary only when there is more than one kind of decision to sum up
+    const sum = plan.items.length > 1 ? [count('accept') ? tr('接受 {0} 处', count('accept')) : '', count('reject') ? tr('拒绝 {0} 处', count('reject')) : ''].filter(Boolean).join(' · ') : ''
+    return `<div class="plan-card ${plan.status}"><div class="plan-h"><b>${tr('要处理的提议')}</b>${sum ? `<span class="muted small">${sum}</span>` : ''}</div><ul class="plan-items">${items}</ul>${foot}</div>`
+  }
+
   const renderChat = () => {
     const stick = chatLog.scrollHeight - chatLog.scrollTop - chatLog.clientHeight < 90
     const byId = new Map(tasks.map((t) => [t.id, t]))
@@ -1965,16 +2034,23 @@ export async function renderWorkspace(mount: HTMLElement, projectId: string, doc
         .map((m) => {
           if (m.role === 'user') {
             const mine = m.user_id === me.id
-            return `<li class="msg user${mine ? ' me' : ''}"><span class="avatar" style="--c:${userColor(m.user_id ?? '')}">${esc(initials(m.user_name ?? '?'))}</span><div class="bubble"><div class="who">${esc(m.user_name ?? tr('成员'))}${mine ? tr('（你）') : ''} · ${esc(ago(m.created_at))}</div>${fmt(m.text)}</div></li>`
+            // said while their request was being worked on (it went to that task), or handed here by their own agent
+            const tag = m.task_id ? `<span class="chip sm">${tr('给正在做的任务')}</span>` : m.data?.from_home ? `<span class="chip sm">${icon('spark')}${tr('来自我的 agent')}</span>` : ''
+            return `<li class="msg user${mine ? ' me' : ''}"><span class="avatar" style="--c:${userColor(m.user_id ?? '')}">${esc(initials(m.user_name ?? '?'))}</span><div class="bubble"><div class="who">${esc(m.user_name ?? tr('成员'))}${mine ? tr('（你）') : ''} · ${esc(ago(m.created_at))} ${tag}</div>${fmt(m.text)}</div></li>`
           }
           const t = m.task_id ? byId.get(m.task_id) : undefined
           const card = t && !carded.has(t.id) ? (carded.add(t.id), taskCard(t)) : ''
-          return `<li class="msg agent"><span class="avatar ai">${icon('spark')}</span><div class="bubble"><div class="who">agent · ${esc(ago(m.created_at))}</div>${fmt(m.i18n ? tr(m.i18n.key, ...m.i18n.params) : m.text)}${card}</div></li>`
+          return `<li class="msg agent"><span class="avatar ai">${icon('spark')}</span><div class="bubble"><div class="who">agent · ${esc(ago(m.created_at))}</div>${fmt(m.i18n ? tr(m.i18n.key, ...m.i18n.params) : m.text)}${m.data?.plan ? planCard(m.id, m.data.plan) : ''}${card}</div></li>`
         })
         .join('')
     if (stick) chatLog.scrollTop = chatLog.scrollHeight
     const running = tasks.some((t) => t.status === 'running' || t.status === 'queued')
     $('#chat-running').hidden = !running
+    // their own request is being worked on: what they say now goes to it
+    const mineRunning = tasks.some((t) => t.status === 'running' && t.kind === 'edit' && t.created_by === me.id)
+    $<HTMLTextAreaElement>('#chat-text').placeholder = mineRunning
+      ? tr('agent 正在做你的请求：现在说的话，它下一步就会看到（Shift + Enter 发送）')
+      : tr('告诉 agent 要改什么，例如：把“方法”替换为“分析框架”（Shift + Enter 发送，Enter 换行）')
   }
 
   const banner = $('#agent-banner')
@@ -1988,7 +2064,8 @@ export async function renderWorkspace(mount: HTMLElement, projectId: string, doc
     banner.hidden = false
     const p = t.progress ?? {}
     const thinking = (t.kind === 'edit' || t.kind === 'revise') && !p.total
-    banner.innerHTML = `<span class="pulse"></span><span>${thinking ? tr('{0} 正在读稿子、想怎么改…', esc(modelLabel(t.params))) + ' · ' + esc(taskTitle(t)) : tr('agent 正在修改 · {0} · {1}/{2}', esc(taskTitle(t)), p.applied ?? 0, p.total ?? '?')}</span>
+    const doing = thinking && p.step ? tr('{0} · 第 {1} 步 · {2}', esc(modelLabel(t.params)), p.step, esc(String(p.note ?? ''))) : ''
+    banner.innerHTML = `<span class="pulse"></span><span>${doing || (thinking ? tr('{0} 正在读稿子、想怎么改…', esc(modelLabel(t.params))) + ' · ' + esc(taskTitle(t)) : tr('agent 正在修改 · {0} · {1}/{2}', esc(taskTitle(t)), p.applied ?? 0, p.total ?? '?'))}</span>
       <button class="btn sm" id="follow" aria-pressed="${follow}">${follow ? tr('跟随中') : tr('跟随')}</button>
       <button class="btn sm" data-banner-stop="${esc(t.id)}">${icon('stop')}${tr('停止')}</button>`
     const target = p.current_file ? `${p.current_file}:${p.current_offset ?? 0}` : ''
@@ -2029,7 +2106,10 @@ export async function renderWorkspace(mount: HTMLElement, projectId: string, doc
     agentJson = json
     tasks = t.tasks
     messages = c.messages
-    if (p) review.set(p.proposals)
+    if (p) {
+      review.set(p.proposals)
+      proposalsById = new Map(p.proposals.map((x) => [x.id, x]))
+    }
     review.render()
     scheduleProposals(0)
     schedulePdfMarks(300)
@@ -2052,7 +2132,8 @@ export async function renderWorkspace(mount: HTMLElement, projectId: string, doc
     const scope = command || extra.issue ? null : selScope()
     if (scope) selDismissed = selKey()
     try {
-      const r = await api<{ messages: Msg[] }>(`/v1/docs/${docId}/chat`, { text, mode: agentMode, ...modelPick(), ...(command ? { command } : {}), ...(scope ? { scope } : {}), ...extra })
+      const decide = localStorage.getItem(DECIDE) === 'auto' ? { decide: 'auto' } : {}
+      const r = await api<{ messages: Msg[] }>(`/v1/docs/${docId}/chat`, { text, mode: agentMode, ...modelPick(), ...decide, ...(command ? { command } : {}), ...(scope ? { scope } : {}), ...extra })
       paintSelection()
       messages.push(...r.messages)
       agentJson = ''
@@ -2273,6 +2354,7 @@ export async function renderWorkspace(mount: HTMLElement, projectId: string, doc
         : ''
     menu.innerHTML = `<div class="m-head">${tr('选 agent 用的模型：只影响你自己发出的请求，随时可以换。')}</div>${groups}${effortRow}<div class="m-sep"></div>
       <button type="button" data-model-act="mine">${icon('key')}<span class="m-t">${tr('我的连接…')}</span></button>
+      <button type="button" data-model-act="memory">${icon('spark')}<span class="m-t">${tr('agent 记住的…')}</span></button>
       <button type="button" data-model-act="rescan">${icon('refresh')}<span class="m-t">${tr('重新检测')}</span></button>
       ${agentInfo.can_change && cur && cur.source.group === 'server' && cur.value !== projectDefault ? `<button type="button" data-model-act="default">${icon('check')}<span><span class="m-t">${tr('设为本项目默认')}</span><span class="m-d">${tr('其他人没选模型时用它')}</span></span></button>` : ''}`
   }
@@ -2318,6 +2400,9 @@ export async function renderWorkspace(mount: HTMLElement, projectId: string, doc
         }
       }
       myModelsDialog(() => loadAgent(), act === 'keys' ? 'keys' : null)
+    } else if (act === 'memory') {
+      $('#model-menu').hidden = true
+      memoryDialog()
     } else if (act === 'rescan') {
       const b = t.closest<HTMLButtonElement>('[data-model-act]')!
       b.disabled = true
@@ -2354,6 +2439,46 @@ export async function renderWorkspace(mount: HTMLElement, projectId: string, doc
   })
   loadAgent()
 
+  // the plan of decisions asked for in words
+  chatLog.addEventListener(
+    'toggle',
+    (e) => {
+      const d = e.target as HTMLDetailsElement
+      const key = d.dataset?.keepOpen
+      if (key) d.open ? keptOpen.add(key) : keptOpen.delete(key)
+    },
+    true,
+  )
+  chatLog.addEventListener('change', (e) => {
+    const box = (e.target as HTMLElement).closest<HTMLInputElement>('[data-plan-auto]')
+    if (!box) return
+    if (box.checked) localStorage.setItem(DECIDE, 'auto')
+    else localStorage.removeItem(DECIDE)
+    toast(box.checked ? tr('以后你说要接受或拒绝哪些提议，agent 挑出来就直接执行。') : tr('以后 agent 挑出来先给你确认。'))
+  })
+  chatLog.addEventListener('click', async (e) => {
+    const t = e.target as HTMLElement
+    const show = t.closest<HTMLElement>('[data-plan-show]')
+    if (show) {
+      showTab('review')
+      review.focus(show.dataset.planShow!)
+      return
+    }
+    const b = t.closest<HTMLButtonElement>('[data-plan-go], [data-plan-cancel]')
+    if (!b) return
+    b.disabled = true
+    const go = b.dataset.planGo !== undefined
+    try {
+      const r = await api<{ message: Msg }>(`/v1/docs/${docId}/plans/${encodeURIComponent((go ? b.dataset.planGo : b.dataset.planCancel)!)}`, { action: go ? 'confirm' : 'cancel', ...modelPick() })
+      const res = r.message.data?.plan?.result
+      if (go && res) toast(tr('已接受 {0} 处，拒绝 {1} 处', res.accepted, res.rejected) + (res.failed ? ' · ' + tr('{0} 处没有成功（原文已改，或已经处理过）', res.failed) : ''))
+    } catch (err) {
+      b.disabled = false
+      toast(err instanceof ApiError ? err.message : String(err), 'err')
+    }
+    agentJson = ''
+    await pollAgent()
+  })
   chatLog.addEventListener('click', async (e) => {
     const t = e.target as HTMLElement
     const card = t.closest<HTMLElement>('.task-card')

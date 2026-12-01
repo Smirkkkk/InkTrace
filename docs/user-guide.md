@@ -108,6 +108,18 @@ In both modes:
 - **Stop** halts the task at once; the server refuses anything the agent tries afterwards, and proposals not yet reviewed are discarded.
 - **Revert** takes back the whole task, or one change from the task card. Only the agent's characters are removed, and the text it replaced comes back. If a co-author typed inside the agent's text in the meantime, their words stay and you are asked to check by hand.
 
+**It remembers.** Each request comes with this project's conversation so far: earlier requests, the agent's replies, and what was accepted or rejected, with people's comments. So "the same in section 3" or "not like last time" work, and it does not propose again what you rejected. Preferences you state for all your writing ("never use em dashes", "keep claims cautious"), in a request or in a rejection comment, are kept for all your papers: see, add or delete them in the model menu, **What the agent remembers…**
+
+**Decide by typing.** Say "accept all the dash changes" or "reject the ones in the abstract, too casual". The agent picks them out and shows a card in the chat: which ones, **Go ahead** or **Cancel**. Tick **From now on, go ahead without asking** to skip the card. A reason you give is kept as each piece's comment; the agent does not redo those pieces unless you ask.
+
+**Longer jobs, typesetting included.** For work that needs more than one look ("fit it in 10 pages", "fix the overfull lines", "put Figure 3 at the top of page 5"), the agent works in steps: it compiles its draft on a copy of the project (your text does not change), sees the page count, errors, overfull lines and what is on each page, reads and searches the files, and adjusts, up to 8 steps. The banner shows each step; **Stop** ends it. Only the finished draft is proposed, and the task card lists the steps it took.
+
+**Speak up while it works.** While the agent works on your request, what you send goes to that task; it reads it at its next step. If it finished before reading it, it takes it up as a new request. If its worker stops (a server restart, your computer going to sleep), the task carries on from its last step.
+
+**My agent, for all your papers.** Next to your project list, **My agent** is one conversation across all your papers. Ask about them ("which papers still have proposals to review?", "what does my co-author's survey say in its introduction?"), or have it change several at once ("add grant 62306123 to the acknowledgements of all my papers", "bring the method changes from the CHI paper into the TOCHI version"). It reads your papers (only the ones you can open) and hands each change to that paper's agent. The request appears in that paper's chat, marked **From my agent**, and the changes wait there as proposals for you to review. It never changes a paper you can only view. At the top, it shows what happened since you were last here: proposals waiting, finished tasks, what co-authors did, and what it learned.
+
+With the agent on your own computer, all of this needs the desktop app 0.1.6 or newer.
+
 The agent can't sign or seal, and it is told never to touch signatures. If you ask it to, it says so.
 
 ## Who wrote what
@@ -157,7 +169,7 @@ A project can follow a GitHub repository: one branch, and optionally one folder 
 
 1. **Connect your GitHub account** in **My connections**: **Connect GitHub** takes you to GitHub to approve InkTrace and back again (if your server is set up for it). Otherwise sign in with a code, or paste a token: a fine-grained token needs the repositories you sync with **Contents: read and write**; a classic token needs `repo`. It is kept encrypted and used only for syncing.
 2. **Link the project**: **GitHub** in the top bar (owners), then pick the repository from the list of yours (type to search; pasting `owner/name` or its address also works), a branch (the default branch if empty) and a folder (the whole repository if empty). You need write access to it. If the repository already has files, they are pulled in first.
-3. **Pull** brings GitHub's new commits in. Files changed only on GitHub are taken as they are; files changed on both sides are merged line by line. Where both changed the same lines, InkTrace keeps its own lines and lists the file as a conflict: look at it (**Locate**), then **Keep this side** or **Use GitHub's**.
+3. **Pull** brings GitHub's new commits in. Files changed only on GitHub are taken as they are; files changed on both sides are merged line by line. Where both changed the same lines, InkTrace keeps its own lines and lists the file as a conflict. **Compare** shows each place where the two differ, this copy next to GitHub's with the changed words marked; take GitHub's lines one place at a time (**Use GitHub's here**), or the whole file (**Use GitHub's**). **Keep this side** settles the file as it is now.
 4. **Push** sends what changed here as one commit, with your message. The commit lists who wrote in InkTrace since the last push and the agent tasks. If GitHub has new commits, pull first; push waits until conflicts are settled.
 
 The GitHub button shows a dot when there is something to pull or push, orange for conflicts. Members without a GitHub account of their own sync with the account of the person who linked the project; the commit says who pushed. Pulls appear in **History**, and text pulled from GitHub is marked "from GitHub" in the author colors.

@@ -4,6 +4,7 @@ import { ago, esc, icon, initials, modal, toast, toggleMenu, userColor } from '.
 import { tr } from '../i18n'
 import { deleteProjectDialog, shareDialog } from '../share'
 import { githubImportDialog } from '../github'
+import { mountHome } from '../home'
 
 interface Project {
   id: string
@@ -29,8 +30,11 @@ export async function renderProjects(mount: HTMLElement, go: (path: string) => v
   let projects: Project[] = []
   let trash: Project[] = []
 
+  // the person's own agent beside the projects: open unless they closed it (this browser)
+  const HOME = 'inktrace.home'
+  const homeOpen = localStorage.getItem(HOME) !== '0' && !matchMedia('(max-width: 1100px)').matches
   mount.innerHTML = `
-  <div class="dash">
+  <div class="dash${homeOpen ? ' has-home' : ''}">
     <aside class="dash-side">
       <a class="brand" href="/"><span class="brand-mark">I</span>InkTrace</a>
       <div class="new-wrap">
@@ -57,6 +61,7 @@ export async function renderProjects(mount: HTMLElement, go: (path: string) => v
       <div class="dash-head">
         <h1 id="title">${tr('所有项目')}</h1>
         <label class="search"><span class="sr">${tr('搜索项目')}</span>${icon('search')}<input class="field" id="q" placeholder="${tr('搜索项目…')}"></label>
+        <button class="btn home-toggle" id="home-toggle" aria-pressed="${homeOpen}">${icon('spark')}${tr('我的 agent')}</button>
       </div>
       <div class="table-wrap"><table class="projects">
         <thead><tr><th>${tr('标题')}</th><th>${tr('所有者')}</th><th>${tr('我的角色')}</th><th>${tr('最近修改')}</th><th style="text-align:right">${tr('操作')}</th></tr></thead>
@@ -64,6 +69,7 @@ export async function renderProjects(mount: HTMLElement, go: (path: string) => v
       </table></div>
       <input type="file" id="file" accept=".docx,.zip,.tex,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/zip" hidden>
     </main>
+    <aside class="dash-home" id="home" aria-label="${tr('我的 agent')}"></aside>
   </div>`
   // the page's own element, not the shared root: work that finishes after the page was left (a compile, a reload)
   // then updates this detached markup, instead of finding nothing or touching the page that replaced it
@@ -275,6 +281,16 @@ export async function renderProjects(mount: HTMLElement, go: (path: string) => v
         .then(async () => (toast(tr('已恢复')), await load(), await loadTrash()))
         .catch((err) => toast(err instanceof ApiError ? err.message : String(err), 'err'))
   }, { signal: left })
+  const homeBox = app.querySelector<HTMLElement>('#home')!
+  mountHome(homeBox, go, left)
+  const showHome = (on: boolean) => {
+    app.classList.toggle('has-home', on)
+    app.querySelector('#home-toggle')!.setAttribute('aria-pressed', String(on))
+    localStorage.setItem(HOME, on ? '1' : '0')
+    if (on) homeBox.querySelector<HTMLTextAreaElement>('#home-text')?.focus()
+  }
+  app.querySelector('#home-toggle')!.addEventListener('click', () => showHome(!app.classList.contains('has-home')))
+  homeBox.querySelector('#home-close')!.addEventListener('click', () => showHome(false))
   app.querySelector('#new')!.addEventListener('click', (e) => {
     e.stopPropagation()
     toggleMenu(app.querySelector<HTMLElement>('#new-menu')!)

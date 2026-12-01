@@ -135,7 +135,8 @@ export type TaskStatus = 'queued' | 'running' | 'completed' | 'partial' | 'cance
 
 export interface Task {
   id: string
-  doc_id: string
+  /** null: a task of a person's own agent, across all their papers (kind "home") */
+  doc_id: string | null
   kind: string
   title: string
   params: Record<string, unknown>
@@ -146,6 +147,8 @@ export interface Task {
   report: Record<string, unknown> | null
   revert_report: Record<string, unknown> | null
   reverted_at: string | null
+  /** the agent's working state: where a long task stands, so it can go on after an interruption; not shown to people */
+  state?: Record<string, unknown> | null
   created_at: string
   updated_at: string
 }
@@ -188,6 +191,53 @@ export interface ChatMessage {
   /** agent replies: the message, so each reader sees it in their language */
   i18n?: Msg | null
   task_id: string | null
+  /** what an agent message carries besides words: a plan of decisions waiting for a person */
+  data?: ChatData | null
+  created_at: string
+}
+
+/**
+ * Decisions on pending proposals a person asked for in words ("accept all the dash changes"):
+ * the agent picks them out, and a person confirms (or the requester said to go ahead at once).
+ */
+export interface DecisionPlan {
+  items: Array<{ ids: string[]; action: 'accept' | 'reject'; comment: string | null }>
+  status: 'waiting' | 'done' | 'cancelled'
+  /** who asked for it */
+  for: string
+  /** who confirmed or cancelled it, and what came of it */
+  by?: string | null
+  by_name?: string | null
+  result?: { accepted: number; rejected: number; failed: number } | null
+}
+export interface ChatData {
+  plan?: DecisionPlan
+  /** a request a person's own agent made here for them (the task it came from) */
+  from_home?: string
+}
+
+/** A person's conversation with their own agent, the one for all their papers. */
+export interface HomeMessage {
+  id: string
+  /** whose agent it is */
+  user_id: string
+  role: 'user' | 'agent'
+  text: string
+  i18n?: Msg | null
+  task_id: string | null
+  /** an agent reply: the requests it handed to papers */
+  data?: { sent?: Array<{ doc_id: string; task_id: string | null; error?: string | null }> } | null
+  created_at: string
+}
+
+/** Something the agent keeps in mind for all of a person's papers: said by them, or learned from their notes. */
+export interface Memory {
+  id: string
+  user_id: string
+  text: string
+  source: 'said' | 'learned'
+  /** the project it came from, if any */
+  doc_id: string | null
   created_at: string
 }
 
@@ -289,8 +339,11 @@ export interface GithubLink {
   synced_at: string | null
   /** the last push (or the link): the commit message credits who wrote here since */
   pushed_at?: string | null
-  /** files where both sides changed the same lines at the last pull; InkTrace's lines were kept */
-  conflicts: Array<{ path: string; lines: number[] }>
+  /**
+   * files where both sides changed the same (or neighbouring) lines at the last pull; InkTrace's
+   * lines were kept. `base`: the file's git blob both sides changed it from, to tell who changed what.
+   */
+  conflicts: Array<{ path: string; lines: number[]; base?: string }>
 }
 
 /** A person's GitHub token (sealed) and who it belongs to. */
@@ -397,8 +450,11 @@ export interface Store {
   createTask(t: Pick<Task, 'id' | 'doc_id' | 'kind' | 'title' | 'params' | 'status' | 'epoch' | 'created_by'>): Promise<Task>
   getTask(id: string): Promise<Task | null>
   listTasks(docId: string): Promise<Task[]>
-  /** Oldest queued task whose document has no running task; marks it running. `local`: tasks for a person's own computer (`userId`: theirs) or, false, for the server's worker. */
-  updateTask(id: string, patch: Partial<Pick<Task, 'status' | 'epoch' | 'progress' | 'report' | 'revert_report' | 'reverted_at'>>): Promise<Task | null>
+  /** a person's tasks in all their papers and their own agent's, newest first */
+  listTasksByUser(userId: string, opts?: { since?: string; limit?: number }): Promise<Task[]>
+  /** the worker is still at it: keeps the task from being taken over */
+  beatTask(id: string): Promise<Task | null>
+  updateTask(id: string, patch: Partial<Pick<Task, 'status' | 'epoch' | 'progress' | 'report' | 'revert_report' | 'reverted_at' | 'state'>>): Promise<Task | null>
 
   getReceipt(opId: string): Promise<StoredReceipt | null>
   saveReceipt(r: Receipt): Promise<void>
@@ -406,8 +462,20 @@ export interface Store {
   markReceiptReverted(opId: string): Promise<void>
 
   /** Project conversation with the agent, oldest first (the last `limit`). */
-  addChat(m: Pick<ChatMessage, 'id' | 'doc_id' | 'role' | 'user_id' | 'text' | 'task_id'> & { i18n?: Msg | null }): Promise<ChatMessage>
+  addChat(m: Pick<ChatMessage, 'id' | 'doc_id' | 'role' | 'user_id' | 'text' | 'task_id'> & { i18n?: Msg | null; data?: ChatData | null }): Promise<ChatMessage>
   listChat(docId: string, limit?: number): Promise<ChatMessage[]>
+  getChat(id: string): Promise<ChatMessage | null>
+  setChatData(id: string, data: ChatData | null): Promise<void>
+
+  /** a person's conversation with their own agent, oldest first (the last `limit`) */
+  addHome(m: Pick<HomeMessage, 'id' | 'user_id' | 'role' | 'text' | 'task_id'> & { i18n?: Msg | null; data?: HomeMessage['data'] }): Promise<HomeMessage>
+  listHome(userId: string, limit?: number): Promise<HomeMessage[]>
+  setHomeData(id: string, data: HomeMessage['data']): Promise<void>
+
+  /** what the agent keeps in mind for a person, oldest first */
+  listMemories(userId: string): Promise<Memory[]>
+  addMemory(m: Omit<Memory, 'created_at'>): Promise<Memory>
+  deleteMemory(userId: string, id: string): Promise<void>
 
   addUserKey(k: Omit<UserKey, 'created_at'>): Promise<UserKeyView>
   listUserKeys(userId: string): Promise<UserKeyView[]>
@@ -422,7 +490,13 @@ export interface Store {
   agentTokenOf(userId: string): Promise<AgentToken | null>
   seenAgentToken(id: string, p: { host?: string | null; sources?: unknown[] }): Promise<void>
   revokeAgentTokens(userId: string): Promise<void>
-  claimTask(filter?: { local?: boolean; userId?: string }): Promise<Task | null>
+  /**
+   * The oldest task to do: queued, with nothing running on its document (for a person's own agent:
+   * none of theirs running), or running with no word from its worker for `staleMs` (a worker that
+   * stopped: taken over, with a new epoch, to go on from its state). Marks it running.
+   * `local`: tasks for a person's own computer (`userId`: theirs) or, false, for the server's worker.
+   */
+  claimTask(filter?: { local?: boolean; userId?: string; staleMs?: number }): Promise<Task | null>
 
   addProposals(rows: NewProposal[]): Promise<Proposal[]>
   getProposal(id: string): Promise<Proposal | null>

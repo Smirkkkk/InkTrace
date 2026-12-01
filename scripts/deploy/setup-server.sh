@@ -63,7 +63,7 @@ step "1/8 system packages"
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -q
 apt-get install -y -q ca-certificates curl git openssl postgresql bubblewrap caddy ufw cron \
-  python3 python3-venv perl wget xz-utils fontconfig unzip fonts-noto-cjk qpdf
+  python3 python3-venv perl wget xz-utils fontconfig unzip fonts-noto-cjk qpdf poppler-utils
 
 if ! node --version 2>/dev/null | grep -q '^v22\.'; then
   note "Node 22 from nodejs.org (checksum verified)"

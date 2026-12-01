@@ -239,7 +239,7 @@ describe('GitHub', () => {
     await type(docId, a.user.id, 'main.tex', (s) => s.replace('Middle line.', 'Middle, InkTrace.'))
     r.edit('main', { 'main.tex': MAIN.replace('Middle line.', 'Middle, GitHub.') })
     const pulled = (await call(`/v1/docs/${docId}/github/pull`, {}, a.token)).body
-    expect(pulled.pulled.conflicts).toEqual([{ path: 'main.tex', lines: [4] }])
+    expect(pulled.pulled.conflicts).toMatchObject([{ path: 'main.tex', lines: [4], base: expect.any(String) }])
     expect(await textAt(docId, 'main.tex')).toContain('Middle, InkTrace.')
     expect((await call(`/v1/docs/${docId}/github/push`, {}, a.token)).status).toBe(409)
     // take GitHub's version
@@ -247,6 +247,65 @@ describe('GitHub', () => {
     expect(settled.link.conflicts).toEqual([])
     expect(await textAt(docId, 'main.tex')).toContain('Middle, GitHub.')
     expect((await call(`/v1/docs/${docId}/github/push`, {}, a.token)).body.pushed.pushed).toBe(false)
+  })
+
+  it('compares a conflicted file with GitHub, and takes GitHub lines one region at a time', async () => {
+    const a = await person('Alice')
+    await call('/v1/me/github', { token: 'ghp_alice_000000000000000000' }, a.token)
+    const r = new Repo()
+    r.writers.add('alice')
+    repos.set('alice/compare', r)
+    r.edit('main', { 'main.tex': MAIN })
+    const docId = (await call('/v1/projects/github', { repo: 'alice/compare' }, a.token)).body.document.id as string
+    await type(docId, a.user.id, 'main.tex', (s) => s.replace('Intro line.', 'Intro, InkTrace.').replace('Last line.', 'Last, InkTrace.'))
+    r.edit('main', { 'main.tex': MAIN.replace('Intro line.', 'Intro, GitHub.').replace('Last line.', 'Last, GitHub.') })
+    await call(`/v1/docs/${docId}/github/pull`, {}, a.token)
+    const cmp = (await call(`/v1/docs/${docId}/github/compare?path=main.tex`, undefined, a.token)).body
+    expect(cmp.text).toBe(true)
+    expect(cmp.hunks.map((h: any) => [h.start, h.here, h.github, h.who])).toEqual([
+      [3, ['Intro, InkTrace.'], ['Intro, GitHub.'], 'both'],
+      [5, ['Last, InkTrace.'], ['Last, GitHub.'], 'both'],
+    ])
+    expect(cmp.hunks[0].before).toEqual(['\\documentclass{article}', '\\begin{document}'])
+    // GitHub's lines for the second one only
+    const h = cmp.hunks[1]
+    const after = (await call(`/v1/docs/${docId}/github/take`, { path: 'main.tex', start: h.start, here: h.here, github: h.github }, a.token)).body
+    expect(after.hunks.map((x: any) => x.here)).toEqual([['Intro, InkTrace.']])
+    const text = await textAt(docId, 'main.tex')
+    expect(text).toContain('Intro, InkTrace.')
+    expect(text).toContain('Last, GitHub.')
+    // the same region again: it is gone, so nothing is taken twice
+    expect((await call(`/v1/docs/${docId}/github/take`, { path: 'main.tex', start: h.start, here: h.here, github: h.github }, a.token)).status).toBe(409)
+    // still listed until settled; settling keeps what is here now
+    const settled = (await call(`/v1/docs/${docId}/github/resolve`, { path: 'main.tex', take: 'ours' }, a.token)).body
+    expect(settled.link.conflicts).toEqual([])
+    expect(await textAt(docId, 'main.tex')).toContain('Last, GitHub.')
+    expect((await call(`/v1/docs/${docId}/github/compare?path=main.tex`, undefined, a.token)).status).toBe(404)
+  })
+
+  it('says who changed each place, when neighbouring lines changed on each side', async () => {
+    const a = await person('Alice')
+    await call('/v1/me/github', { token: 'ghp_alice_000000000000000000' }, a.token)
+    const r = new Repo()
+    r.writers.add('alice')
+    repos.set('alice/neighbours', r)
+    r.edit('main', { 'main.tex': MAIN })
+    const docId = (await call('/v1/projects/github', { repo: 'alice/neighbours' }, a.token)).body.document.id as string
+    // here: line 4; GitHub: line 5, next to it, so the pull keeps both lines as they are here
+    await type(docId, a.user.id, 'main.tex', (s) => s.replace('Middle line.', 'Middle, InkTrace.'))
+    r.edit('main', { 'main.tex': MAIN.replace('Last line.', 'Last, GitHub.') })
+    expect((await call(`/v1/docs/${docId}/github/pull`, {}, a.token)).body.pulled.conflicts).toHaveLength(1)
+    const cmp = (await call(`/v1/docs/${docId}/github/compare?path=main.tex`, undefined, a.token)).body
+    expect(cmp.hunks.map((h: any) => [h.start, h.who])).toEqual([
+      [4, 'here'],
+      [5, 'github'],
+    ])
+    // GitHub's line 5 alone: line 4 stays as it is here
+    const h = cmp.hunks[1]
+    await call(`/v1/docs/${docId}/github/take`, { path: 'main.tex', start: h.start, here: h.here, github: h.github }, a.token)
+    const text = await textAt(docId, 'main.tex')
+    expect(text).toContain('Middle, InkTrace.')
+    expect(text).toContain('Last, GitHub.')
   })
 
   it('links an existing project to an empty repository and lets a collaborator push through the link', async () => {

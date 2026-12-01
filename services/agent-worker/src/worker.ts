@@ -20,11 +20,27 @@ import { createTextFile, fileById, fileByPath, paragraphRange, protectedMask, ty
 
 export interface WorkerTask {
   id: string
+  /** the paper; null for a person's own agent (kind "home"), which works across all their papers */
   doc_id: string
   kind: string
   title: string
   params: Record<string, unknown>
   epoch: number
+  /** where a long task stood when its last worker stopped: it goes on from there */
+  state?: Record<string, unknown> | null
+}
+
+/** What a person's own agent knows: their papers, its conversation with them, their preferences. */
+export interface HomeContext {
+  papers: Array<{ id: string; title: string; role: string | null; owner: string | null; updated_at: string; pending: number; last: { text: string; by: string; at: string } | null }>
+  history: Array<{ at: string; who: 'person' | 'agent'; text: string; sent?: Array<{ paper: string; error: string | null; task: TaskContext['history'][number]['task'] }> }>
+  preferences: string[]
+}
+/** a request handed to a paper, and the task it became there */
+export interface Sent {
+  doc_id: string
+  task_id: string | null
+  error: string | null
 }
 
 export interface Creds {
@@ -58,12 +74,71 @@ export interface EditSpec {
   near?: number
 }
 
+/** What the agent keeps in mind for a task besides the files (GET /v1/tasks/:id/context). */
+export interface TaskContext {
+  /** this project's conversation before the request, oldest first */
+  history: Array<{
+    at: string
+    who: 'person' | 'agent'
+    name?: string
+    text: string
+    /** what became of an agent task, with its last message */
+    task?: { kind: string; status: string; mode: string | null; reverted: boolean; applied: number; proposed: number; accepted: number; rejected: number; pending: number; notes: Array<{ before: string; after: string; comment: string }> } | null
+  }>
+  /** what the requester wants in all their papers */
+  preferences: string[]
+  /** proposals still waiting, for decisions asked for in words */
+  pending: Array<{ id: string; path: string; line: number | null; before: string; after: string; why: string | null; task: string; stale: boolean }>
+  pending_total: number
+}
+/** The draft typeset on a copy (POST /v1/tasks/:id/try). */
+export interface TryResult {
+  ok: boolean
+  ms: number
+  applied: number
+  skipped: Array<{ path: string; find: string; reason: string }>
+  pages: number | null
+  errors: Array<{ file: string | null; line: number | null; message: string }>
+  overfull: Array<{ file: string | null; line: number | null; message: string }>
+  warnings: Array<{ file: string | null; line: number | null; message: string }>
+  layout: Array<{ page: number; starts: string; ends: string; headings: string[]; captions: string[]; fill: number }> | null
+}
+export interface PlanItem {
+  ids: string[]
+  action: 'accept' | 'reject'
+  comment: string | null
+}
+
 export interface WorkerApi {
   claim(): Promise<WorkerTask | null>
+  /** the conversation, preferences and pending proposals for a task (null: a server without them) */
+  context?(taskId: string): Promise<TaskContext | null>
+  /** preferences the requester stated, kept for all their papers */
+  remember?(taskId: string, items: string[]): Promise<void>
+  /** decisions on proposals the requester asked for in words: a card to confirm (`text` goes with it) */
+  plan?(taskId: string, items: PlanItem[], text: string): Promise<{ message: unknown | null } | null>
+  /** typeset the draft on a copy of the project (nobody's text changes) */
+  tryDraft?(taskId: string, edits: EditSpec[], files: Array<{ path: string; content: string }>): Promise<TryResult>
+  /** one page of the last try, as text */
+  tryPage?(taskId: string, page: number): Promise<{ page: number; pages: number; text: string }>
   /** review mode: hand edits to the server as proposals (refused once the task is stopped) */
   propose(taskId: string, epoch: number, edits: EditSpec[], revises?: string | null): Promise<ProposeResult | { denied: string }>
-  /** a message from the agent in the project chat */
-  say(taskId: string, text: string): Promise<void>
+  /** a message from the agent in the project chat (a person's own agent: with the requests it handed on) */
+  say(taskId: string, text: string, sent?: Sent[]): Promise<void>
+  /** still at it: keeps the task from being taken over; says whether it still runs */
+  beat?(taskId: string, epoch: number): Promise<{ status: string }>
+  /** where a long task stands, to go on from after an interruption */
+  saveState?(taskId: string, epoch: number, state: Record<string, unknown>): Promise<void>
+  /** what the requester said to the task since it last asked */
+  inbox?(taskId: string): Promise<Array<{ id: string; text: string; at: string }>>
+  /** a person's own agent: their papers, its conversation with them, their preferences */
+  home?(taskId: string): Promise<HomeContext>
+  /** a person's own agent: the text files of one of their papers */
+  paperFiles?(taskId: string, docId: string): Promise<{ main: string | null; files: WorkerFile[] }>
+  /** a person's own agent: one paper's conversation */
+  paperHistory?(taskId: string, docId: string): Promise<{ history: TaskContext['history']; pending: number }>
+  /** a person's own agent: requests handed to papers, each done there by that paper's agent */
+  dispatch?(taskId: string, epoch: number, requests: Array<{ doc_id: string; text: string }>): Promise<{ sent: Sent[] } | { denied: string }>
   /** a proposal and where it is now */
   proposal(id: string): Promise<any>
   /** the person's own key for a task that uses one (the server's worker only) */
@@ -225,7 +300,19 @@ export function httpApi(serverUrl: string, token: string, hooks: { onClaim?: (re
       return reply.task
     },
     propose: async (taskId, epoch, edits, revises) => call(`/v1/tasks/${taskId}/proposals`, { task_epoch: epoch, edits, revises: revises ?? null }),
-    say: async (taskId, text) => void (await call(`/v1/tasks/${taskId}/say`, { text })),
+    say: async (taskId, text, sent) => void (await call(`/v1/tasks/${taskId}/say`, { text, ...(sent?.length ? { sent } : {}) })),
+    beat: async (taskId, epoch) => call(`/v1/tasks/${taskId}/beat`, { task_epoch: epoch }),
+    saveState: async (taskId, epoch, state) => void (await call(`/v1/tasks/${taskId}/state`, { task_epoch: epoch, state })),
+    inbox: async (taskId) => (await call(`/v1/tasks/${taskId}/inbox`)).messages,
+    home: async (taskId) => call(`/v1/tasks/${taskId}/home`),
+    paperFiles: async (taskId, docId) => call(`/v1/tasks/${taskId}/papers/${encodeURIComponent(docId)}/files`),
+    paperHistory: async (taskId, docId) => call(`/v1/tasks/${taskId}/papers/${encodeURIComponent(docId)}/history`),
+    dispatch: async (taskId, epoch, requests) => call(`/v1/tasks/${taskId}/dispatch`, { task_epoch: epoch, requests }),
+    context: async (taskId) => call(`/v1/tasks/${taskId}/context`).catch(() => null),
+    remember: async (taskId, items) => void (await call(`/v1/tasks/${taskId}/remember`, { items })),
+    plan: async (taskId, items, text) => call(`/v1/tasks/${taskId}/plan`, { items, text }),
+    tryDraft: async (taskId, edits, files) => call(`/v1/tasks/${taskId}/try`, { edits, files }),
+    tryPage: async (taskId, page) => call(`/v1/tasks/${taskId}/try/pages/${page}`),
     proposal: async (id) => (await call(`/v1/proposals/${encodeURIComponent(id)}`)).proposal,
     credential: async (taskId) => call(`/v1/tasks/${taskId}/credential`),
     files: async (docId) => (await call(`/v1/docs/${docId}/files?content=1`)).files,

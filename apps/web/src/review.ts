@@ -31,6 +31,8 @@ export interface ProposalView {
   decided_at: string | null
   revises: string | null
   created_at: string
+  /** the line it is on now (pending ones) */
+  line?: number | null
 }
 
 export interface Placed {

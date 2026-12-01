@@ -31,6 +31,8 @@ import type {
   Task,
   UpdateRow,
   User,
+  Memory,
+  HomeMessage,
 } from './types'
 
 const now = () => new Date().toISOString()
@@ -48,6 +50,8 @@ export class MemoryStore implements Store {
   tasks = new Map<string, Task>()
   receipts = new Map<string, StoredReceipt>()
   chat: ChatMessage[] = []
+  memories: Memory[] = []
+  home: HomeMessage[] = []
   signatures: SignatureRow[] = []
   proposals: Proposal[] = []
   userKeys = new Map<string, UserKey>()
@@ -332,7 +336,7 @@ export class MemoryStore implements Store {
   }
 
   async createTask(t: Pick<Task, 'id' | 'doc_id' | 'kind' | 'title' | 'params' | 'status' | 'epoch' | 'created_by'>) {
-    const row: Task = { ...t, progress: {}, report: null, revert_report: null, reverted_at: null, created_at: now(), updated_at: now() }
+    const row: Task = { ...t, progress: {}, report: null, revert_report: null, reverted_at: null, state: null, created_at: now(), updated_at: now() }
     this.tasks.set(t.id, row)
     return { ...row }
   }
@@ -346,13 +350,30 @@ export class MemoryStore implements Store {
       .sort((a, b) => b.created_at.localeCompare(a.created_at))
       .map((t) => ({ ...t }))
   }
-  async claimTask(filter: { local?: boolean; userId?: string } = {}) {
-    const running = new Set([...this.tasks.values()].filter((t) => t.status === 'running').map((t) => t.doc_id))
+  async listTasksByUser(userId: string, opts: { since?: string; limit?: number } = {}) {
+    return [...this.tasks.values()]
+      .filter((t) => t.created_by === userId && (!opts.since || t.updated_at >= opts.since))
+      .sort((a, b) => b.created_at.localeCompare(a.created_at))
+      .slice(0, opts.limit ?? 300)
+      .map((t) => ({ ...t }))
+  }
+  async beatTask(id: string) {
+    const t = this.tasks.get(id)
+    if (!t) return null
+    t.updated_at = now()
+    return { ...t }
+  }
+  async claimTask(filter: { local?: boolean; userId?: string; staleMs?: number } = {}) {
+    const all = [...this.tasks.values()]
+    const cutoff = new Date(Date.now() - (filter.staleMs ?? 180_000)).toISOString()
+    const stale = (t: Task) => t.status === 'running' && t.updated_at < cutoff
+    const running = new Set(all.filter((t) => t.status === 'running').map((t) => (t.doc_id === null ? 'home:' + t.created_by : t.doc_id)))
     const local = !!filter.local
-    const next = [...this.tasks.values()]
-      .filter((t) => t.status === 'queued' && !running.has(t.doc_id) && (t.params.source === 'local') === local && (!filter.userId || t.created_by === filter.userId))
+    const next = all
+      .filter((t) => (t.status === 'queued' ? !running.has(t.doc_id === null ? 'home:' + t.created_by : t.doc_id) : stale(t)) && (t.params.source === 'local') === local && (!filter.userId || t.created_by === filter.userId))
       .sort((a, b) => a.created_at.localeCompare(b.created_at))[0]
     if (!next) return null
+    if (next.status === 'running') next.epoch += 1
     next.status = 'running'
     next.updated_at = now()
     return { ...next }
@@ -379,10 +400,41 @@ export class MemoryStore implements Store {
     if (r) r.reverted_at = now()
   }
 
-  async addChat(m: Pick<ChatMessage, 'id' | 'doc_id' | 'role' | 'user_id' | 'text' | 'task_id'> & { i18n?: ChatMessage['i18n'] }) {
-    const row: ChatMessage = { ...m, i18n: m.i18n ?? null, user_name: m.user_id ? (this.users.get(m.user_id)?.name ?? null) : null, created_at: now() }
+  async addChat(m: Pick<ChatMessage, 'id' | 'doc_id' | 'role' | 'user_id' | 'text' | 'task_id'> & { i18n?: ChatMessage['i18n']; data?: ChatMessage['data'] }) {
+    const row: ChatMessage = { ...m, i18n: m.i18n ?? null, data: m.data ?? null, user_name: m.user_id ? (this.users.get(m.user_id)?.name ?? null) : null, created_at: now() }
     this.chat.push(row)
+    return structuredClone(row)
+  }
+  async getChat(id: string) {
+    const m = this.chat.find((x) => x.id === id)
+    return m ? structuredClone(m) : null
+  }
+  async setChatData(id: string, data: ChatMessage['data']) {
+    const m = this.chat.find((x) => x.id === id)
+    if (m) m.data = data ? structuredClone(data) : null
+  }
+  async addHome(m: Pick<HomeMessage, 'id' | 'user_id' | 'role' | 'text' | 'task_id'> & { i18n?: HomeMessage['i18n']; data?: HomeMessage['data'] }) {
+    const row: HomeMessage = { ...m, i18n: m.i18n ?? null, data: m.data ?? null, created_at: now() }
+    this.home.push(row)
+    return structuredClone(row)
+  }
+  async listHome(userId: string, limit = 200) {
+    return this.home.filter((m) => m.user_id === userId).slice(-limit).map((m) => structuredClone(m))
+  }
+  async setHomeData(id: string, data: HomeMessage['data']) {
+    const m = this.home.find((x) => x.id === id)
+    if (m) m.data = data ? structuredClone(data) : null
+  }
+  async listMemories(userId: string) {
+    return this.memories.filter((m) => m.user_id === userId).map((m) => ({ ...m }))
+  }
+  async addMemory(m: Omit<Memory, 'created_at'>) {
+    const row: Memory = { ...m, created_at: now() }
+    this.memories.push(row)
     return { ...row }
+  }
+  async deleteMemory(userId: string, id: string) {
+    this.memories = this.memories.filter((m) => !(m.user_id === userId && m.id === id))
   }
   async addSignature(s: Omit<SignatureRow, 'created_at' | 'removed_at'>) {
     const row: SignatureRow = { ...s, created_at: now(), removed_at: null }
@@ -397,7 +449,7 @@ export class MemoryStore implements Store {
     if (s) s.removed_at = now()
   }
   async listChat(docId: string, limit = 200) {
-    return this.chat.filter((m) => m.doc_id === docId).slice(-limit).map((m) => ({ ...m }))
+    return this.chat.filter((m) => m.doc_id === docId).slice(-limit).map((m) => structuredClone(m))
   }
 
   private keyView({ secret: _s, ...k }: UserKey): UserKeyView {

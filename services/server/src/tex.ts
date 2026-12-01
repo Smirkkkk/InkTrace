@@ -430,7 +430,8 @@ export class TexToolchain {
    * One compile per document at a time; callers asking for the same hash
    * share the running compile.
    */
-  async compile(docId: string, snap: Snapshot, blobs: BlobStore): Promise<CompileResult> {
+  /** `fast: false`: no fast-preview snapshots for this one (the agent's trial copies keep no session) */
+  async compile(docId: string, snap: Snapshot, blobs: BlobStore, opts: { fast?: boolean } = {}): Promise<CompileResult> {
     const hash = snapshotHash(snap)
     const last = this.last.get(docId)
     if (last && last.hash === hash && existsSync(last.pdf ?? '')) return { ...last, cached: true }
@@ -441,11 +442,11 @@ export class TexToolchain {
       await cur.promise.catch(() => {})
       // a newer version came in while this one waited: compile that one (once) instead
       const want = this.wanted.get(docId)
-      if (want && want.hash !== hash) return this.compile(docId, want.snap, want.blobs)
-      return this.compile(docId, snap, blobs)
+      if (want && want.hash !== hash) return this.compile(docId, want.snap, want.blobs, opts)
+      return this.compile(docId, snap, blobs, opts)
     }
     this.wanted.delete(docId)
-    const promise = this.slot(() => this.doCompile(docId, snap, blobs, hash))
+    const promise = this.slot(() => this.doCompile(docId, snap, blobs, hash, opts.fast !== false))
     this.byDoc.set(docId, { hash, promise })
     try {
       const res = await promise
@@ -456,7 +457,7 @@ export class TexToolchain {
     }
   }
 
-  private async doCompile(docId: string, snap: Snapshot, blobs: BlobStore, hash: string): Promise<CompileResult> {
+  private async doCompile(docId: string, snap: Snapshot, blobs: BlobStore, hash: string, mayFast = true): Promise<CompileResult> {
     const at = new Date().toISOString()
     const fail = (m: LocalMsg): CompileResult => ({ ok: false, hash, pdf: null, pdfBytes: 0, log: String(m), issues: [{ level: 'error', file: null, line: null, message: String(m), i18n: m.toJSON() }], ms: 0, at })
     if (!snap.main) return fail(L('没有找到主文件（需要一个含 \\documentclass 的 .tex 文件）'))
@@ -466,7 +467,7 @@ export class TexToolchain {
     const root = path.join(this.cfg.dataDir, 'build', docId)
     // fast preview: two build folders in turn, so this compile never writes where the snapshots
     // of the last one read from; the files TeX wrote last time come along
-    const fast = this.fast && eng.compiler === 'lualatex'
+    const fast = mayFast && this.fast && eng.compiler === 'lualatex'
     const live = this.sessions.get(docId)
     const slot = fast ? (live?.slot === '.slot-a' ? '.slot-b' : '.slot-a') : ''
     const jobDir = slot ? path.join(root, slot) : root
@@ -781,6 +782,17 @@ export class TexToolchain {
       if (r.code === 0) return { file: out, whole: false }
     }
     return { file: pdf, whole: true }
+  }
+
+  /** The text of each page of a PDF (poppler's pdftotext, in the sandbox); null without it. */
+  async pageTexts(pdf: string): Promise<string[] | null> {
+    if (!existsSync(pdf) || !existsSync('/usr/bin/pdftotext')) return null
+    const dir = path.dirname(pdf)
+    const r = await this.run('/usr/bin/pdftotext', ['-enc', 'UTF-8', pdf, '-'], { jobDir: dir, cwd: dir, timeoutMs: 30_000 })
+    if (r.code !== 0) return null
+    const pages = r.stdout.split('\f')
+    if (pages.length && !pages[pages.length - 1].trim()) pages.pop()
+    return pages
   }
 
   // ---------------------------------------------------------------- figures

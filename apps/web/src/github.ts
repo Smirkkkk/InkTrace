@@ -4,6 +4,7 @@
  * the files where both sides changed the same lines. Also: a new project from
  * a repository.
  */
+import { diffLines } from '@inktrace/document-core'
 import { api, ApiError } from './api'
 import { ago, esc, icon, modal, toast } from './ui'
 import { tr } from './i18n'
@@ -30,6 +31,35 @@ interface Status {
 }
 
 const fail = (err: unknown) => toast(err instanceof ApiError ? err.message : String(err), 'err', 8000)
+
+/** A conflicted file here and on GitHub, region by region (GET …/github/compare). */
+interface Compare {
+  path: string
+  /** false: not a text file on one side, so no lines to compare */
+  text: boolean
+  /** who: who changed it since the version both sides started from */
+  hunks: Array<{ start: number; here: string[]; github: string[]; before: string[]; after: string[]; who: 'both' | 'here' | 'github' }>
+  more: number
+}
+
+/** Two versions of some lines, with the words that differ marked on each side. */
+function wordsApart(here: string[], github: string[]) {
+  const words = (s: string) => s.split(/(\s+|[{}[\]()\\,.;:])/).filter(Boolean)
+  const a = words(here.join('\n'))
+  const b = words(github.join('\n'))
+  const regions = a.length + b.length < 6000 ? diffLines(a, b) : [{ aStart: 0, aEnd: a.length, bStart: 0, bEnd: b.length }]
+  const mark = (toks: string[], ranges: Array<[number, number]>, cls: string) => {
+    let out = ''
+    let i = 0
+    for (const [from, to] of ranges) {
+      out += esc(toks.slice(i, from).join(''))
+      if (to > from) out += `<mark class="${cls}">${esc(toks.slice(from, to).join(''))}</mark>`
+      i = to
+    }
+    return out + esc(toks.slice(i).join(''))
+  }
+  return { here: mark(a, regions.map((r) => [r.aStart, r.aEnd]), 'gh-out'), github: mark(b, regions.map((r) => [r.bStart, r.bEnd]), 'gh-in') }
+}
 
 /** Where to connect a GitHub account first. */
 const connectFirst = () => `<p>${tr('先连接你的 GitHub 账号。')}</p><button class="btn primary sm" data-connect>${icon('git')}${tr('连接 GitHub…')}</button>`
@@ -90,6 +120,52 @@ export function githubDialog(opts: { docId: string; owner: boolean; canEdit: boo
   const box = root.querySelector<HTMLElement>('.gh')!
   let st: Status | null = null
   let busy = false
+  /** the comparisons open, by path (null while loading) */
+  const cmp = new Map<string, Compare | null>()
+
+  const compareHtml = (path: string, sync: boolean | undefined) => {
+    const c = cmp.get(path)
+    if (c === undefined) return ''
+    if (c === null) return `<div class="gh-cmp"><p class="muted small">${tr('正在对比…')}</p></div>`
+    if (!c.text) return `<div class="gh-cmp"><p class="muted small">${tr('这个文件不能逐行对比')}</p></div>`
+    if (!c.hunks.length) return `<div class="gh-cmp"><p class="muted small">${tr('两边已经一样了')}</p></div>`
+    const ctx = (lines: string[]) => (lines.length ? `<span class="gh-ctx">${esc(lines.join('\n'))}\n</span>` : '')
+    const ctxAfter = (lines: string[]) => (lines.length ? `<span class="gh-ctx">\n${esc(lines.join('\n'))}</span>` : '')
+    const none = `<span class="gh-none">${tr('（没有）')}</span>`
+    return `<div class="gh-cmp">
+      <p class="muted small">${tr('每一处都并排列出这里现在的和 GitHub 上的。可以一处一处改用 GitHub 的；看完点“保留这里的”，这个文件就处理完了。')}</p>
+      ${c.hunks
+        .map((h, i) => {
+          const w = wordsApart(h.here, h.github)
+          return `<div class="gh-hunk ${h.who}">
+            <div class="gh-hunk-h">
+              <span>${tr('第 {0} 行', h.start)}</span>
+              ${h.who === 'both' ? `<span class="chip warn sm">${tr('两边都改了')}</span>` : `<span class="muted small">${h.who === 'github' ? tr('GitHub 上的改动，还没拉进来') : tr('这里的改动，还没推送')}</span>`}
+              <span class="grow"></span>
+              ${opts.onLocate ? `<button class="link" data-locate="${esc(path)}" data-line="${h.start}">${tr('定位')}</button>` : ''}
+              ${sync ? `<button class="link" data-take="${i}" data-path="${esc(path)}">${tr('用 GitHub 的这一处')}</button>` : ''}
+            </div>
+            <div class="gh-cols">
+              <div class="gh-col"><div class="gh-col-h">${tr('这里')}</div><pre>${ctx(h.before)}${h.here.length ? w.here : none}${ctxAfter(h.after)}</pre></div>
+              <div class="gh-col"><div class="gh-col-h">GitHub</div><pre>${ctx(h.before)}${h.github.length ? w.github : none}${ctxAfter(h.after)}</pre></div>
+            </div>
+          </div>`
+        })
+        .join('')}
+      ${c.more ? `<p class="muted small">${tr('还有 {0} 处没显示', c.more)}</p>` : ''}
+    </div>`
+  }
+  const compare = async (path: string) => {
+    cmp.set(path, null)
+    paint()
+    try {
+      cmp.set(path, await api<Compare>(`/v1/docs/${opts.docId}/github/compare?path=${encodeURIComponent(path)}`))
+    } catch (err) {
+      cmp.delete(path)
+      fail(err)
+    }
+    paint()
+  }
 
   const paint = () => {
     if (!st) return
@@ -132,7 +208,7 @@ export function githubDialog(opts: { docId: string; owner: boolean; canEdit: boo
         ? `<div class="gh-conflicts"><p class="warn small">${tr('这些文件两边改了同样的行：保留了这里的版本。看一下，再决定用哪边的。')}</p><ul>${l.conflicts
             .map(
               (c) => `<li><code>${esc(c.path)}</code>${c.lines.length ? ` <span class="muted small">${tr('第 {0} 行', c.lines.join('、'))}</span>` : ''}
-                <span class="gh-acts">${c.lines.length && opts.onLocate ? `<button class="link" data-locate="${esc(c.path)}" data-line="${c.lines[0]}">${tr('定位')}</button>` : ''}${sync ? `<button class="link" data-keep="${esc(c.path)}">${tr('保留这里的')}</button><button class="link" data-theirs="${esc(c.path)}">${tr('用 GitHub 的')}</button>` : ''}</span></li>`,
+                <span class="gh-acts"><button class="link" data-compare="${esc(c.path)}">${cmp.has(c.path) ? tr('收起') : tr('对比')}</button>${c.lines.length && opts.onLocate ? `<button class="link" data-locate="${esc(c.path)}" data-line="${c.lines[0]}">${tr('定位')}</button>` : ''}${sync ? `<button class="link" data-keep="${esc(c.path)}">${tr('保留这里的')}</button><button class="link" data-theirs="${esc(c.path)}">${tr('用 GitHub 的')}</button>` : ''}</span>${compareHtml(c.path, sync)}</li>`,
             )
             .join('')}</ul></div>`
         : ''}
@@ -147,6 +223,9 @@ export function githubDialog(opts: { docId: string; owner: boolean; canEdit: boo
           ? `<p class="muted small">${tr('只有能编辑的成员可以同步。')}</p>`
           : connectFirst()}
       ${opts.owner ? `<p class="gh-foot"><button class="link" data-unlink>${tr('断开这个仓库')}</button></p>` : ''}`
+    // settled files have no comparison any more; an open one needs room for two columns
+    for (const p of [...cmp.keys()]) if (!l.conflicts.some((c) => c.path === p)) cmp.delete(p)
+    root.querySelector('.modal')?.classList.toggle('wide', cmp.size > 0)
   }
 
   const load = async () => {
@@ -195,6 +274,32 @@ export function githubDialog(opts: { docId: string; owner: boolean; canEdit: boo
         () => api(`/v1/docs/${opts.docId}/github/push`, { message: box.querySelector<HTMLInputElement>('#gh-msg')?.value ?? '' }),
         (r) => toast(r.pushed.pushed ? tr('已推送 {0} 个文件', r.pushed.files) : tr('没有要推送的改动')),
       )
+    const cmpBtn = t.closest<HTMLElement>('[data-compare]')
+    if (cmpBtn) {
+      const p = cmpBtn.dataset.compare!
+      if (cmp.has(p)) {
+        cmp.delete(p)
+        return paint()
+      }
+      return void compare(p)
+    }
+    const take = t.closest<HTMLElement>('[data-take]')
+    if (take) {
+      const p = take.dataset.path!
+      const h = cmp.get(p)?.hunks[Number(take.dataset.take)]
+      if (!h || busy) return
+      busy = true
+      box.classList.add('busy')
+      api<Compare>(`/v1/docs/${opts.docId}/github/take`, { path: p, start: h.start, here: h.here, github: h.github })
+        .then((c) => cmp.set(p, c))
+        .catch((err) => (fail(err), compare(p)))
+        .finally(() => {
+          busy = false
+          box.classList.remove('busy')
+          paint()
+        })
+      return
+    }
     const keep = t.closest<HTMLElement>('[data-keep]')
     if (keep) return void run(() => api(`/v1/docs/${opts.docId}/github/resolve`, { path: keep.dataset.keep, take: 'ours' }))
     const theirs = t.closest<HTMLElement>('[data-theirs]')
