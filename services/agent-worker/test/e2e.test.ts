@@ -224,6 +224,20 @@ describe('TeX toolchain (compile, DOCX import and export)', () => {
     expect((await api(`/v1/docs/${document.id}/synctex?hash=${encodeURIComponent(compile.hash)}&page=99&x=100&y=100`)).found).toBe(false)
   }, 180_000)
 
+  it('answers "pending" for a compile longer than the request waits, and the result when asked again', async (ctx) => {
+    if (!texOk) return ctx.skip()
+    const { document } = await api('/v1/projects', { template: 'sample' })
+    // a hundredth of a second: shorter than any compile
+    const first = await api(`/v1/docs/${document.id}/compile?wait=0.01`, {})
+    expect(first).toMatchObject({ pending: true })
+    expect(first.hash).toBeTruthy()
+    let r = first
+    for (let i = 0; i < 20 && r.pending; i++) r = await api(`/v1/docs/${document.id}/compile?hash=${encodeURIComponent(first.hash)}&wait=10`)
+    expect(r.compile).toMatchObject({ ok: true, hash: first.hash })
+    // an unknown hash: the last compile
+    expect((await api(`/v1/docs/${document.id}/compile?hash=nope&wait=1`)).compile.hash).toBe(first.hash)
+  }, 120_000)
+
   it('reports LaTeX errors with file and line', async (ctx) => {
     if (!texOk) return ctx.skip()
     const { document } = await api('/v1/projects', { template: 'blank', title: '错误示例' })

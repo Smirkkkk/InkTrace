@@ -41,6 +41,7 @@ import {
   setMain,
   signDate,
   snapshot,
+  snapshotHash,
   type Compiler,
   type Receipt,
   type RevertPlan,
@@ -1508,6 +1509,24 @@ export function createApp(store: Store, cfg: AppConfig) {
   })
 
   // ---- compile and exports
+  /**
+   * Compiles a request stopped waiting for (?wait=seconds): Safari and the desktop app give up on a
+   * request with no answer after a minute, and a tagged paper can take longer. The page asks again
+   * with GET …/compile?hash=…&wait=… until the result is there.
+   */
+  const compileJobs = new Map<string, { result: Promise<CompileResult | Error>; failed: Array<{ name: string; log: string }> }>()
+  const PENDING = Symbol('pending')
+  const within = <T,>(p: Promise<T>, seconds: number) => Promise.race([p, new Promise<typeof PENDING>((r) => setTimeout(() => r(PENDING), seconds * 1000).unref())])
+  const withFigures = (view: NonNullable<ReturnType<typeof compileView>>, failed: Array<{ name: string; log: string }>, lang: string) => {
+    if (failed.length) {
+      view.issues = [...failed.map((f) => figureIssue(f, lang)), ...view.issues]
+      view.errors += failed.length
+      view.ok = false
+    }
+    return view
+  }
+  const waitParam = (ctx: Ctx) => Math.min(Math.max(Number(ctx.query.get('wait')) || 0, 0), 50)
+
   on('POST', '/v1/docs/:docId/compile', async (ctx) => {
     const { u } = await onDoc(ctx, ctx.params.docId, 'view')
     const { doc, room } = await readyRoom(ctx.params.docId)
@@ -1521,18 +1540,32 @@ export function createApp(store: Store, cfg: AppConfig) {
         return { preview: previewView(doc.id, p), revision: room.seq }
       }
     }
-    const res = await tex.compile(doc.id, snap, blobs)
-    const view = compileView(doc.id, res, ctx.lang)!
-    if (failed.length) {
-      view.issues = [...failed.map((f) => figureIssue(f, ctx.lang)), ...view.issues]
-      view.errors += failed.length
-      view.ok = false
-    }
-    return { compile: view, revision: room.seq }
+    const job = tex.compile(doc.id, snap, blobs)
+    const wait = waitParam(ctx)
+    if (!wait) return { compile: withFigures(compileView(doc.id, await job, ctx.lang)!, failed, ctx.lang), revision: room.seq }
+    const hash = snapshotHash(snap)
+    const key = doc.id + ':' + hash
+    const result = job.catch((err: unknown) => (err instanceof Error ? err : new Error(String(err))))
+    compileJobs.set(key, { result, failed })
+    void result.then(() => setTimeout(() => compileJobs.get(key)?.result === result && compileJobs.delete(key), 120_000).unref())
+    const r = await within(result, wait)
+    if (r === PENDING) return { pending: true, hash, revision: room.seq }
+    if (r instanceof Error) throw r
+    return { compile: withFigures(compileView(doc.id, r, ctx.lang)!, failed, ctx.lang), revision: room.seq }
   })
 
+  /** The last compile; with ?hash=…&wait=…, the one a request stopped waiting for, when it is done. */
   on('GET', '/v1/docs/:docId/compile', async (ctx) => {
     const { doc } = await onDoc(ctx, ctx.params.docId, 'view')
+    const hash = ctx.query.get('hash')
+    const job = hash ? compileJobs.get(doc.id + ':' + hash) : undefined
+    const wait = waitParam(ctx)
+    if (job && wait) {
+      const r = await within(job.result, wait)
+      if (r === PENDING) return { pending: true, hash }
+      if (r instanceof Error) throw r
+      return { compile: withFigures(compileView(doc.id, r, ctx.lang)!, job.failed, ctx.lang) }
+    }
     return { compile: compileView(doc.id, tex.lastResult(doc.id), ctx.lang) }
   })
 

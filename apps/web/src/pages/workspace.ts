@@ -1332,7 +1332,7 @@ export async function renderWorkspace(mount: HTMLElement, projectId: string, doc
     status('', `<span class="spin"></span>${tr('编译中')}`)
     try {
       // the changed pages first when the server can (LuaTeX: about a second), then the full compile
-      const r = await api<{ compile?: CompileView; preview?: PreviewView }>(`/v1/docs/${docId}/compile?preview=1`, {})
+      const r = await requestCompile(true)
       if (r.preview) {
         previews = await showPreview(r.preview).catch(() => false)
         void finish(mine)
@@ -1356,11 +1356,30 @@ export async function renderWorkspace(mount: HTMLElement, projectId: string, doc
     // previews take a second: they can follow typing more closely than whole compiles
     compileTimer = window.setTimeout(compile, previews ? 900 : 2000)
   }
+  /**
+   * Ask for a compile. Safari and the desktop app give up on a request with no answer after a
+   * minute, and a long paper can take longer: no request waits more than 25 seconds. A compile
+   * still running answers "pending", and is asked for again; a dropped connection is retried.
+   */
+  type CompileReply = { compile?: CompileView; preview?: PreviewView; pending?: boolean; hash?: string }
+  const requestCompile = async (preview: boolean): Promise<CompileReply> => {
+    let r = await api<CompileReply>(`/v1/docs/${docId}/compile?wait=25${preview ? '&preview=1' : ''}`, {})
+    for (let misses = 0; r.pending && r.hash && !disposed; ) {
+      try {
+        r = await api<CompileReply>(`/v1/docs/${docId}/compile?hash=${encodeURIComponent(r.hash)}&wait=25`)
+        misses = 0
+      } catch (err) {
+        if (err instanceof ApiError || ++misses > 3) throw err
+        await new Promise((ok) => setTimeout(ok, 2000))
+      }
+    }
+    return r
+  }
   /** The full compile behind a preview; a newer change makes this one moot. */
   const finish = async (mine: number) => {
     try {
-      const r = await api<{ compile: CompileView }>(`/v1/docs/${docId}/compile`, {})
-      if (mine === round && !disposed) showCompile(r.compile)
+      const r = await requestCompile(false)
+      if (mine === round && !disposed && r.compile) showCompile(r.compile)
     } catch (err) {
       if (mine === round) status('warn', tr('编译请求失败'))
     }
