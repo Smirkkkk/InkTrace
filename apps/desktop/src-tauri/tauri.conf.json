@@ -28,7 +28,7 @@
     "shortDescription": "InkTrace: people and agents writing LaTeX together",
     "longDescription": "The InkTrace desktop app: your InkTrace in its own window, and the agent running in the background with this computer's Claude Code, Codex or Ollama.",
     "icon": ["icons/32x32.png", "icons/128x128.png", "icons/128x128@2x.png", "icons/icon.icns", "icons/icon.ico"],
-    "macOS": { "minimumSystemVersion": "11.0", "signingIdentity": "-" },
+    "macOS": { "minimumSystemVersion": "11.0", "signingIdentity": "-", "entitlements": "./Entitlements.plist" },
     "windows": { "nsis": { "installMode": "currentUser", "languages": ["English", "SimpChinese"], "displayLanguageSelector": false } }
   }
 }
