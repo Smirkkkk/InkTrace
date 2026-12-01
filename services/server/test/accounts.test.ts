@@ -155,6 +155,23 @@ describe('project permissions', () => {
   })
 })
 
+describe('project names', () => {
+  it('gives a new project a name none of yours has', async () => {
+    const me = await register('names-me', '起名甲')
+    const other = await register('names-other', '起名乙')
+    const a = (await ok('/v1/projects', { template: 'blank', title: 'Paper' }, me)).project
+    const b = (await ok('/v1/projects', { template: 'blank', title: 'Paper' }, me)).project
+    const c = (await ok('/v1/projects', { template: 'blank', title: 'Paper' }, me)).project
+    expect([a.title, b.title, c.title]).toEqual(['Paper', 'Paper (2)', 'Paper (3)'])
+    // two sample projects (the default name) do not look alike either
+    const s1 = (await ok('/v1/projects', {}, me)).project
+    const s2 = (await ok('/v1/projects', {}, me)).project
+    expect(s2.title).toBe(`${s1.title} (2)`)
+    // someone else's projects are theirs: the same name is fine there
+    expect((await ok('/v1/projects', { template: 'blank', title: 'Paper' }, other)).project.title).toBe('Paper')
+  })
+})
+
 describe('deleting and sharing projects', () => {
   it('moves a project to the trash, closes it for everyone, and lets the owner restore it', async () => {
     const owner = await register('del-owner', '所有者甲')

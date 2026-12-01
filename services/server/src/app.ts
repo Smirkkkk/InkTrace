@@ -545,6 +545,12 @@ export function createApp(store: Store, cfg: AppConfig) {
     })
   }
   const cleanName = (s: string) => s.replace(/[\\/:*?"<>|\u0000-\u001f]/g, '').trim().slice(0, 120)
+  /** A title none of this person's projects has yet: "Paper", then "Paper (2)", "Paper (3)"… */
+  const freeTitle = async (uid: string, want: string) => {
+    const taken = new Set((await store.listProjects(uid)).map((p) => p.title))
+    if (!taken.has(want)) return want
+    for (let n = 2; ; n++) if (!taken.has(`${want} (${n})`)) return `${want} (${n})`
+  }
   const titleFrom = (filename: string, lang: string) => cleanName(filename.replace(/\.(docx|zip|tex)$/i, '')) || render(L('未命名项目'), lang)
   const looksLikeZip = (b: Buffer) => b.length > 4 && b[0] === 0x50 && b[1] === 0x4b && b[2] === 0x03 && b[3] === 0x04
 
@@ -1221,7 +1227,7 @@ export function createApp(store: Store, cfg: AppConfig) {
     const body = (await ctx.body()) ?? {}
     const template: Template = TEMPLATES[body.template as Template] ? (body.template as Template) : 'sample'
     const t = TEMPLATES[template]
-    const title = cleanName(String(body.title ?? '')) || render(t.project, ctx.lang)
+    const title = await freeTitle(u.uid, cleanName(String(body.title ?? '')) || render(t.project, ctx.lang))
     const project = await store.createProject({ id: rid('p'), title, owner_id: u.uid })
     await store.addMember({ project_id: project.id, user_id: u.uid, role: 'owner', added_by: u.uid })
     const document = await createWorkspace(project, await readTemplate(template, t.doc ? render(t.doc, ctx.lang) : title, ctx.lang), u.uid, null, title)
@@ -1233,7 +1239,7 @@ export function createApp(store: Store, cfg: AppConfig) {
     const filename = cleanName(ctx.query.get('filename') ?? '') || 'upload'
     const bytes = await ctx.raw(MAX_UPLOAD)
     const files = await filesFromUpload(filename, bytes)
-    const title = cleanName(ctx.query.get('title') ?? '') || titleFrom(filename, ctx.lang)
+    const title = await freeTitle(u.uid, cleanName(ctx.query.get('title') ?? '') || titleFrom(filename, ctx.lang))
     const project = await store.createProject({ id: rid('p'), title, owner_id: u.uid })
     await store.addMember({ project_id: project.id, user_id: u.uid, role: 'owner', added_by: u.uid })
     const document = await createWorkspace(project, files, u.uid, { name: filename, bytes }, title)
@@ -2296,7 +2302,7 @@ export function createApp(store: Store, cfg: AppConfig) {
     const main = pickMain(files.texts)
     files.main = main?.path ?? null
     if (main) files.compiler = guessCompiler(main.text)
-    const title = cleanName(String(body.title ?? '')) || repo.split('/')[1]
+    const title = await freeTitle(u.uid, cleanName(String(body.title ?? '')) || repo.split('/')[1])
     const project = await store.createProject({ id: rid('p'), title, owner_id: u.uid })
     await store.addMember({ project_id: project.id, user_id: u.uid, role: 'owner', added_by: u.uid })
     const document = await createWorkspace(project, files, u.uid, null, title)
