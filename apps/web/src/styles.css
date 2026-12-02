@@ -369,6 +369,15 @@ details.receipts summary { cursor: pointer; color: var(--mute); font-size: 12.5p
 .msg .bubble { min-width: 0; max-width: min(640px, 92%); padding: 8px 12px; border-radius: 4px 12px 12px 12px; background: var(--paper); border: 1px solid var(--line-2); font-size: 13.5px; line-height: 1.65; overflow-wrap: anywhere; }
 .msg .who { font-size: 11.5px; color: var(--mute); margin-bottom: 2px; }
 .msg.agent .bubble { border-color: rgba(255, 42, 109, .35); box-shadow: 0 0 18px rgba(255, 42, 109, .08); }
+/* an agent reply, from Markdown (markdown.ts) */
+.msg.agent .bubble :is(p, ul, ol, pre) { margin: 0 0 .5em; }
+.msg.agent .bubble :is(p, ul, ol, pre):last-child { margin-bottom: 0; }
+.msg.agent .bubble ul { padding-left: 1.4em; list-style: disc; }
+.msg.agent .bubble ol { padding-left: 1.6em; list-style: decimal; }
+.msg.agent .bubble li + li { margin-top: .15em; }
+.msg.agent .bubble code { font-family: var(--mono); font-size: .88em; padding: .05em .35em; border-radius: 4px; background: rgba(255, 255, 255, .07); }
+.msg.agent .bubble pre { padding: 8px 10px; border-radius: 8px; background: var(--night); border: 1px solid var(--line); overflow-x: auto; white-space: pre; }
+.msg.agent .bubble pre code { padding: 0; background: none; font-size: 12px; }
 .msg.user { flex-direction: row-reverse; }
 .msg.user .bubble { border-radius: 12px 4px 12px 12px; background: rgba(5, 217, 232, .08); border-color: rgba(5, 217, 232, .35); }
 .msg.user .who { text-align: right; }
