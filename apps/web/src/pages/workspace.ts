@@ -34,6 +34,7 @@ import {
 import { api, auth, uploadFile, withToken, wsBase, ApiError } from '../api'
 import { createEditor, type AuthorMark } from '../editor'
 import { createReview, type ProposalView } from '../review'
+import { renderMarkdown } from '../markdown'
 import { createPdfReview } from '../pdfreview'
 import { memoryDialog } from '../memory'
 import { myModelsDialog } from '../mymodels'
@@ -2040,7 +2041,7 @@ export async function renderWorkspace(mount: HTMLElement, projectId: string, doc
           }
           const t = m.task_id ? byId.get(m.task_id) : undefined
           const card = t && !carded.has(t.id) ? (carded.add(t.id), taskCard(t)) : ''
-          return `<li class="msg agent"><span class="avatar ai">${icon('spark')}</span><div class="bubble"><div class="who">agent · ${esc(ago(m.created_at))}</div>${fmt(m.i18n ? tr(m.i18n.key, ...m.i18n.params) : m.text)}${m.data?.plan ? planCard(m.id, m.data.plan) : ''}${card}</div></li>`
+          return `<li class="msg agent"><span class="avatar ai">${icon('spark')}</span><div class="bubble"><div class="who">agent · ${esc(ago(m.created_at))}</div>${m.i18n ? fmt(tr(m.i18n.key, ...m.i18n.params)) : renderMarkdown(m.text)}${m.data?.plan ? planCard(m.id, m.data.plan) : ''}${card}</div></li>`
         })
         .join('')
     if (stick) chatLog.scrollTop = chatLog.scrollHeight
