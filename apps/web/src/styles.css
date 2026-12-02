@@ -734,6 +734,9 @@ html:has(.ws), html:has(.ws) body { overflow: clip; height: 100%; }
 .menu [data-pick] > svg { visibility: hidden; color: var(--cyan); margin-top: 2px; flex: none; }
 .model-menu [data-model-act] { align-items: center; }
 .model-menu .m-effort { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 10px; flex-wrap: wrap; }
+/* the effort choices are a .seg inside a .menu: undo what `.menu button` does to a row (full width, label at the left) */
+.model-menu .m-effort .seg { display: flex; width: 100%; }
+.model-menu .m-effort .seg button { width: auto; flex: 1 1 auto; justify-content: center; align-items: center; gap: 0; padding: 0 6px; }
 
 /* ---- PDF → LaTeX: a ripple where the page was pressed */
 .pdf-ping { position: absolute; z-index: 5; width: 10px; height: 10px; margin: -5px 0 0 -5px; border-radius: 50%; border: 2px solid var(--cyan); pointer-events: none; animation: pdfping .7s ease-out forwards; box-shadow: 0 0 12px var(--cyan); }
