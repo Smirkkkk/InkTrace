@@ -9,7 +9,7 @@ import * as Y from 'yjs'
 import { fileById } from '@inktrace/document-core'
 import { api, ApiError } from './api'
 import type { ProposalMark } from './editor'
-import { ago, esc, toast } from './ui'
+import { ago, confirmDialog, esc, toast } from './ui'
 import { tr } from './i18n'
 
 export interface ProposalView {
@@ -315,8 +315,11 @@ export function createReview(d: ReviewDeps) {
       else if (act === 'accept-many' || act === 'reject-many') {
         const ids = (b.dataset.ids ?? '').split(',').filter(Boolean)
         const verb = act === 'accept-many' ? 'accept' : 'reject'
-        if (b.dataset.confirm && ids.length > 1 && !confirm(verb === 'accept' ? tr('接受这个任务的 {0} 处修改？', ids.length) : tr('拒绝这个任务的 {0} 处修改？', ids.length))) return
-        many(ids, verb)
+        if (!b.dataset.confirm || ids.length < 2) return void many(ids, verb)
+        const accept = verb === 'accept'
+        void confirmDialog(accept ? tr('接受这个任务的 {0} 处修改？', ids.length) : tr('拒绝这个任务的 {0} 处修改？', ids.length), accept ? tr('全部接受') : tr('全部拒绝'), accept ? 'primary' : 'danger').then((ok) => {
+          if (ok) many(ids, verb)
+        })
       }
       return
     }

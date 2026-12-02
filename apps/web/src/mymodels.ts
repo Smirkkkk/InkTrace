@@ -8,7 +8,7 @@
  */
 import { api, ApiError } from './api'
 import { DESKTOP_DOWNLOAD, connectThisComputer, desktop, untilOnline, type DesktopAgent } from './desktop'
-import { esc, icon, modal, toast } from './ui'
+import { confirmDialog, esc, icon, modal, toast } from './ui'
 import { tr } from './i18n'
 
 interface KeyView {
@@ -205,7 +205,7 @@ cd InkTrace &amp;&amp; npm install</pre></li>
         await render()
         onChange?.()
       } else if (t.closest('[data-gh-off]')) {
-        if (!confirm(tr('断开 GitHub？已连接的项目会改用连接人的账号同步。'))) return
+        if (!(await confirmDialog(tr('断开 GitHub？已连接的项目会改用连接人的账号同步。'), tr('断开')))) return
         await api('/v1/me/github/disconnect', {})
         await render()
         onChange?.()
@@ -258,7 +258,7 @@ cd InkTrace &amp;&amp; npm install</pre></li>
         toast(tr('已复制'))
       } else {
         const del = t.closest<HTMLElement>('[data-del]')
-        if (del && confirm(tr('删除这把 key？'))) {
+        if (del && (await confirmDialog(tr('删除这把 key？'), tr('删除')))) {
           await api(`/v1/me/keys/${encodeURIComponent(del.dataset.del!)}/delete`, {})
           await render()
           onChange?.()

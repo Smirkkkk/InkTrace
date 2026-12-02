@@ -6,7 +6,7 @@
  */
 import { diffLines } from '@inktrace/document-core'
 import { api, ApiError } from './api'
-import { ago, esc, icon, modal, toast } from './ui'
+import { ago, confirmDialog, esc, icon, modal, toast } from './ui'
 import { tr } from './i18n'
 import { connectGithubWeb, myModelsDialog } from './mymodels'
 
@@ -309,7 +309,10 @@ export function githubDialog(opts: { docId: string; owner: boolean; canEdit: boo
       opts.onLocate?.(loc.dataset.locate!, Number(loc.dataset.line ?? 1))
       return close()
     }
-    if (t.closest('[data-unlink]') && confirm(tr('断开这个仓库？项目里的文件不变，GitHub 上的也不变。'))) return void run(() => api(`/v1/docs/${opts.docId}/github/unlink`, {}))
+    if (t.closest('[data-unlink]'))
+      void confirmDialog(tr('断开这个仓库？项目里的文件不变，GitHub 上的也不变。'), tr('断开')).then((ok) => {
+        if (ok) run(() => api(`/v1/docs/${opts.docId}/github/unlink`, {}))
+      })
   })
   load().catch((err) => (box.innerHTML = `<p class="warn">${esc(err instanceof ApiError ? err.message : String(err))}</p>`))
   return { close }

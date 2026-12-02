@@ -142,6 +142,38 @@ export function modal(title: string, bodyHtml: string, footerHtml = ''): { root:
   return { root: scrim, close }
 }
 
+/**
+ * Ask before an action, in the page. window.confirm() is not used: in the desktop
+ * app its WebKit view has no confirm panel and answers Cancel at once, without
+ * showing anything. Resolves true when the person chooses `action`, false when
+ * they cancel, press Escape or click outside. Escape closes only this dialog, not
+ * one it was opened from.
+ */
+export function confirmDialog(question: string, action: string, tone: 'primary' | 'danger' = 'danger'): Promise<boolean> {
+  return new Promise((resolve) => {
+    const m = modal(action, `<p>${esc(question)}</p>`, `<button class="btn" data-close>${tr('取消')}</button><button class="btn ${tone}" data-ok>${esc(action)}</button>`)
+    let answer = false
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return
+      e.stopPropagation()
+      m.close()
+    }
+    window.addEventListener('keydown', onKey, true)
+    const ok = m.root.querySelector<HTMLButtonElement>('[data-ok]')!
+    ok.onclick = () => {
+      answer = true
+      m.close()
+    }
+    new MutationObserver((_, obs) => {
+      if (m.root.isConnected) return
+      obs.disconnect()
+      window.removeEventListener('keydown', onKey, true)
+      resolve(answer)
+    }).observe(document.body, { childList: true })
+    ok.focus()
+  })
+}
+
 /** Close any open dropdown menus when clicking elsewhere. */
 export function closeMenusOnOutsideClick() {
   document.addEventListener('click', (e) => {

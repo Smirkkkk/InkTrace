@@ -3,7 +3,7 @@
  * link, see who signed up with each, revoke one.
  */
 import { api, ApiError } from './api'
-import { esc, icon, modal, toast } from './ui'
+import { confirmDialog, esc, icon, modal, toast } from './ui'
 import { lang, tr } from './i18n'
 
 interface Code {
@@ -125,7 +125,10 @@ export function codesDialog() {
     if (l) return void copy(codeLink(l.dataset.link!), tr('链接已复制'))
     if (t.closest('[data-copy-all]') && st) return void copy(st.codes.filter(live).map((x) => `${x.code}  ${codeLink(x.code)}`).join('\n'))
     const r = t.closest<HTMLElement>('[data-revoke]')
-    if (r && confirm(tr('撤销这个邀请码？用它注册过的账号不受影响。'))) run(() => api<Codes>(`/v1/admin/codes/${encodeURIComponent(r.dataset.revoke!)}/revoke`, {}))
+    if (r)
+      void confirmDialog(tr('撤销这个邀请码？用它注册过的账号不受影响。'), tr('撤销')).then((ok) => {
+        if (ok) run(() => api<Codes>(`/v1/admin/codes/${encodeURIComponent(r.dataset.revoke!)}/revoke`, {}))
+      })
   })
   run(() => api<Codes>('/v1/admin/codes'))
 }
