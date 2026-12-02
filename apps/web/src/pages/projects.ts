@@ -1,6 +1,6 @@
 import { api, auth, uploadFile, withToken, ApiError } from '../api'
 import { accountButton } from '../account'
-import { ago, esc, icon, initials, modal, toast, toggleMenu, userColor } from '../ui'
+import { ago, confirmDialog, esc, icon, initials, modal, toast, toggleMenu, userColor } from '../ui'
 import { tr } from '../i18n'
 import { deleteProjectDialog, shareDialog } from '../share'
 import { githubImportDialog } from '../github'
@@ -269,10 +269,13 @@ export async function renderProjects(mount: HTMLElement, go: (path: string) => v
     const leave = t.closest<HTMLElement>('[data-leave]')
     if (leave) {
       const p = byId(leave.dataset.leave)
-      if (p && confirm(tr('退出「{0}」？之后需要所有者重新邀请你。', p.title)))
-        api(`/v1/projects/${encodeURIComponent(p.id)}/leave`, {})
-          .then(() => (toast(tr('已退出项目')), load()))
-          .catch((err) => toast(err instanceof ApiError ? err.message : String(err), 'err'))
+      if (p)
+        void confirmDialog(tr('退出「{0}」？之后需要所有者重新邀请你。', p.title), tr('退出项目')).then((ok) => {
+          if (ok)
+            api(`/v1/projects/${encodeURIComponent(p.id)}/leave`, {})
+              .then(() => (toast(tr('已退出项目')), load()))
+              .catch((err) => toast(err instanceof ApiError ? err.message : String(err), 'err'))
+        })
       return
     }
     const rs = t.closest<HTMLElement>('[data-restore]')
